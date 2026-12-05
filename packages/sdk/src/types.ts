@@ -1,0 +1,497 @@
+export type PluginKind =
+  | "agent-source"
+  | "usage-source"
+  | "work-source"
+  | "host-source"
+  | "custom-widget";
+
+export type PluginScope = "machine" | "account";
+
+export type AgentStatus =
+  | "review"
+  | "blocked"
+  | "working"
+  | "idle"
+  | "done"
+  | "offline";
+
+export type Severity = "critical" | "high" | "normal";
+
+export interface GraphNode {
+  id: string;
+  label: string;
+  status: "working" | "done" | "blocked";
+  detail?: string;
+}
+
+export interface AgentJump {
+  kind: "herdr" | "url" | "resume" | "codex" | "hermes" | "t3code" | "ssh" | (string & {});
+  url?: string;
+  target?: string;
+  cwd?: string;
+  sessionId?: string;
+  resumeCommand?: string;
+  workspace?: string;
+}
+
+export interface PluginActionRef {
+  id: string;
+  pluginId: string;
+  label: string;
+  description?: string;
+  host?: string;
+  args?: Record<string, unknown>;
+  mutating?: boolean;
+}
+
+export interface AgentItem {
+  id: string;
+  name: string;
+  kind: string;
+  kindLabel: string;
+  workspace: string;
+  host: string;
+  status: AgentStatus;
+  statusLabel: string;
+  activity: string;
+  latest: string;
+  sinceMs: number;
+  focused?: boolean;
+  isRecent?: boolean;
+  usageModel?: string;
+  usageTokens?: string;
+  usageCost?: string;
+  parentId?: string;
+  parentName?: string;
+  graph?: GraphNode[];
+  jump?: AgentJump;
+  actions?: PluginActionRef[];
+}
+
+export interface BotItem {
+  id: string;
+  name: string;
+  host: string;
+  color: string;
+  shape?: string;
+  streaming: boolean;
+  attention: boolean;
+  jumpUrl?: string;
+}
+
+export type WorkItemTone = "normal" | "accent" | "warn" | "danger" | "muted" | "success";
+
+export interface WorkItem {
+  id: string;
+  title: string;
+  meta: string;
+  detail?: string;
+  url?: string;
+  joinUrl?: string;
+  badge?: string;
+  tone?: WorkItemTone;
+  checked?: boolean;
+  completable?: boolean;
+  attention?: boolean;
+  divider?: boolean;
+  actions?: PluginActionRef[];
+}
+
+export interface WorkStatsRow {
+  label: string;
+  today: number | null;
+  week: number | null;
+  month: number | null;
+}
+
+export interface WorkStatsSummary {
+  scope: string;
+  rows: WorkStatsRow[];
+  badges?: Array<{ label: string; value: string; tone?: WorkItemTone; url?: string }>;
+  status?: "ok" | "partial" | "stale" | "unavailable";
+  error?: string;
+}
+
+export interface WorkLane {
+  id: string;
+  pluginId: string;
+  title: string;
+  subtitle?: string;
+  priority: number;
+  items: WorkItem[];
+  stats?: WorkStatsSummary;
+  emptyHint: string;
+  fallbackUrl?: string;
+  error?: string;
+  collapsible?: boolean;
+}
+
+export type UsageWindowKey = "24h" | "7d" | "30d" | "90d";
+
+export interface ProviderUsageRow {
+  id: string;
+  label: string;
+  tokens: number;
+  inputTokens?: number;
+  outputTokens?: number;
+  cacheReadTokens?: number;
+  cacheWriteTokens?: number;
+  sessions: number;
+  estimatedCostUsd?: number | null;
+  reportedCostUsd?: number | null;
+  quotaUsedPct?: number | null;
+  quotaLabel?: string;
+  resetAt?: string;
+  resetLabel?: string;
+  note?: string;
+  stale?: boolean;
+  sourceScope?: "local" | "account" | "lifetime";
+  models?: Array<{ model: string; tokens: number; costUsd?: number | null }>;
+}
+
+export interface UsageWindowSummary {
+  key: UsageWindowKey;
+  totalTokens: number;
+  sessions: number;
+  estimatedCostUsd: number;
+  reportedCostUsd: number;
+  dailyTokens: number[];
+  dailyLabels: string[];
+  providers: ProviderUsageRow[];
+}
+
+export interface UsageSourceStatus {
+  id: string;
+  label: string;
+  status: "ok" | "stale" | "missing" | "error";
+  detail?: string;
+  updatedAt?: number;
+}
+
+export interface UsageSnapshot {
+  generatedAt: number;
+  scopeLabel: string;
+  windows: Record<UsageWindowKey, UsageWindowSummary>;
+  sources: UsageSourceStatus[];
+}
+
+export interface HostMeter {
+  label: string;
+  valueText: string;
+  fraction: number; // 0..1
+  tone?: WorkItemTone;
+  history?: number[];
+}
+
+export interface HostRow {
+  id: string;
+  primary: string;
+  secondary?: string;
+  right?: string;
+  tone?: WorkItemTone;
+  hiddenByDefault?: boolean;
+  actions?: PluginActionRef[];
+}
+
+export interface HostSection {
+  id: string;
+  pluginId: string;
+  host: string;
+  title: string;
+  subtitle?: string;
+  priority: number;
+  meters?: HostMeter[];
+  keyValues?: Array<{
+    label: string;
+    value: string;
+    tone?: WorkItemTone;
+    layout?: "row" | "hero" | "subline" | "heading" | "divider";
+  }>;
+  rows?: HostRow[];
+  hiddenRowCount?: number;
+  hiddenRowLabel?: string;
+  error?: string;
+}
+
+export interface CustomWidget {
+  id: string;
+  pluginId: string;
+  title: string;
+  subtitle?: string;
+  host?: string;
+  priority: number;
+  meters?: HostMeter[];
+  keyValues?: Array<{
+    label: string;
+    value: string;
+    tone?: WorkItemTone;
+    layout?: "row" | "hero" | "subline" | "heading" | "divider";
+  }>;
+  rows?: HostRow[];
+  emptyHint?: string;
+  error?: string;
+}
+
+export interface AttentionItem {
+  id: string;
+  severity: Severity;
+  category: "agent" | "bot" | "pr" | "task" | "meeting" | "quota" | "host" | "custom";
+  title: string;
+  subtitle: string;
+  host: string;
+  pluginId: string;
+  sinceMs?: number;
+  action?: PluginActionRef;
+}
+
+export interface BridgeEvent {
+  id: string;
+  at: number;
+  host: string;
+  severity: Severity;
+  kind: string;
+  title: string;
+  detail?: string;
+}
+
+export interface MachineInfo {
+  id: string;
+  hostname: string;
+  os: string;
+  arch: string;
+  role: "standalone" | "hub" | "spoke";
+  tailscaleIp?: string;
+  tailscaleName?: string;
+  online: boolean;
+  lastSeenMs: number;
+  cpuPct?: number;
+  memPct?: number;
+  batteryPct?: number | null;
+  agentCount: number;
+  attentionCount: number;
+}
+
+export interface PluginHealth {
+  id: string;
+  name: string;
+  description: string;
+  kind: PluginKind;
+  scope: PluginScope;
+  source: "builtin" | "user";
+  enabled: boolean;
+  detected: boolean;
+  status: "ok" | "idle" | "error" | "disabled" | "undetected";
+  lastRunMs?: number;
+  durationMs?: number;
+  error?: string;
+  pollIntervalMs: number;
+  actions: string[];
+  mcpTools: string[];
+}
+
+export interface PluginCollectResult {
+  agents?: AgentItem[];
+  recentAgents?: AgentItem[];
+  bots?: BotItem[];
+  workLanes?: WorkLane[];
+  usage?: Partial<UsageSnapshot>;
+  hostSections?: HostSection[];
+  customWidgets?: CustomWidget[];
+  attention?: AttentionItem[];
+  machineMeta?: Partial<Pick<MachineInfo, "cpuPct" | "memPct" | "batteryPct" | "tailscaleIp" | "tailscaleName">>;
+}
+
+export interface PluginActionResult {
+  ok: boolean;
+  message: string;
+  data?: unknown;
+  refresh?: boolean;
+}
+
+export interface PluginActionSpec {
+  id: string;
+  description: string;
+  mutating?: boolean;
+  inputSchema?: Record<string, unknown>;
+  run: (ctx: PluginContext, args: Record<string, unknown>) => Promise<PluginActionResult> | PluginActionResult;
+}
+
+export interface PluginMcpToolSpec {
+  name: string;
+  description: string;
+  readOnly?: boolean;
+  inputSchema: Record<string, unknown>;
+  run: (ctx: PluginContext, args: Record<string, unknown>) => Promise<unknown> | unknown;
+}
+
+export interface PluginContext {
+  host: string;
+  machineId: string;
+  config: Record<string, unknown>;
+  globalConfig: BridgeConfig;
+  cacheDir: string;
+  stateDir: string;
+  nowMs: () => number;
+  log: (level: "info" | "warn" | "error", msg: string) => void;
+}
+
+export interface PluginManifest {
+  id: string;
+  name: string;
+  version: string;
+  description: string;
+  kind: PluginKind;
+  scope: PluginScope;
+  pollIntervalMs: number;
+  configHint?: string;
+  detect?: (ctx: PluginContext) => Promise<boolean> | boolean;
+  collect: (ctx: PluginContext) => Promise<PluginCollectResult> | PluginCollectResult;
+  actions?: Record<string, PluginActionSpec>;
+  mcpTools?: PluginMcpToolSpec[];
+}
+
+export interface NodeSnapshot {
+  machine: MachineInfo;
+  generatedAt: number;
+  agents: AgentItem[];
+  recentAgents: AgentItem[];
+  bots: BotItem[];
+  workLanes: WorkLane[];
+  usage: UsageSnapshot | null;
+  hostSections: HostSection[];
+  customWidgets: CustomWidget[];
+  attention: AttentionItem[];
+  plugins: PluginHealth[];
+}
+
+export interface BridgeSnapshot {
+  generatedAt: number;
+  localMachineId: string;
+  localHostname: string;
+  role: "standalone" | "hub" | "spoke";
+  hubConnected?: boolean;
+  machines: MachineInfo[];
+  agents: AgentItem[];
+  recentAgents: AgentItem[];
+  bots: BotItem[];
+  workLanes: WorkLane[];
+  usage: UsageSnapshot | null;
+  hostSections: HostSection[];
+  customWidgets: CustomWidget[];
+  attention: AttentionItem[];
+  events: BridgeEvent[];
+  plugins: PluginHealth[];
+}
+
+export type TabLayoutMode = "auto" | "columns" | "grid" | "rows";
+
+export interface TabConfig {
+  /** Unique lowercase slug (e.g. "cmd", "work", "desk", "plugins", "ops", "biz") */
+  id: string;
+  /** Header tab label (defaults to id.toUpperCase()) */
+  label: string;
+  /** Optional ordered list of plugin IDs (or "usage") to display on this tab */
+  plugins?: string[];
+  /** Layout arrangement for plugins on this tab */
+  layout?: TabLayoutMode;
+  /** Optional max column count (1..4) */
+  columns?: number;
+  /** Hide this tab from the tab bar (useful for hiding default tabs) */
+  hidden?: boolean;
+  /** When true, plugins listed here are moved off their default tabs instead of mirrored */
+  exclusive?: boolean;
+}
+
+export interface PluginPlacementConfig {
+  /** Target tab id ("work", "desk", or any custom tab id — auto-creates the tab if undeclared!) */
+  tab?: string;
+  /** Numeric sort order override (lower = further left / higher up) */
+  priority?: number;
+  /** Hide plugin output from TUI while keeping daemon collection & MCP tools active */
+  hidden?: boolean;
+}
+
+export interface CustomThemeConfig {
+  /** Theme slug (e.g. "catppuccin", "gruvbox", "brand") */
+  name: string;
+  /** Display label shown in toast / palette */
+  label?: string;
+  /** Built-in base palette to inherit omitted colors from ("obsidian" | "midnight" | "daylight" | "omarchy") */
+  base?: "obsidian" | "midnight" | "daylight" | "omarchy";
+  bg?: string;
+  panel?: string;
+  panelFocus?: string;
+  raised?: string;
+  grid?: string;
+  white?: string;
+  text?: string;
+  muted?: string;
+  faint?: string;
+  blue?: string;
+  teal?: string;
+  green?: string;
+  amber?: string;
+  red?: string;
+  violet?: string;
+  heatLow?: string;
+  heatMid?: string;
+  heatHigh?: string;
+}
+
+export interface UiConfig {
+  /** Default theme name (built-in or custom theme from [themes.<name>]) */
+  theme?: string;
+  /** Default CMD view mode */
+  cmdMode?: "lanes" | "split" | "cards" | "graph" | "recent";
+  /** Default usage window */
+  usageWindow?: UsageWindowKey;
+  /** Initial tab id on launch */
+  defaultTab?: string;
+  /** Default sub-agent display in BOARD/CARDS (false = nested, true = flat) */
+  showSubAgents?: boolean;
+  /** If true, render ONLY tabs listed in [[tabs]] instead of merging with default tabs */
+  replaceDefaultTabs?: boolean;
+  /** Custom or overridden tabs from [[tabs]] */
+  tabs: TabConfig[];
+  /** Per-plugin placement overrides (from [<plugin-id>] tab/priority/hidden or [plugins.placement.<id>]) */
+  placement: Record<string, PluginPlacementConfig>;
+  /** Custom color themes from [themes.<name>] */
+  themes: Record<string, CustomThemeConfig>;
+}
+
+export interface BridgeConfig {
+  machineName: string;
+  role: "standalone" | "hub" | "spoke";
+  port: number;
+  bindHost: string;
+  socketPath: string;
+  hubUrl: string;
+  authToken: string;
+  mcp: {
+    enabled: boolean;
+    allowActions: string[];
+    authToken?: string;
+    trustTailscaleUsers?: string[];
+    trustTailscaleIps?: string[];
+    tailscaleReadOnly?: boolean;
+  };
+  plugins: {
+    disabled: string[];
+    userDirs: string[];
+    config: Record<string, Record<string, unknown>>;
+  };
+  ui: UiConfig;
+}
+
+export type SpokeWireMessage =
+  | { type: "hello"; token?: string; machine: MachineInfo }
+  | { type: "snapshot"; snapshot: NodeSnapshot }
+  | { type: "action_result"; requestId: string; result: PluginActionResult }
+  | { type: "ping"; at: number };
+
+export type HubWireMessage =
+  | { type: "welcome"; hubHost: string; at: number }
+  | { type: "snapshot"; snapshot: BridgeSnapshot }
+  | { type: "action"; requestId: string; pluginId: string; actionId: string; args: Record<string, unknown> }
+  | { type: "pong"; at: number }
+  | { type: "error"; message: string };

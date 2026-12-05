@@ -1,0 +1,514 @@
+import { timingSafeEqual } from "node:crypto";
+import { chmodSync, mkdirSync, unlinkSync } from "node:fs";
+import { createServer as createHttpServer, type IncomingMessage, type ServerResponse } from "node:http";
+import { createServer as createNetServer, type Socket } from "node:net";
+import { dirname } from "node:path";
+import type {
+  BridgeConfig,
+  HubWireMessage,
+  PluginActionResult,
+  SpokeWireMessage,
+} from "@tui-bridge/sdk";
+import { WebSocket, WebSocketServer } from "ws";
+import { loadAllPlugins } from "./loader.ts";
+import { BridgeMcpServer } from "./mcp.ts";
+import { BridgeStore } from "./store.ts";
+
+function readBody(req: IncomingMessage, maxBytes = 2 * 1024 * 1024): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let total = 0;
+    req.on("data", (c: Buffer) => {
+      total += c.length;
+      if (total > maxBytes) {
+        reject(new Error("Request body too large"));
+        req.destroy();
+        return;
+      }
+      chunks.push(c);
+    });
+    req.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
+    req.on("error", reject);
+  });
+}
+
+function tokensEqual(provided: string, expected: string): boolean {
+  if (!provided || !expected) return false;
+  const a = Buffer.from(provided, "utf8");
+  const b = Buffer.from(expected, "utf8");
+  return a.length === b.length && timingSafeEqual(a, b);
+}
+
+function extractBearerToken(req: IncomingMessage): string {
+  const auth = req.headers["authorization"] || "";
+  if (auth.toLowerCase().startsWith("bearer ")) {
+    return auth.slice(7).trim();
+  }
+  const url = new URL(req.url || "/", "http://localhost");
+  return url.searchParams.get("token") || "";
+}
+
+function isAuthorized(req: IncomingMessage, authToken: string): boolean {
+  if (!authToken) return true;
+  return tokensEqual(extractBearerToken(req), authToken);
+}
+
+function isLoopbackBind(bindHost: string): boolean {
+  return bindHost === "127.0.0.1" || bindHost === "::1" || bindHost === "localhost";
+}
+
+function isLoopbackRemote(req: IncomingMessage): boolean {
+  const addr = req.socket?.remoteAddress || "";
+  return addr === "127.0.0.1" || addr === "::1" || addr === "::ffff:127.0.0.1";
+}
+
+function resolveMcpAuth(req: IncomingMessage, config: BridgeConfig): "token" | "tailscale" | "none" {
+  const daemonTok = config.authToken || "";
+  const mcpTok = config.mcp.authToken || "";
+  if (!daemonTok && !mcpTok) return "token";
+
+  const provided = extractBearerToken(req);
+  if (provided) {
+    if ((daemonTok && tokensEqual(provided, daemonTok)) || (mcpTok && tokensEqual(provided, mcpTok))) {
+      return "token";
+    }
+  }
+
+  // Tailscale identity headers are only trusted when daemon binds strictly to loopback
+  // and the incoming TCP peer is loopback (i.e. proxied by local `tailscale serve`).
+  if (isLoopbackBind(config.bindHost) && isLoopbackRemote(req)) {
+    const trustedUsers = (config.mcp.trustTailscaleUsers ?? []).map((u) => u.trim().toLowerCase()).filter(Boolean);
+    const tsUser = String(req.headers["tailscale-user-login"] || "").trim().toLowerCase();
+    if (tsUser && trustedUsers.includes(tsUser)) {
+      return "tailscale";
+    }
+
+    const trustedIps = (config.mcp.trustTailscaleIps ?? []).map((ip) => ip.trim()).filter(Boolean);
+    const xff = String(req.headers["x-forwarded-for"] || "").split(",")[0]?.trim() || "";
+    if (xff && trustedIps.includes(xff)) {
+      return "tailscale";
+    }
+  }
+
+  return "none";
+}
+
+export class BridgeDaemon {
+  readonly config: BridgeConfig;
+  store!: BridgeStore;
+  mcp!: BridgeMcpServer;
+
+  private unixServer?: ReturnType<typeof createNetServer>;
+  private httpServer?: ReturnType<typeof createHttpServer>;
+  private wss?: WebSocketServer;
+  private readonly unixSubscribers = new Set<Socket>();
+  private readonly wsClients = new Set<WebSocket>();
+  private readonly spokeSockets = new Map<string, { ws: WebSocket; machineId: string }>();
+  private readonly pendingRemoteActions = new Map<
+    string,
+    { resolve: (res: PluginActionResult) => void; timer: NodeJS.Timeout }
+  >();
+  private spokeClient?: WebSocket;
+  private spokeReconnectTimer?: NodeJS.Timeout;
+  private stopped = false;
+
+  constructor(config: BridgeConfig) {
+    this.config = config;
+  }
+
+  async start(options: { enableHttp?: boolean; enableUnix?: boolean } = {}): Promise<void> {
+    const plugins = await loadAllPlugins(this.config, (msg) => {
+      process.stderr.write(`[tui-bridge] ${msg}\n`);
+    });
+    this.store = new BridgeStore(this.config, plugins);
+    this.mcp = new BridgeMcpServer(this.store);
+
+    this.store.setRemoteActionDispatcher((targetHost, pluginId, actionId, args) =>
+      this.forwardActionToSpoke(targetHost, pluginId, actionId, args),
+    );
+
+    await this.store.start();
+
+    this.store.subscribe((snapshot) => {
+      const payload = `${JSON.stringify({ type: "snapshot", snapshot })}\n`;
+      for (const sock of this.unixSubscribers) {
+        if (!sock.destroyed) sock.write(payload);
+      }
+      const wsPayload = JSON.stringify({ type: "snapshot", snapshot } satisfies HubWireMessage);
+      for (const ws of this.wsClients) {
+        if (ws.readyState === WebSocket.OPEN) ws.send(wsPayload);
+      }
+      if (this.spokeClient && this.spokeClient.readyState === WebSocket.OPEN) {
+        const msg: SpokeWireMessage = {
+          type: "snapshot",
+          snapshot: this.store.getLocalNodeSnapshot(),
+        };
+        this.spokeClient.send(JSON.stringify(msg));
+      }
+    });
+
+    if (options.enableUnix !== false) {
+      this.startUnixSocket();
+    }
+    if (options.enableHttp !== false) {
+      await this.startHttpAndWs();
+    }
+    if (this.config.hubUrl) {
+      this.connectToHub();
+    }
+  }
+
+  async stop(): Promise<void> {
+    this.stopped = true;
+    if (this.spokeReconnectTimer) clearTimeout(this.spokeReconnectTimer);
+    this.spokeClient?.terminate();
+    this.mcp?.stop();
+    this.store?.stop();
+    for (const sock of this.unixSubscribers) sock.destroy();
+    this.unixSubscribers.clear();
+    if (this.unixServer) {
+      this.unixServer.close();
+      this.unixServer = undefined;
+      try {
+        unlinkSync(this.config.socketPath);
+      } catch {
+        // ignore
+      }
+    }
+    for (const ws of this.wsClients) ws.terminate();
+    this.wsClients.clear();
+    for (const { ws } of this.spokeSockets.values()) ws.terminate();
+    this.spokeSockets.clear();
+    this.wss?.close();
+    await new Promise<void>((resolve) => {
+      if (!this.httpServer) return resolve();
+      const timer = setTimeout(resolve, 1500);
+      timer.unref?.();
+      this.httpServer.close(() => {
+        clearTimeout(timer);
+        resolve();
+      });
+      this.httpServer.closeAllConnections?.();
+    });
+  }
+
+  private startUnixSocket(): void {
+    const sockPath = this.config.socketPath;
+    mkdirSync(dirname(sockPath), { recursive: true, mode: 0o700 });
+    try {
+      unlinkSync(sockPath);
+    } catch {
+      // ignore
+    }
+    const server = createNetServer((socket) => {
+      let buf = "";
+      socket.on("data", (chunk: Buffer) => {
+        buf += chunk.toString("utf8");
+        let idx = buf.indexOf("\n");
+        while (idx >= 0) {
+          const line = buf.slice(0, idx).trim();
+          buf = buf.slice(idx + 1);
+          if (line) void this.handleUnixMessage(socket, line);
+          idx = buf.indexOf("\n");
+        }
+      });
+      socket.on("close", () => this.unixSubscribers.delete(socket));
+      socket.on("error", () => this.unixSubscribers.delete(socket));
+    });
+    server.listen(sockPath, () => {
+      try {
+        chmodSync(sockPath, 0o600);
+      } catch {
+        // ignore
+      }
+    });
+    this.unixServer = server;
+  }
+
+  private async handleUnixMessage(socket: Socket, line: string): Promise<void> {
+    let req: Record<string, unknown>;
+    try {
+      req = JSON.parse(line) as Record<string, unknown>;
+    } catch {
+      socket.write(`${JSON.stringify({ type: "error", message: "Invalid JSON" })}\n`);
+      return;
+    }
+    const type = String(req["type"] || "");
+    if (type === "subscribe") {
+      this.unixSubscribers.add(socket);
+      socket.write(`${JSON.stringify({ type: "snapshot", snapshot: this.store.getBridgeSnapshot() })}\n`);
+      return;
+    }
+    if (type === "snapshot") {
+      socket.write(`${JSON.stringify({ type: "snapshot", snapshot: this.store.getBridgeSnapshot() })}\n`);
+      return;
+    }
+    if (type === "refresh") {
+      await this.store.refreshAll();
+      socket.write(`${JSON.stringify({ type: "snapshot", snapshot: this.store.getBridgeSnapshot() })}\n`);
+      return;
+    }
+    if (type === "action") {
+      const res = await this.store.runAction(
+        String(req["pluginId"] || ""),
+        String(req["actionId"] || ""),
+        (req["args"] as Record<string, unknown>) ?? {},
+        typeof req["host"] === "string" ? req["host"] : undefined,
+      );
+      socket.write(`${JSON.stringify({ type: "action_result", id: req["id"], result: res })}\n`);
+    }
+  }
+
+  private startHttpAndWs(): Promise<void> {
+    return new Promise((resolve, reject) => {
+      const server = createHttpServer((req, res) => {
+        void this.handleHttp(req, res);
+      });
+      const wss = new WebSocketServer({ noServer: true });
+
+      server.on("upgrade", (req, socket, head) => {
+        if (!isAuthorized(req, this.config.authToken)) {
+          socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n");
+          socket.destroy();
+          return;
+        }
+        const url = new URL(req.url || "/", "http://localhost");
+        if (url.pathname === "/ws/client" || url.pathname === "/ws/spoke") {
+          wss.handleUpgrade(req, socket, head, (ws) => {
+            if (url.pathname === "/ws/client") this.handleClientWs(ws);
+            else this.handleSpokeWs(ws);
+          });
+        } else {
+          socket.destroy();
+        }
+      });
+
+      server.on("error", reject);
+      server.listen(this.config.port, this.config.bindHost, () => resolve());
+      this.httpServer = server;
+      this.wss = wss;
+    });
+  }
+
+  private async handleHttp(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const url = new URL(req.url || "/", "http://localhost");
+
+    if (url.pathname === "/health") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          ok: true,
+          host: this.store.hostname,
+          role: this.config.role,
+          machines: this.store.getBridgeSnapshot().machines.length,
+        }),
+      );
+      return;
+    }
+
+    if (url.pathname === "/mcp") {
+      if (!this.config.mcp.enabled) {
+        res.writeHead(404, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "MCP disabled" }));
+        return;
+      }
+      const authMode = resolveMcpAuth(req, this.config);
+      if (authMode === "none") {
+        res.writeHead(401, {
+          "Content-Type": "application/json",
+          "WWW-Authenticate": 'Bearer realm="tui-bridge-mcp"',
+        });
+        res.end(
+          JSON.stringify({
+            error: "Unauthorized",
+            auth: "bearer",
+            oauth: false,
+            header: "Authorization: Bearer <token>",
+            hint: "Authenticate with 'Authorization: Bearer <token>' (no OAuth). Token lives in ~/.config/tui-bridge/config.toml under [mcp] auth_token or [daemon] auth_token, or enable [mcp] trust_tailscale_users on the Hub.",
+          }),
+        );
+        return;
+      }
+      const body = req.method === "POST" ? await readBody(req) : "";
+      const readOnlyOnly = authMode === "tailscale" && this.config.mcp.tailscaleReadOnly !== false;
+      await this.mcp.handleHttpRequest(req, res, body, { readOnlyOnly });
+      return;
+    }
+
+    if (!isAuthorized(req, this.config.authToken)) {
+      res.writeHead(401, {
+        "Content-Type": "application/json",
+        "WWW-Authenticate": 'Bearer realm="tui-bridge"',
+      });
+      res.end(
+        JSON.stringify({
+          error: "Unauthorized",
+          auth: "bearer",
+          oauth: false,
+          header: "Authorization: Bearer <token>",
+        }),
+      );
+      return;
+    }
+
+    if (url.pathname === "/api/snapshot" && req.method === "GET") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify(this.store.getBridgeSnapshot()));
+      return;
+    }
+
+    if (url.pathname === "/api/refresh" && req.method === "POST") {
+      await this.store.refreshAll();
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify(this.store.getBridgeSnapshot()));
+      return;
+    }
+
+    if (url.pathname === "/api/action" && req.method === "POST") {
+      try {
+        const body = JSON.parse(await readBody(req)) as Record<string, unknown>;
+        const result = await this.store.runAction(
+          String(body["pluginId"] || ""),
+          String(body["actionId"] || ""),
+          (body["args"] as Record<string, unknown>) ?? {},
+          typeof body["host"] === "string" ? body["host"] : undefined,
+        );
+        res.writeHead(result.ok ? 200 : 400, { "Content-Type": "application/json" });
+        res.end(JSON.stringify(result));
+      } catch (err) {
+        res.writeHead(400, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: false, message: err instanceof Error ? err.message : "Bad request" }));
+      }
+      return;
+    }
+
+    res.writeHead(404, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ error: "Not found" }));
+  }
+
+  private handleClientWs(ws: WebSocket): void {
+    this.wsClients.add(ws);
+    ws.send(JSON.stringify({ type: "snapshot", snapshot: this.store.getBridgeSnapshot() } satisfies HubWireMessage));
+    ws.on("close", () => this.wsClients.delete(ws));
+    ws.on("error", () => this.wsClients.delete(ws));
+  }
+
+  private handleSpokeWs(ws: WebSocket): void {
+    let spokeHost = "";
+    let spokeMachineId = "";
+
+    ws.send(JSON.stringify({ type: "welcome", hubHost: this.store.hostname, at: Date.now() } satisfies HubWireMessage));
+
+    ws.on("message", (raw) => {
+      let msg: SpokeWireMessage;
+      try {
+        msg = JSON.parse(String(raw)) as SpokeWireMessage;
+      } catch {
+        return;
+      }
+      if (msg.type === "hello") {
+        spokeHost = msg.machine.hostname;
+        spokeMachineId = msg.machine.id;
+        this.spokeSockets.set(spokeHost, { ws, machineId: spokeMachineId });
+      } else if (msg.type === "snapshot") {
+        spokeHost = msg.snapshot.machine.hostname;
+        spokeMachineId = msg.snapshot.machine.id;
+        this.spokeSockets.set(spokeHost, { ws, machineId: spokeMachineId });
+        this.store.upsertRemoteNode(msg.snapshot);
+      } else if (msg.type === "action_result") {
+        const pending = this.pendingRemoteActions.get(msg.requestId);
+        if (pending) {
+          clearTimeout(pending.timer);
+          this.pendingRemoteActions.delete(msg.requestId);
+          pending.resolve(msg.result);
+        }
+      } else if (msg.type === "ping") {
+        ws.send(JSON.stringify({ type: "pong", at: Date.now() } satisfies HubWireMessage));
+      }
+    });
+
+    const cleanup = () => {
+      if (spokeHost && this.spokeSockets.get(spokeHost)?.ws === ws) {
+        this.spokeSockets.delete(spokeHost);
+      }
+      if (spokeMachineId) {
+        this.store.markRemoteNodeOffline(spokeMachineId);
+      }
+    };
+    ws.on("close", cleanup);
+    ws.on("error", cleanup);
+  }
+
+  private forwardActionToSpoke(
+    targetHost: string,
+    pluginId: string,
+    actionId: string,
+    args: Record<string, unknown>,
+  ): Promise<PluginActionResult> {
+    const spoke = this.spokeSockets.get(targetHost);
+    if (!spoke || spoke.ws.readyState !== WebSocket.OPEN) {
+      return Promise.resolve({ ok: false, message: `Machine "${targetHost}" is not connected` });
+    }
+    const requestId = `act-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        this.pendingRemoteActions.delete(requestId);
+        resolve({ ok: false, message: `Timed out waiting for ${targetHost}` });
+      }, 10_000);
+      this.pendingRemoteActions.set(requestId, { resolve, timer });
+      const msg: HubWireMessage = { type: "action", requestId, pluginId, actionId, args };
+      spoke.ws.send(JSON.stringify(msg));
+    });
+  }
+
+  private connectToHub(attempt = 0): void {
+    if (this.stopped || !this.config.hubUrl) return;
+    const base = this.config.hubUrl.replace(/\/$/, "");
+    const wsUrl = base.replace(/^http:/i, "ws:").replace(/^https:/i, "wss:") + "/ws/spoke";
+    const headers: Record<string, string> = {};
+    if (this.config.authToken) headers["Authorization"] = `Bearer ${this.config.authToken}`;
+
+    const ws = new WebSocket(wsUrl, { headers });
+    this.spokeClient = ws;
+
+    ws.on("open", () => {
+      attempt = 0;
+      this.store.setHubConnected(true);
+      const local = this.store.getLocalNodeSnapshot();
+      ws.send(JSON.stringify({ type: "hello", machine: local.machine } satisfies SpokeWireMessage));
+      ws.send(JSON.stringify({ type: "snapshot", snapshot: local } satisfies SpokeWireMessage));
+    });
+
+    ws.on("message", async (raw) => {
+      let msg: HubWireMessage;
+      try {
+        msg = JSON.parse(String(raw)) as HubWireMessage;
+      } catch {
+        return;
+      }
+      if (msg.type === "action") {
+        const result = await this.store.runAction(msg.pluginId, msg.actionId, msg.args);
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.send(
+            JSON.stringify({
+              type: "action_result",
+              requestId: msg.requestId,
+              result,
+            } satisfies SpokeWireMessage),
+          );
+        }
+      }
+    });
+
+    const scheduleReconnect = () => {
+      this.store.setHubConnected(false);
+      if (this.stopped) return;
+      const delay = Math.min(30_000, 1500 * Math.pow(1.6, Math.min(attempt, 8)));
+      this.spokeReconnectTimer = setTimeout(() => this.connectToHub(attempt + 1), delay);
+    };
+    ws.on("close", scheduleReconnect);
+    ws.on("error", () => {
+      // close event handles reconnect
+    });
+  }
+}

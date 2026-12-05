@@ -1,0 +1,148 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { describe, it } from "node:test";
+import { definePlugin, formatAge, formatCompactNumber, parseToml, verifyPlugin } from "../src/index.ts";
+import { loadConfig } from "../src/config.ts";
+
+describe("@tui-bridge/sdk", () => {
+  it("parses TOML sections, arrays, booleans, numbers, and [[array-of-tables]]", () => {
+    const raw = `
+# comment
+[daemon]
+role = "hub"
+port = 7742
+enabled = true
+
+[mcp]
+allow_actions = ["work-todoist:complete", "agents-herdr:focus"]
+
+[[calendar]]
+label = "Work"
+ics = "https://example.com/a.ics"
+
+[[calendar]]
+label = "Personal"
+ics = "https://example.com/b.ics"
+`;
+    const parsed = parseToml(raw);
+    assert.deepEqual(parsed["daemon"], { role: "hub", port: 7742, enabled: true });
+    assert.deepEqual(parsed["mcp"], {
+      allow_actions: ["work-todoist:complete", "agents-herdr:focus"],
+    });
+    assert.equal(Array.isArray(parsed["calendar"]), true);
+    assert.equal((parsed["calendar"] as unknown[]).length, 2);
+  });
+
+  it("verifies valid and invalid plugin manifests", async () => {
+    const plugin = definePlugin({
+      id: "sample-widget",
+      name: "Sample Widget",
+      version: "0.1.0",
+      description: "Test plugin",
+      kind: "work-source",
+      scope: "account",
+      pollIntervalMs: 10_000,
+      collect: () => ({
+        workLanes: [
+          {
+            id: "sample",
+            pluginId: "sample-widget",
+            title: "SAMPLE",
+            priority: 50,
+            items: [{ id: "1", title: "Hello", meta: "now" }],
+            emptyHint: "Empty",
+          },
+        ],
+      }),
+    });
+
+    const cfg = loadConfig("/nonexistent/config.toml");
+    const report = await verifyPlugin(plugin, {
+      host: "test-host",
+      machineId: "test-id",
+      config: {},
+      globalConfig: cfg,
+      cacheDir: "/tmp",
+      stateDir: "/tmp",
+      nowMs: () => 1_700_000_000_000,
+      log: () => {},
+    });
+
+    assert.equal(report.ok, true);
+    assert.equal(report.detected, true);
+    assert.equal(report.summary.workLanes, 1);
+  });
+
+  it("formats compact numbers and relative ages", () => {
+    assert.equal(formatCompactNumber(1_760_000_000), "1.76B");
+    assert.equal(formatCompactNumber(35_450_000), "35.45M");
+    assert.equal(formatCompactNumber(1_500), "1.5K");
+    const now = 1_700_000_000_000;
+    assert.equal(formatAge(now - 20_000, now), "NOW");
+    assert.equal(formatAge(now - 5 * 60_000, now), "5m");
+    assert.equal(formatAge(now - 3 * 3600_000, now), "3h");
+  });
+
+  it("loads [ui], [[tabs]], plugin placement overrides, and [themes.<name>] from config.toml", () => {
+    const dir = mkdtempSync(join(tmpdir(), "tui-bridge-sdk-cfg-"));
+    try {
+      const cfgPath = join(dir, "config.toml");
+      writeFileSync(
+        cfgPath,
+        `
+[ui]
+theme = "catppuccin"
+cmd_mode = "split"
+usage_window = "30d"
+default_tab = "ops"
+show_sub_agents = true
+
+[[tabs]]
+id = "ops"
+label = "OPS"
+plugins = ["work-github", "usage", "desk-docker"]
+layout = "columns"
+columns = 3
+exclusive = true
+
+[http-health]
+urls = ["https://example.com/health"]
+tab = "infra"
+priority = 12
+
+[plugins.placement.work-todoist]
+priority = 5
+hidden = false
+
+[themes.catppuccin]
+label = "Catppuccin Mocha"
+base = "obsidian"
+bg = "#1e1e2e"
+panel = "#181825"
+blue = "#89b4fa"
+teal = "#94e2d5"
+`,
+        "utf8",
+      );
+      const cfg = loadConfig(cfgPath);
+      assert.equal(cfg.ui.theme, "catppuccin");
+      assert.equal(cfg.ui.cmdMode, "split");
+      assert.equal(cfg.ui.usageWindow, "30d");
+      assert.equal(cfg.ui.defaultTab, "ops");
+      assert.equal(cfg.ui.showSubAgents, true);
+      assert.equal(cfg.ui.tabs.length, 1);
+      assert.equal(cfg.ui.tabs[0]?.id, "ops");
+      assert.deepEqual(cfg.ui.tabs[0]?.plugins, ["work-github", "usage-aggregator", "desk-docker"]);
+      assert.equal(cfg.ui.tabs[0]?.exclusive, true);
+      assert.equal(cfg.ui.placement["http-health"]?.tab, "infra");
+      assert.equal(cfg.ui.placement["http-health"]?.priority, 12);
+      assert.equal(cfg.ui.placement["work-todoist"]?.priority, 5);
+      assert.equal(cfg.ui.themes["catppuccin"]?.bg, "#1e1e2e");
+      assert.equal(cfg.ui.themes["catppuccin"]?.blue, "#89b4fa");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});

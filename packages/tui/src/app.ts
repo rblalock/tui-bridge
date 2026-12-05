@@ -1,0 +1,2159 @@
+import {
+  formatAge,
+  type AgentItem,
+  type BridgeSnapshot,
+  type PluginActionRef,
+  type PluginActionResult,
+  type UiConfig,
+  type UsageWindowKey,
+  type WorkItem,
+  type WorkLane,
+} from "@tui-bridge/sdk";
+import {
+  center,
+  createFilter,
+  Dialog,
+  drawBox,
+  drawMatches,
+  type Frame,
+  inset,
+  type Key,
+  Listbox,
+  matchesShortcut,
+  paint,
+  type Rect,
+  runApp,
+  scrollIntoView,
+  split,
+  Table,
+  Tabs,
+  text,
+  truncate,
+  widthOf,
+} from "tui";
+import { agentServer } from "tui/agent";
+import { layoutTierOf, split2, split3, type LayoutTier } from "./layout.ts";
+import { isOmarchyPresent, loadOmarchyPalette, watchOmarchyTheme } from "./omarchy.ts";
+import {
+  AgentGraphPrimitive,
+  AgentGrid,
+  AgentInspectorPrimitive,
+  type BridgeActionsApi,
+  BridgeController,
+  type BridgeTab,
+  buildAgentHierarchy,
+  type CmdMode,
+  CommandPalettePrimitive,
+  DeskSectionPrimitive,
+  paintAgentGridPixels,
+  paintDeskSectionPixels,
+  paintUsagePanelPixels,
+  UsagePanelPrimitive,
+  WorkLanePrimitive,
+} from "./primitives.ts";
+import {
+  type BridgeThemeName,
+  type CurveHoverHit,
+  inkOn,
+  PALETTES,
+  PixelSurface,
+  resolvePalette,
+  type SurfacePalette,
+  writeOnPanel,
+  writeSplitOnPanel,
+} from "./surface.ts";
+import {
+  collectTabWidgets,
+  computeUnifiedTabLayout,
+  type ResolvedTab,
+  type ResolvedTabLayout,
+  resolveTabs,
+} from "./tabs.ts";
+import { bridgeTheme, statusColorNum, toneColorNum, tuiThemeFor } from "./theme.ts";
+
+export type { BridgeTab, CmdMode, BridgeActionsApi, BridgeThemeName };
+
+export interface BridgeUiCallbacks {
+  onRefresh?: () => void;
+  onAction?: (action: PluginActionRef) => Promise<PluginActionResult> | PluginActionResult;
+  onQuit?: () => void;
+}
+
+export interface BridgeUiState {
+  tab: BridgeTab;
+  cmdMode: CmdMode;
+  usageWindow: UsageWindowKey;
+  theme: BridgeThemeName;
+  selectedHost: string;
+  selectedAgentIndex: number;
+  activeWorkLaneIndex: number;
+  showSubAgents: boolean;
+  graphZoom: "auto" | "compact" | "detailed";
+  graphPage: number;
+  paletteOpen: boolean;
+  paletteQuery: string;
+  paletteIndex: number;
+  helpOpen: boolean;
+  inspectorAgent: AgentItem | null;
+  toast: string;
+  toastAt: number;
+  connected: boolean;
+  connectionLabel: string;
+}
+
+export function createInitialUiState(
+  initialTheme?: BridgeThemeName,
+  uiConfig?: UiConfig,
+): BridgeUiState {
+  const autoTheme: BridgeThemeName =
+    initialTheme ?? uiConfig?.theme ?? (isOmarchyPresent() ? "omarchy" : "obsidian");
+  const resolvedTabs = resolveTabs(uiConfig);
+  const initialTab =
+    uiConfig?.defaultTab && resolvedTabs.some((t) => t.id === uiConfig.defaultTab)
+      ? uiConfig.defaultTab
+      : (resolvedTabs[0]?.id ?? "cmd");
+  return {
+    tab: initialTab,
+    cmdMode: uiConfig?.cmdMode ?? "lanes",
+    usageWindow: uiConfig?.usageWindow ?? "7d",
+    theme: autoTheme,
+    selectedHost: "",
+    selectedAgentIndex: 0,
+    activeWorkLaneIndex: 0,
+    showSubAgents: uiConfig?.showSubAgents ?? false,
+    graphZoom: "auto",
+    graphPage: 0,
+    paletteOpen: false,
+    paletteQuery: "",
+    paletteIndex: 0,
+    helpOpen: false,
+    inspectorAgent: null,
+    toast: "",
+    toastAt: 0,
+    connected: true,
+    connectionLabel: "local",
+  };
+}
+
+interface PaletteEntry {
+  id: string;
+  label: string;
+  onSelect: () => void;
+}
+
+interface ClickRegion {
+  rect: Rect;
+  onClick: () => void;
+}
+
+export function createBridgeView(
+  getSnapshot: () => BridgeSnapshot,
+  state: BridgeUiState,
+  callbacks: BridgeUiCallbacks = {},
+  uiConfig?: UiConfig,
+) {
+  const filter = createFilter();
+  const surface = new PixelSurface();
+  let liveOmarchyPalette: SurfacePalette | null = loadOmarchyPalette();
+  let clickRegions: ClickRegion[] = [];
+  const resolvedTabs: ResolvedTab[] = resolveTabs(uiConfig);
+  const customThemeNames = Object.keys(uiConfig?.themes ?? {});
+
+  function availableThemes(): BridgeThemeName[] {
+    const builtins: BridgeThemeName[] = isOmarchyPresent()
+      ? ["omarchy", "obsidian", "midnight", "daylight"]
+      : ["obsidian", "midnight", "daylight"];
+    const out: BridgeThemeName[] = [...builtins];
+    for (const name of customThemeNames) {
+      if (!out.includes(name)) out.push(name);
+    }
+    return out;
+  }
+
+  function currentTabSpec(): ResolvedTab {
+    return resolvedTabs.find((t) => t.id === state.tab) ?? resolvedTabs[0]!;
+  }
+
+  function activePalette(): SurfacePalette {
+    if (state.theme === "omarchy" && !uiConfig?.themes?.["omarchy"]) {
+      return liveOmarchyPalette ?? loadOmarchyPalette() ?? PALETTES.obsidian;
+    }
+    return resolvePalette(state.theme, uiConfig?.themes);
+  }
+
+  function setLiveOmarchyPalette(next: SurfacePalette) {
+    liveOmarchyPalette = next;
+    if (state.theme === "omarchy") {
+      setToast(`Theme · ${next.label}`);
+    }
+  }
+
+  function setToast(msg: string) {
+    state.toast = msg;
+    state.toastAt = Date.now();
+  }
+
+  function triggerAction(action: PluginActionRef) {
+    setToast(`Running ${action.label}…`);
+    Promise.resolve(callbacks.onAction?.(action))
+      .then((res) => {
+        if (res) setToast(res.ok ? `● ${res.message}` : `✕ ${res.message}`);
+      })
+      .catch((err) => {
+        setToast(`✕ ${err instanceof Error ? err.message : String(err)}`);
+      });
+  }
+
+  const actions: BridgeActionsApi = {
+    setTab(tab) {
+      state.tab = tab;
+      return true;
+    },
+    setCmdMode(mode) {
+      state.cmdMode = mode;
+      return true;
+    },
+    setUsageWindow(w) {
+      state.usageWindow = w;
+      setToast(`Usage · ${w.toUpperCase()}`);
+      return true;
+    },
+    cycleUsageWindow() {
+      const order: UsageWindowKey[] = ["24h", "7d", "30d", "90d"];
+      const next = order[(order.indexOf(state.usageWindow) + 1) % order.length]!;
+      actions.setUsageWindow(next);
+      return next;
+    },
+    setTheme(t) {
+      state.theme = t;
+      if (t === "omarchy") liveOmarchyPalette = loadOmarchyPalette();
+      setToast(`Theme · ${activePalette().label}`);
+      return true;
+    },
+    cycleTheme() {
+      const order = availableThemes();
+      const idx = order.indexOf(state.theme);
+      const next = order[(idx + 1 + order.length) % order.length]!;
+      actions.setTheme(next);
+      return next;
+    },
+    setHostFilter(host) {
+      state.selectedHost = host;
+      setToast(host ? `Host · ${host}` : "Host · all");
+      return true;
+    },
+    cycleHostFilter() {
+      const snap = getSnapshot();
+      const hosts = ["", ...snap.machines.map((m) => m.hostname)];
+      const next = hosts[(hosts.indexOf(state.selectedHost) + 1) % hosts.length] ?? "";
+      actions.setHostFilter(next);
+      return next;
+    },
+    openPalette(query = "") {
+      state.paletteOpen = true;
+      state.paletteQuery = query;
+      state.paletteIndex = 0;
+      state.helpOpen = false;
+      state.inspectorAgent = null;
+    },
+    closePalette() {
+      state.paletteOpen = false;
+      state.paletteIndex = 0;
+    },
+    toggleHelp(open) {
+      state.helpOpen = open ?? !state.helpOpen;
+    },
+    inspectAgent(agentId) {
+      const snap = getSnapshot();
+      const all = [...snap.agents, ...snap.recentAgents];
+      const found = all.find(
+        (a) => a.id === agentId || a.name.toLowerCase().includes(agentId.toLowerCase()),
+      );
+      if (!found) return false;
+      state.inspectorAgent = found;
+      return true;
+    },
+    closeInspector() {
+      state.inspectorAgent = null;
+    },
+    selectWorkLane(index) {
+      state.activeWorkLaneIndex = Math.max(0, index);
+    },
+    refresh() {
+      setToast("Refreshing…");
+      callbacks.onRefresh?.();
+    },
+    runAction(action) {
+      triggerAction(action);
+    },
+  };
+
+  function filteredAgents(snap: BridgeSnapshot): AgentItem[] {
+    const list = state.cmdMode === "recent" ? snap.recentAgents : snap.agents;
+    if (!state.selectedHost) return list;
+    return list.filter((a) => a.host === state.selectedHost || a.host === "cloud");
+  }
+
+  function buildTabPlan(rect: Rect, tab: ResolvedTab, snap: BridgeSnapshot, tier: LayoutTier): ResolvedTabLayout {
+    const { widgets, collapsedLanes } = collectTabWidgets(tab, resolvedTabs, snap, uiConfig, state.selectedHost);
+    state.activeWorkLaneIndex = Math.max(0, Math.min(state.activeWorkLaneIndex, Math.max(0, widgets.length - 1)));
+    return computeUnifiedTabLayout(rect, tab, widgets, collapsedLanes, tier, state.activeWorkLaneIndex);
+  }
+
+  function view(frame: Frame): void {
+    const snap = getSnapshot();
+    const pal = activePalette();
+    const tier = layoutTierOf(frame.rect);
+    const [headerRect, bodyRect, footerRect] = split3(frame.rect, "rows", [2, -1, 1]);
+    clickRegions = [];
+
+    const activeTab = currentTabSpec();
+    const isWidgetTab = activeTab.kind === "work" || activeTab.kind === "desk" || activeTab.kind === "custom";
+    const tabPlan = isWidgetTab ? buildTabPlan(bodyRect, activeTab, snap, tier) : null;
+
+    // ── PASS 1: Pixel-baked dark/light surface ──
+    surface.begin(frame.rect.columns, frame.rect.rows, pal);
+
+    let usageHover: CurveHoverHit | null = null;
+
+    if (activeTab.kind === "cmd") {
+      const [, mainRect] = split2(bodyRect, "rows", [1, -1], 1);
+      const agents = filteredAgents(snap);
+      if (agents.length === 0 || state.cmdMode === "graph" || tier === "compact" || state.cmdMode === "recent") {
+        surface.panel(mainRect);
+      } else {
+        const gridMode: "lanes" | "split" | "cards" =
+          state.cmdMode === "split" ? "split" : state.cmdMode === "cards" ? "cards" : "lanes";
+        paintAgentGridPixels(
+          surface,
+          mainRect,
+          agents,
+          state.selectedAgentIndex,
+          tier,
+          frame,
+          gridMode,
+          state.showSubAgents,
+        );
+      }
+    } else if (isWidgetTab && tabPlan) {
+      usageHover = paintUnifiedTabPixels(frame, bodyRect, tabPlan, snap);
+    } else if (activeTab.kind === "plugins") {
+      const [topRect, hintRect] = split2(bodyRect, "rows", [-1, 3], 1);
+      surface.panel(topRect);
+      surface.panel(hintRect, { bg: pal.panel });
+    }
+
+    surface.flush(frame);
+
+    // ── PASS 2: Crisp typography, native clickable components, and `definePrimitive` controls ──
+    BridgeController.Root(
+      frame,
+      {
+        id: "bridge-controller",
+        label: "Bridge Controller",
+        snapshot: snap,
+        tab: state.tab,
+        availableTabs: resolvedTabs.map((t) => t.id),
+        cmdMode: state.cmdMode,
+        usageWindow: state.usageWindow,
+        themeName: state.theme,
+        availableThemes: availableThemes(),
+        hostFilter: state.selectedHost,
+        paletteOpen: state.paletteOpen,
+        helpOpen: state.helpOpen,
+        inspectedAgentId: state.inspectorAgent?.id ?? "",
+        connected: state.connected,
+        actions,
+      },
+      (root) => BridgeController.Bar(root, headerRect),
+    );
+
+    drawHeader(frame, headerRect, snap, tier, pal);
+
+    if (activeTab.kind === "cmd") {
+      drawCmdText(frame, bodyRect, snap, tier, pal);
+    } else if (isWidgetTab && tabPlan) {
+      drawUnifiedTabText(frame, bodyRect, activeTab, tabPlan, snap, pal, usageHover);
+    } else if (activeTab.kind === "plugins") {
+      drawPluginsText(frame, bodyRect, snap, tier, pal);
+    }
+
+    drawFooter(frame, footerRect, tier, pal, tabPlan?.paged ?? false);
+
+    if (state.inspectorAgent) {
+      const ag = state.inspectorAgent;
+      AgentInspectorPrimitive.Root(
+        frame,
+        {
+          id: "agent-inspector",
+          label: "Agent Inspector",
+          item: ag,
+          localHostname: snap.localHostname,
+          pal,
+          onOpen: () => {
+            const act = ag.actions?.[0];
+            if (act) actions.runAction(act);
+            else setToast("No direct open action; press [c] to copy");
+          },
+          onCopy: (copied) => {
+            frame.copy(copied);
+            setToast(`Copied · ${copied}`);
+          },
+          onReply: (replyText) => {
+            const sendAct = ag.actions?.find((a) => a.id === "send");
+            if (!sendAct) {
+              setToast("Reply not supported for this agent");
+              return;
+            }
+            actions.runAction({
+              ...sendAct,
+              args: { ...(sendAct.args ?? {}), text: replyText },
+            });
+          },
+          onInterrupt: () => {
+            const stopAct = ag.actions?.find((a) => a.id === "interrupt");
+            if (stopAct) actions.runAction(stopAct);
+          },
+          onClose: () => actions.closeInspector(),
+        },
+        (root) => AgentInspectorPrimitive.Modal(root, frame.rect),
+      );
+    }
+    if (state.paletteOpen) drawCommandPalette(frame, snap, pal);
+    if (state.helpOpen) drawHelpDialog(frame, pal);
+  }
+
+  function paintUnifiedTabPixels(
+    frame: Frame,
+    rect: Rect,
+    plan: ResolvedTabLayout,
+    snap: BridgeSnapshot,
+  ): CurveHoverHit | null {
+    const pal = surface.palette;
+    if (plan.collapsedBar) {
+      surface.panel(plan.collapsedBar, { bg: pal.panel });
+    }
+    if (plan.items.length === 0) {
+      surface.panel(rect);
+      return null;
+    }
+    let usageHover: CurveHoverHit | null = null;
+    for (const entry of plan.items) {
+      const focused = entry.index === state.activeWorkLaneIndex && plan.items.some((x) => x.widget.kind !== "section");
+      if (entry.widget.kind === "usage") {
+        usageHover = paintUsagePanelPixels(
+          surface,
+          entry.rect,
+          snap,
+          state.usageWindow,
+          focused,
+          frame.pointer,
+          frame,
+        );
+      } else if (entry.widget.kind === "section") {
+        paintDeskSectionPixels(surface, entry.rect, entry.widget.section, frame);
+      } else {
+        surface.panel(entry.rect, { focused });
+      }
+    }
+    return usageHover;
+  }
+
+  function drawHeader(
+    frame: Frame,
+    rect: Rect,
+    snap: BridgeSnapshot,
+    tier: LayoutTier,
+    pal: SurfacePalette,
+  ): void {
+    const [row0] = split2(rect, "rows", [1, 1]);
+
+    // Clean, minimal tabs driven by resolvedTabs (default 4 tabs or customized via [[tabs]])
+    const tabItems = resolvedTabs.map((t) => {
+      let label = t.label;
+      if (t.kind === "cmd" && snap.agents.length > 0) {
+        label = `${t.label} (${snap.agents.length})`;
+      } else if (t.kind === "plugins" && tier === "compact" && t.label === "PLUGINS") {
+        label = "PLG";
+      }
+      return { value: t.id, label };
+    });
+
+    const onlineCount = snap.machines.filter((m) => m.online).length;
+    const hostDisplay = state.selectedHost
+      ? `● ${state.selectedHost}`
+      : onlineCount > 1
+        ? `● ${snap.localHostname} +${onlineCount - 1}`
+        : `● ${snap.localHostname}`;
+
+    const rightW = widthOf(hostDisplay) + 2;
+    const tabsRect: Rect = {
+      x: row0.x + 1,
+      y: row0.y,
+      columns: Math.max(10, row0.columns - rightW - 2),
+      rows: 1,
+    };
+
+    Tabs.Root(
+      frame,
+      {
+        id: "main-tabs",
+        label: "Navigation Tabs",
+        items: tabItems,
+        value: state.tab,
+        onValueChange: (val) => {
+          actions.setTab(val as BridgeTab);
+        },
+      },
+      (root) =>
+        Tabs.List(root, tabsRect, (listPart) => {
+          let tx = listPart.rect.x;
+          const ty = listPart.rect.y;
+          const maxX = listPart.rect.x + listPart.rect.columns;
+          for (const item of tabItems) {
+            const active = item.value === state.tab;
+            const pill = ` ${item.label} `;
+            const w = widthOf(pill);
+            if (tx + w > maxX) break;
+            text(
+              frame,
+              tx,
+              ty,
+              pill,
+              inkOn(active ? pal.white : pal.muted, active ? pal.raised : pal.bg, {
+                bold: active,
+              }),
+            );
+            tx += w;
+          }
+        }),
+    );
+
+    const hx = row0.x + Math.max(tabsRect.columns + 2, row0.columns - widthOf(hostDisplay) - 1);
+    text(
+      frame,
+      hx,
+      row0.y,
+      hostDisplay,
+      inkOn(state.connected ? pal.green : pal.red, pal.bg, { bold: false }),
+    );
+    if (snap.machines.length > 1) {
+      clickRegions.push({
+        rect: { x: hx, y: row0.y, columns: widthOf(hostDisplay), rows: 1 },
+        onClick: () => actions.cycleHostFilter(),
+      });
+    }
+    if (rect.rows >= 2) {
+      const ruleW = Math.max(0, rect.columns - 2);
+      if (ruleW > 0) {
+        writeOnPanel(frame, rect.x + 1, rect.y + 1, ruleW, "─".repeat(ruleW), pal.grid, pal.bg);
+      }
+    }
+  }
+
+  function drawCmdText(frame: Frame, rect: Rect, snap: BridgeSnapshot, tier: LayoutTier, pal: SurfacePalette): void {
+    const [topBar, mainRect] = split2(rect, "rows", [1, -1], 1);
+    const agents = filteredAgents(snap);
+
+    // Clickable BOARD / SPLIT / CARDS / GRAPH / RECENT mode pills with underlined shortcut letters
+    const modes: Array<{ id: CmdMode; label: string; keyIdx: number }> = [
+      { id: "lanes", label: "BOARD", keyIdx: 0 },
+      { id: "split", label: "SPLIT", keyIdx: 0 },
+      { id: "cards", label: "CARDS", keyIdx: 0 },
+      { id: "graph", label: "GRAPH", keyIdx: 0 },
+      { id: "recent", label: "RECENT", keyIdx: 1 },
+    ];
+    let mx = topBar.x + 1;
+    for (const m of modes) {
+      const active = state.cmdMode === m.id;
+      const pillBg = active ? pal.raised : pal.bg;
+      const pillFg = active ? pal.white : pal.muted;
+      const keyFg = active ? pal.white : pal.text;
+      const pill = ` ${m.label} `;
+      const w = widthOf(pill);
+      const before = ` ${m.label.slice(0, m.keyIdx)}`;
+      const keyChar = m.label.slice(m.keyIdx, m.keyIdx + 1);
+      const after = `${m.label.slice(m.keyIdx + 1)} `;
+      text(frame, mx, topBar.y, before, inkOn(pillFg, pillBg, { bold: active }));
+      text(frame, mx + widthOf(before), topBar.y, keyChar, inkOn(keyFg, pillBg, { bold: active, underline: true }));
+      text(frame, mx + widthOf(before) + widthOf(keyChar), topBar.y, after, inkOn(pillFg, pillBg, { bold: active }));
+      clickRegions.push({
+        rect: { x: mx, y: topBar.y, columns: w, rows: 1 },
+        onClick: () => actions.setCmdMode(m.id),
+      });
+      mx += w + 1;
+    }
+
+    const hierarchy = buildAgentHierarchy(agents);
+    if (hierarchy.childCount > 0 && (state.cmdMode === "lanes" || state.cmdMode === "cards")) {
+      const subSuffix = state.showSubAgents ? `BS: FLAT ` : `BS: NESTED (${hierarchy.childCount}) `;
+      const subPill = ` SU${subSuffix}`;
+      const sw = widthOf(subPill);
+      if (mx + sw < topBar.x + topBar.columns - 18) {
+        const subBg = state.showSubAgents ? pal.raised : pal.bg;
+        const subFg = state.showSubAgents ? pal.white : pal.violet;
+        text(frame, mx, topBar.y, " S", inkOn(subFg, subBg));
+        text(frame, mx + 2, topBar.y, "U", inkOn(pal.white, subBg, { bold: state.showSubAgents, underline: true }));
+        text(frame, mx + 3, topBar.y, subSuffix, inkOn(subFg, subBg));
+        clickRegions.push({
+          rect: { x: mx, y: topBar.y, columns: sw, rows: 1 },
+          onClick: () => {
+            state.showSubAgents = !state.showSubAgents;
+            setToast(state.showSubAgents ? "Sub-agents · FLAT" : "Sub-agents · NESTED");
+          },
+        });
+        mx += sw + 1;
+      }
+    }
+
+    if (state.cmdMode === "graph") {
+      const zoomSuffix =
+        state.graphZoom === "auto" ? "OOM: AUTO " : state.graphZoom === "compact" ? "OOM: COMPACT " : "OOM: BOX ";
+      const zoomLabel = ` Z${zoomSuffix}`;
+      const zw = widthOf(zoomLabel);
+      if (mx + zw < topBar.x + topBar.columns - 18) {
+        text(frame, mx, topBar.y, " ", inkOn(pal.teal, pal.bg));
+        text(frame, mx + 1, topBar.y, "Z", inkOn(pal.white, pal.bg, { underline: true }));
+        text(frame, mx + 2, topBar.y, zoomSuffix, inkOn(pal.teal, pal.bg));
+        clickRegions.push({
+          rect: { x: mx, y: topBar.y, columns: zw, rows: 1 },
+          onClick: () => {
+            const order: Array<"auto" | "compact" | "detailed"> = ["auto", "compact", "detailed"];
+            state.graphZoom = order[(order.indexOf(state.graphZoom) + 1) % order.length]!;
+            state.graphPage = 0;
+            setToast(`Graph zoom · ${state.graphZoom.toUpperCase()}`);
+          },
+        });
+        mx += zw + 1;
+      }
+    }
+
+    const reviewCount = agents.filter((a) => a.status === "review" || a.status === "blocked").length;
+    const workingCount = agents.filter((a) => a.status === "working").length;
+    const quietCount = agents.length - reviewCount - workingCount;
+    const summaryParts = [
+      reviewCount > 0 ? `${reviewCount} ready` : "",
+      workingCount > 0 ? `${workingCount} working` : "",
+      hierarchy.childCount > 0 ? `${hierarchy.childCount} sub` : "",
+      quietCount > 0 && hierarchy.childCount === 0 ? `${quietCount} sleeping` : "",
+    ].filter(Boolean);
+    if (summaryParts.length > 0) {
+      const s = summaryParts.join(" · ");
+      text(
+        frame,
+        topBar.x + Math.max(mx - topBar.x + 2, topBar.columns - s.length - 1),
+        topBar.y,
+        s,
+        inkOn(reviewCount > 0 ? pal.amber : pal.muted, pal.bg),
+      );
+    }
+
+    if (agents.length === 0) {
+      writeOnPanel(frame, mainRect.x + 2, mainRect.y + 1, mainRect.columns - 4, "No active agents", pal.white, pal.panel, { bold: true });
+      writeOnPanel(
+        frame,
+        mainRect.x + 2,
+        mainRect.y + 3,
+        mainRect.columns - 4,
+        "Click RECENT above (or press e) to browse the last 7 days of sessions.",
+        pal.muted,
+        pal.panel,
+      );
+      return;
+    }
+
+    if (state.cmdMode === "graph") {
+      drawCmdGraph(frame, mainRect, snap, agents, pal);
+      return;
+    }
+
+    if (tier === "compact" || state.cmdMode === "recent") {
+      const columns =
+        tier === "compact"
+          ? [
+              { label: "STATUS", width: 8 },
+              { label: "AGENT" },
+              { label: "AGE", width: 5, align: "right" as const },
+            ]
+          : [
+              { label: "STATUS", width: 12 },
+              { label: "AGENT" },
+              { label: "WORKSPACE", width: 22 },
+              { label: "HOST", width: 12 },
+              { label: "AGE", width: 6, align: "right" as const },
+            ];
+      const rows = agents.map((a) => ({
+        value: a.id,
+        cells:
+          tier === "compact"
+            ? [a.statusLabel.slice(0, 7), a.name, formatAge(a.sinceMs)]
+            : [a.statusLabel, `${a.kindLabel}: ${a.name}`, a.workspace, a.host, formatAge(a.sinceMs)],
+      }));
+      Table.Root(
+        frame,
+        {
+          id: "agents-table",
+          label: "Agents Table",
+          columns,
+          rows,
+          onValueChange: (val) => {
+            actions.inspectAgent(val);
+          },
+        },
+        (root) =>
+          Table.Content(root, {
+            x: mainRect.x + 1,
+            y: mainRect.y + 1,
+            columns: Math.max(4, mainRect.columns - 2),
+            rows: Math.max(1, mainRect.rows - 2),
+          }),
+      );
+      return;
+    }
+
+    const gridMode: "lanes" | "split" | "cards" =
+      state.cmdMode === "split" ? "split" : state.cmdMode === "cards" ? "cards" : "lanes";
+    AgentGrid.Root(
+      frame,
+      {
+        id: "agent-grid",
+        label: "Agent Grid",
+        agents,
+        selectedIndex: state.selectedAgentIndex,
+        mode: gridMode,
+        showSubAgents: state.showSubAgents,
+        tier,
+        pal,
+        localHostname: snap.localHostname,
+        onSelectIndex: (idx) => {
+          state.selectedAgentIndex = idx;
+        },
+        onInspect: (agent) => {
+          actions.inspectAgent(agent.id);
+        },
+        onRunPrimaryAction: (agent) => {
+          const act = agent.actions?.[0];
+          if (act) actions.runAction(act);
+          else actions.inspectAgent(agent.id);
+        },
+        onCopyCommand: (agent, copyFn) => {
+          const textToCopy =
+            agent.jump?.resumeCommand ||
+            agent.jump?.url ||
+            (agent.host !== snap.localHostname ? `ssh ${agent.host}` : agent.name);
+          copyFn(textToCopy);
+          setToast(`Copied · ${textToCopy}`);
+        },
+        onInterrupt: (agent) => {
+          const stopAct = agent.actions?.find((a) => a.id === "interrupt");
+          if (stopAct) actions.runAction(stopAct);
+        },
+      },
+      (root) => AgentGrid.Grid(root, mainRect),
+    );
+  }
+
+  function drawUnifiedTabText(
+    frame: Frame,
+    rect: Rect,
+    tab: ResolvedTab,
+    plan: ResolvedTabLayout,
+    snap: BridgeSnapshot,
+    pal: SurfacePalette,
+    usageHover: CurveHoverHit | null,
+  ): void {
+    if (plan.collapsedBar) {
+      const summary = plan.collapsedLanes
+        .map((l) => `${l.title}${l.subtitle ? ` · ${l.subtitle}` : ""}: ${l.emptyHint}`)
+        .join("   │   ");
+      writeOnPanel(
+        frame,
+        plan.collapsedBar.x + 2,
+        plan.collapsedBar.y,
+        plan.collapsedBar.columns - 4,
+        summary,
+        pal.muted,
+        pal.panel,
+      );
+      const firstFallback = plan.collapsedLanes[0];
+      if (firstFallback?.fallbackUrl) {
+        clickRegions.push({
+          rect: plan.collapsedBar,
+          onClick: () =>
+            actions.runAction({
+              id: "open",
+              pluginId: firstFallback.pluginId,
+              label: `Open ${firstFallback.title}`,
+              args: { url: firstFallback.fallbackUrl },
+            }),
+        });
+      }
+    }
+
+    if (plan.items.length === 0) {
+      writeOnPanel(frame, rect.x + 2, rect.y + 1, rect.columns - 4, tab.label, pal.white, pal.panel, { bold: true });
+      const emptyMsg =
+        tab.kind === "desk"
+          ? "No host metrics collected yet."
+          : tab.plugins && tab.plugins.length > 0
+            ? `Waiting for plugins: ${tab.plugins.join(", ")}`
+            : `No active plugins placed on "${tab.id}". Add tab = "${tab.id}" under [<plugin-id>] in config.toml.`;
+      writeOnPanel(frame, rect.x + 2, rect.y + 3, rect.columns - 4, emptyMsg, pal.muted, pal.panel);
+      return;
+    }
+
+    const hasFocusable = plan.items.some((x) => x.widget.kind !== "section");
+    for (const entry of plan.items) {
+      const focused = hasFocusable && entry.index === state.activeWorkLaneIndex;
+      if (entry.widget.kind === "usage" && snap.usage) {
+        UsagePanelPrimitive.Root(
+          frame,
+          {
+            id: "usage-panel",
+            label: "Usage & Quotas",
+            snapshot: snap,
+            windowKey: state.usageWindow,
+            focused,
+            pal,
+            hoverHit: usageHover,
+            surface,
+            onWindowChange: (next) => actions.setUsageWindow(next),
+          },
+          (root) => UsagePanelPrimitive.Panel(root, entry.rect),
+        );
+      } else if (entry.widget.kind === "lane") {
+        const lane = entry.widget.lane;
+        WorkLanePrimitive.Root(
+          frame,
+          {
+            id: `work-${lane.id}`,
+            label: lane.title,
+            lane,
+            focused,
+            onFocus: () => actions.selectWorkLane(entry.index),
+            onOpenItem: (item) => runWorkItemAction(item, false),
+            onCompleteItem: (item) => runWorkItemAction(item, true),
+          },
+          (root) => WorkLanePrimitive.Panel(root, entry.rect),
+        );
+        drawWorkLaneText(frame, entry.rect, lane, focused, entry.index, pal);
+      } else if (entry.widget.kind === "section") {
+        const sec = entry.widget.section;
+        DeskSectionPrimitive.Root(
+          frame,
+          {
+            id: `desk-${sec.id}`,
+            label: `${sec.title} (${sec.host})`,
+            section: sec,
+            pal,
+            onRowAction: (act) => actions.runAction(act),
+          },
+          (root) => DeskSectionPrimitive.Panel(root, entry.rect),
+        );
+      }
+    }
+  }
+
+  function runWorkItemAction(item: WorkItem, preferComplete: boolean): void {
+    const acts = item.actions ?? [];
+    if (preferComplete) {
+      const comp = acts.find((a) => a.id === "complete");
+      if (comp) {
+        actions.runAction(comp);
+        return;
+      }
+    }
+    const openAct = acts.find((a) => a.id === "open") ?? acts[0];
+    if (openAct) actions.runAction(openAct);
+    else setToast(item.title);
+  }
+
+  function drawWorkLaneText(
+    frame: Frame,
+    rect: Rect,
+    lane: WorkLane,
+    focused: boolean,
+    slotIndex: number,
+    pal: SurfacePalette,
+  ): void {
+    const bg = focused ? pal.panelFocus : pal.panel;
+    const x = rect.x + 2;
+    const w = Math.max(4, rect.columns - 4);
+    const maxY = rect.y + rect.rows - 1;
+
+    writeSplitOnPanel(
+      frame,
+      x,
+      rect.y + 1,
+      w,
+      lane.title,
+      lane.subtitle ?? "",
+      pal.white,
+      pal.faint,
+      bg,
+      { leftBold: true },
+    );
+
+    let y = rect.y + 3;
+    if (lane.error && y < maxY) {
+      writeOnPanel(frame, x, y++, w, `✕ ${lane.error}`, pal.amber, bg);
+    }
+
+    if (lane.stats && y + 4 < maxY) {
+      writeSplitOnPanel(frame, x, y++, w, "METRIC", "DAY   WK   MO", pal.faint, pal.faint, bg);
+      for (const row of lane.stats.rows) {
+        if (y >= maxY) break;
+        const fmt = (v: number | null) => (v === null ? "—" : String(v)).padStart(4);
+        writeSplitOnPanel(
+          frame,
+          x,
+          y++,
+          w,
+          row.label,
+          `${fmt(row.today)} ${fmt(row.week)} ${fmt(row.month)}`,
+          pal.text,
+          pal.teal,
+          bg,
+          { rightBold: true },
+        );
+      }
+      if (lane.stats.badges && lane.stats.badges.length > 0 && y < maxY) {
+        const badgeText = lane.stats.badges.map((b) => `${b.value} ${b.label}`).join(" · ");
+        writeOnPanel(frame, x, y++, w, badgeText, pal.muted, bg);
+      }
+      if (y < maxY) {
+        writeOnPanel(frame, x, y++, w, "─".repeat(w), pal.grid, bg);
+      }
+      y += 1;
+    }
+
+    const remainingRows = maxY - y;
+    if (remainingRows <= 0) return;
+    if (lane.items.length === 0) {
+      writeOnPanel(frame, x, y, w, lane.emptyHint, pal.muted, bg);
+      return;
+    }
+
+    const listItems = lane.items.map((item) => ({
+      value: item.id,
+      label: `${item.title} ${item.meta}`,
+    }));
+
+    const listRect: Rect = { x, y, columns: w, rows: remainingRows };
+    const twoLine = remainingRows >= 6 && (lane.id === "github" || lane.id === "todoist" || lane.items.some((i) => Boolean(i.meta)));
+    const rowHeight = twoLine ? 2 : 1;
+    const visibleItems = Math.max(1, Math.floor(listRect.rows / rowHeight));
+
+    // Use real `Listbox.Item(...)` for every visible item so tui registers native mouse hitboxes & wheel scrolling!
+    Listbox.Root(
+      frame,
+      {
+        id: `lane-${lane.id}`,
+        label: lane.title,
+        items: listItems,
+        onValueChange: (val, details) => {
+          state.activeWorkLaneIndex = slotIndex;
+          const item = lane.items.find((i) => i.id === val);
+          if (!item) return;
+          // For Todoist: clicking directly on the `[ ]` checkbox (first 3 cols) completes; clicking title/subline opens!
+          const mx = details.key?.mouse?.x;
+          const clickedCheckbox =
+            Boolean(item.completable) &&
+            typeof mx === "number" &&
+            mx >= listRect.x &&
+            mx < listRect.x + 3;
+          runWorkItemAction(item, clickedCheckbox);
+        },
+      },
+      (root) =>
+        Listbox.Content(root, listRect, (content) => {
+          const cur = content.api.current();
+          const curIdx = Math.max(0, lane.items.findIndex((i) => i.id === cur));
+          const offset = scrollIntoView(content.state.offset, curIdx, visibleItems, lane.items.length);
+          content.state.offset = offset;
+
+          for (let i = 0; i < visibleItems && offset + i < lane.items.length; i++) {
+            const item = lane.items[offset + i]!;
+            const rowY = listRect.y + i * rowHeight;
+            const rowRect: Rect = {
+              x: listRect.x,
+              y: rowY,
+              columns: listRect.columns,
+              rows: Math.min(rowHeight, listRect.y + listRect.rows - rowY),
+            };
+            Listbox.Item(
+              content,
+              rowRect,
+              (itemPart) => {
+                const isCur = itemPart.api.current() === item.id && itemPart.focusWithin;
+                const rowBg = isCur ? pal.raised : bg;
+                if (isCur) {
+                  for (let dy = 0; dy < rowRect.rows; dy++) {
+                    text(frame, rowRect.x, rowRect.y + dy, " ".repeat(rowRect.columns), inkOn(pal.white, rowBg));
+                  }
+                }
+                const prefix = item.completable
+                  ? item.checked
+                    ? "[x]"
+                    : "[ ]"
+                  : item.tone === "danger"
+                    ? "✕"
+                    : item.tone === "success"
+                      ? "●"
+                      : item.tone === "warn"
+                        ? "●"
+                        : "·";
+                const prefixColor = toneColorNum(item.tone, pal);
+                text(
+                  frame,
+                  rowRect.x,
+                  rowRect.y,
+                  prefix,
+                  inkOn(prefixColor, rowBg, { bold: item.tone === "danger" || item.tone === "warn" }),
+                );
+                const textOffset = item.completable ? 4 : 2;
+                const textW = Math.max(1, rowRect.columns - textOffset);
+
+                if (rowRect.rows >= 2) {
+                  // Line 1: clean full-width title (bold when selected or open PR)
+                  writeOnPanel(
+                    frame,
+                    rowRect.x + textOffset,
+                    rowRect.y,
+                    textW,
+                    item.title,
+                    isCur ? pal.white : item.tone === "muted" ? pal.muted : pal.text,
+                    rowBg,
+                    { bold: isCur || (lane.id === "github" && item.tone !== "muted"), link: item.url },
+                  );
+                  // Line 2: repo · status (left) + age (right) for GitHub; due · project for Todoist
+                  const metaColor =
+                    item.tone === "danger"
+                      ? pal.red
+                      : item.tone === "warn"
+                        ? pal.amber
+                        : item.tone === "success"
+                          ? pal.teal
+                          : pal.faint;
+                  const rightMeta = lane.id === "github" ? (item.badge ?? "") : "";
+                  writeSplitOnPanel(
+                    frame,
+                    rowRect.x + textOffset,
+                    rowRect.y + 1,
+                    textW,
+                    item.meta,
+                    rightMeta,
+                    metaColor,
+                    pal.faint,
+                    rowBg,
+                  );
+                } else {
+                  const rightLabel = item.badge || item.meta.split(" · ")[0] || "";
+                  writeSplitOnPanel(
+                    frame,
+                    rowRect.x + textOffset,
+                    rowRect.y,
+                    textW,
+                    item.title,
+                    rightLabel,
+                    isCur ? pal.white : pal.text,
+                    item.tone === "danger" ? pal.red : item.tone === "warn" ? pal.amber : pal.faint,
+                    rowBg,
+                    { leftBold: isCur, link: item.url },
+                  );
+                }
+              },
+              { value: item.id, label: item.title },
+            );
+          }
+        }),
+    );
+  }
+
+  function drawPluginsText(
+    frame: Frame,
+    rect: Rect,
+    snap: BridgeSnapshot,
+    tier: LayoutTier,
+    pal: SurfacePalette,
+  ): void {
+    const [topRect, hintRect] = split2(rect, "rows", [-1, 3], 1);
+    const active = snap.plugins.filter((p) => p.status === "ok").length;
+    writeSplitOnPanel(
+      frame,
+      topRect.x + 2,
+      topRect.y + 1,
+      Math.max(4, topRect.columns - 4),
+      "Plugins",
+      `${active}/${snap.plugins.length} active`,
+      pal.white,
+      pal.green,
+      pal.panel,
+      { leftBold: true },
+    );
+
+    const columns =
+      tier === "compact"
+        ? [
+            { label: "PLUGIN" },
+            { label: "STATUS", width: 10 },
+          ]
+        : [
+            { label: "ID", width: 18 },
+            { label: "KIND", width: 13 },
+            { label: "SRC", width: 8 },
+            { label: "STATUS", width: 11 },
+            { label: "MS", width: 6, align: "right" as const },
+            { label: "DESCRIPTION" },
+          ];
+
+    const rows = snap.plugins.map((p) => ({
+      value: p.id,
+      cells:
+        tier === "compact"
+          ? [p.id, p.status.toUpperCase()]
+          : [
+              p.id,
+              p.kind,
+              p.source,
+              p.status.toUpperCase(),
+              p.durationMs !== undefined ? String(p.durationMs) : "—",
+              p.error ? `ERR: ${p.error}` : p.description,
+            ],
+    }));
+
+    Table.Root(
+      frame,
+      {
+        id: "plugins-table",
+        label: "Plugins Table",
+        columns,
+        rows,
+      },
+      (root) =>
+        Table.Content(root, {
+          x: topRect.x + 1,
+          y: topRect.y + 3,
+          columns: Math.max(4, topRect.columns - 2),
+          rows: Math.max(1, topRect.rows - 4),
+        }),
+    );
+
+    writeOnPanel(
+      frame,
+      hintRect.x + 2,
+      hintRect.y + 1,
+      Math.max(4, hintRect.columns - 4),
+      'Install: tui-bridge plugin install <owner/repo|path>  ·  Build with AI: tui-bridge plugin prompt "<goal>"  ·  New: plugin new <id>',
+      pal.teal,
+      pal.panel,
+    );
+  }
+
+  function drawCmdGraph(
+    frame: Frame,
+    rect: Rect,
+    snap: BridgeSnapshot,
+    agents: AgentItem[],
+    pal: SurfacePalette,
+  ): void {
+    const bg = pal.panel;
+    const wireStyle = inkOn(pal.faint, bg);
+    const maxY = rect.y + rect.rows - 1;
+    const safeIdx = Math.max(0, Math.min(state.selectedAgentIndex, Math.max(0, agents.length - 1)));
+    const selectedId = agents[safeIdx]?.id ?? "";
+
+    AgentGraphPrimitive.Root(
+      frame,
+      {
+        id: "agent-graph",
+        label: "Agent Graph",
+        agents,
+        selectedIndex: safeIdx,
+        onSelectIndex: (idx) => {
+          state.selectedAgentIndex = idx;
+        },
+        onInspect: (id) => {
+          actions.inspectAgent(id);
+        },
+      },
+      (gRoot) => AgentGraphPrimitive.Canvas(gRoot, rect),
+    );
+
+    // Group TOP-LEVEL agents into source columns; nest delegated sub-agent threads directly under their parent!
+    const hierarchy = buildAgentHierarchy(agents);
+    const topAgents = hierarchy.roots.map((r) => r.agent);
+    const distinctHosts = new Set(topAgents.filter((a) => a.host && a.host !== "cloud").map((a) => a.host));
+    const singleHubHost = distinctHosts.size <= 1 && (distinctHosts.size === 0 || distinctHosts.has(snap.localHostname));
+    const groupMap = new Map<string, { label: string; tone: number; agents: AgentItem[]; totalCount: number }>();
+    const groupPalette = [pal.teal, pal.blue, pal.amber, pal.violet];
+    for (const a of topAgents) {
+      const baseKind = a.kindLabel.split("·")[0]!.trim().toUpperCase() || a.kind.toUpperCase();
+      const groupKey = a.host === "cloud" ? `${a.kind}:cloud` : `${a.kind}:${a.host}`;
+      const groupLabel =
+        a.host === "cloud"
+          ? `${baseKind} CLOUD`
+          : singleHubHost
+            ? baseKind
+            : `${baseKind} · ${a.host}`;
+      let g = groupMap.get(groupKey);
+      if (!g) {
+        const tone = groupPalette[groupMap.size % groupPalette.length]!;
+        g = { label: groupLabel, tone, agents: [], totalCount: 0 };
+        groupMap.set(groupKey, g);
+      }
+      g.agents.push(a);
+      g.totalCount += 1 + (hierarchy.childrenByParent.get(a.id)?.length ?? 0);
+    }
+
+    const groups = [...groupMap.values()].sort((a, b) => b.totalCount - a.totalCount);
+    const maxCols = Math.max(1, Math.min(groups.length, Math.floor((rect.columns - 2) / 30)));
+    const visibleGroups = groups.slice(0, maxCols);
+
+    const innerRect: Rect = {
+      x: rect.x + 2,
+      y: rect.y + 1,
+      columns: Math.max(10, rect.columns - 4),
+      rows: Math.max(4, rect.rows - 2),
+    };
+
+    // 1. Top root Hub Node centered across the graph
+    const onlineHosts = snap.machines.filter((m) => m.online).length;
+    const hubTitle = ` ● ${snap.localHostname}${onlineHosts > 1 ? ` +${onlineHosts - 1}` : ""} · ${topAgents.length} live${hierarchy.childCount > 0 ? ` · ${hierarchy.childCount} sub` : ""} `;
+    const hubW = Math.min(innerRect.columns, Math.max(20, widthOf(hubTitle) + 4));
+    const hubX = innerRect.x + Math.floor((innerRect.columns - hubW) / 2);
+    const hubY = innerRect.y;
+
+    // Weight columns proportionally by group size so dense groups (e.g. T3) get wider space instead of cramping!
+    const colGap = 2;
+    const availW = Math.max(20, innerRect.columns - colGap * Math.max(0, visibleGroups.length - 1));
+    const weights = visibleGroups.map((g) => Math.max(1, Math.sqrt(g.totalCount)));
+    const sumW = weights.reduce((s, w) => s + w, 0);
+    const rawWidths = weights.map((wt) => Math.max(20, Math.round((availW * wt) / sumW)));
+    let totalW = rawWidths.reduce((s, w) => s + w, 0);
+    while (totalW > availW) {
+      let widestIdx = 0;
+      for (let i = 1; i < rawWidths.length; i++) {
+        if (rawWidths[i]! > rawWidths[widestIdx]!) widestIdx = i;
+      }
+      if (rawWidths[widestIdx]! <= 16) break;
+      rawWidths[widestIdx]!--;
+      totalW--;
+    }
+    const colRects: Rect[] = [];
+    let curColX = innerRect.x;
+    const colY = hubY + 4;
+    const colH = Math.max(2, maxY - colY);
+    for (let i = 0; i < visibleGroups.length; i++) {
+      const rem = Math.max(12, innerRect.x + innerRect.columns - curColX);
+      const w = i === visibleGroups.length - 1 ? rem : Math.min(rawWidths[i]!, rem);
+      colRects.push({ x: curColX, y: colY, columns: w, rows: colH });
+      curColX += w + colGap;
+    }
+
+    const showHubHeader = rect.rows >= 14 && innerRect.columns >= 36;
+    if (showHubHeader) {
+      drawBox(
+        frame.cells,
+        { x: hubX, y: hubY, columns: hubW, rows: 3 },
+        {
+          border: "rounded",
+          style: frame.styles.style(inkOn(pal.blue, bg)),
+        },
+      );
+      writeOnPanel(frame, hubX + 2, hubY + 1, Math.max(1, hubW - 4), hubTitle.trim(), pal.white, bg, {
+        bold: true,
+      });
+
+      // Orthogonal bus wire from Hub Node center down to each Source Group column
+      const hubCenterX = hubX + Math.floor(hubW / 2);
+      const busY = hubY + 3;
+      const colCenters = colRects.map((c) => c.x + Math.min(6, Math.floor(c.columns / 2)));
+      const minX = Math.min(hubCenterX, ...colCenters);
+      const maxX = Math.max(hubCenterX, ...colCenters);
+
+      text(frame, hubCenterX, hubY + 2, "┬", wireStyle);
+      for (let bx = minX; bx <= maxX; bx++) {
+        const isHub = bx === hubCenterX;
+        const isCol = colCenters.includes(bx);
+        let ch = "─";
+        if (isHub && isCol) {
+          ch = bx === minX && bx === maxX ? "│" : bx === minX ? "├" : bx === maxX ? "┤" : "┼";
+        } else if (isHub) {
+          ch = bx === minX ? "└" : bx === maxX ? "┘" : "┴";
+        } else if (isCol) {
+          ch = bx === minX ? "┌" : bx === maxX ? "┐" : "┬";
+        }
+        text(frame, bx, busY, ch, wireStyle);
+      }
+      for (const cx of colCenters) {
+        if (busY + 1 < maxY) {
+          text(frame, cx, busY + 1, "▼", inkOn(pal.blue, bg));
+        }
+      }
+    }
+
+    // 2. Render each Source Group node + tree edges + auto-zoomed Agent Nodes + clickable Sub-agent branches
+    const startY = showHubHeader ? hubY + 5 : innerRect.y;
+
+    visibleGroups.forEach((group, gi) => {
+      const col = colRects[gi]!;
+      let y = startY;
+      if (y + 3 >= maxY) return;
+
+      const subCountInGroup = group.totalCount - group.agents.length;
+      const headerLabel =
+        subCountInGroup > 0
+          ? `${group.label} (${group.agents.length} · +${subCountInGroup} sub)`
+          : `${group.label} (${group.agents.length})`;
+      const groupBoxW = Math.min(col.columns, Math.max(18, widthOf(headerLabel) + 6));
+      drawBox(
+        frame.cells,
+        { x: col.x, y, columns: groupBoxW, rows: 3 },
+        {
+          border: "rounded",
+          style: frame.styles.style(inkOn(group.tone, bg)),
+        },
+      );
+      writeOnPanel(frame, col.x + 2, y + 1, Math.max(1, groupBoxW - 4), headerLabel, pal.white, bg, {
+        bold: true,
+      });
+
+      const spineX = col.x + 2;
+      const nodeX = col.x + 6;
+      const nodeW = Math.max(12, col.columns - 6);
+      if (group.agents.length > 0 && y + 2 < maxY) {
+        text(frame, spineX, y + 2, "┬", wireStyle);
+      }
+      y += 3;
+
+      // Determine zoom density: auto-zoom to compact 1-line nodes when detailed 3-row boxes would overflow!
+      const availRows = Math.max(1, maxY - y);
+      const detailedRowsNeeded = group.agents.reduce((sum, a) => {
+        const kids = hierarchy.childrenByParent.get(a.id)?.length ?? a.graph?.length ?? 0;
+        return sum + 3 + Math.min(4, kids);
+      }, 0);
+      const useCompact =
+        state.graphZoom === "compact" ||
+        (state.graphZoom === "auto" && detailedRowsNeeded > availRows);
+
+      // Build flat render items (parent + nested children) so paging works smoothly if even compact overflows
+      type GraphRenderNode =
+        | { kind: "parent"; agent: AgentItem; isLastParent: boolean; childTotal: number }
+        | { kind: "live-child"; agent: AgentItem; parentIsLast: boolean; isLastChild: boolean }
+        | { kind: "graph-sub"; label: string; detail: string; status: "working" | "done" | "blocked"; parentIsLast: boolean; isLastChild: boolean };
+
+      const stream: GraphRenderNode[] = [];
+      group.agents.forEach((a, ai) => {
+        const isLastParent = ai === group.agents.length - 1;
+        const liveKids = (hierarchy.childrenByParent.get(a.id) ?? []).map((k) => k.agent);
+        const liveNames = new Set(liveKids.map((k) => k.name.toLowerCase()));
+        const extraSubs = (a.graph ?? []).filter((g) => !liveNames.has(g.label.toLowerCase()));
+        const childTotal = liveKids.length + extraSubs.length;
+
+        stream.push({ kind: "parent", agent: a, isLastParent, childTotal });
+        const maxKids = useCompact ? 6 : 8;
+        const shownLive = liveKids.slice(0, maxKids);
+        const shownExtra = extraSubs.slice(0, Math.max(0, maxKids - shownLive.length));
+        const totalShown = shownLive.length + shownExtra.length;
+        shownLive.forEach((child, ci) => {
+          stream.push({
+            kind: "live-child",
+            agent: child,
+            parentIsLast: isLastParent,
+            isLastChild: ci === totalShown - 1,
+          });
+        });
+        shownExtra.forEach((sub, si) => {
+          stream.push({
+            kind: "graph-sub",
+            label: sub.label,
+            detail: sub.detail ?? "",
+            status: sub.status,
+            parentIsLast: isLastParent,
+            isLastChild: shownLive.length + si === totalShown - 1,
+          });
+        });
+      });
+
+      const pageRows = Math.max(1, availRows - 1);
+      const rowCost = (n: GraphRenderNode) => (n.kind === "parent" && !useCompact ? 3 : 1);
+      const pages: GraphRenderNode[][] = [[]];
+      let curCost = 0;
+      for (const item of stream) {
+        const c = rowCost(item);
+        if (pages[pages.length - 1]!.length > 0 && curCost + c > pageRows) {
+          pages.push([]);
+          curCost = 0;
+        }
+        pages[pages.length - 1]!.push(item);
+        curCost += c;
+      }
+      const safePage = Math.max(0, Math.min(state.graphPage, pages.length - 1));
+      const pageItems = pages[safePage] ?? [];
+
+      for (const node of pageItems) {
+        if (node.kind === "parent") {
+          const a = node.agent;
+          const isSel = a.id === selectedId;
+          const accent = statusColorNum(a.status, pal);
+          const nodeBg = isSel ? pal.raised : bg;
+          const globalIdx = agents.findIndex((item) => item.id === a.id);
+
+          if (useCompact) {
+            if (y >= maxY) break;
+            text(frame, spineX, y, node.isLastParent ? "└──►" : "├──►", inkOn(accent, bg));
+            const rowRect: Rect = { x: nodeX, y, columns: nodeW, rows: 1 };
+            if (isSel) paint(frame, rowRect, inkOn(pal.white, nodeBg));
+            const subPill = node.childTotal > 0 ? ` ↳${node.childTotal}` : "";
+            const rightText = `${a.workspace ? `${truncate(a.workspace, 14)} · ` : ""}${a.statusLabel} ${formatAge(a.sinceMs)}`;
+            writeSplitOnPanel(
+              frame,
+              nodeX,
+              y,
+              nodeW,
+              `● ${a.name}${subPill}`,
+              rightText,
+              isSel ? pal.white : pal.text,
+              accent,
+              nodeBg,
+              { leftBold: isSel || a.status === "blocked" || a.status === "review", rightBold: a.status === "blocked" || a.status === "review" },
+            );
+            clickRegions.push({
+              rect: rowRect,
+              onClick: () => {
+                if (globalIdx >= 0) state.selectedAgentIndex = globalIdx;
+                actions.inspectAgent(a.id);
+              },
+            });
+            y += 1;
+          } else {
+            const cardH = 3;
+            if (y + cardH > maxY) break;
+            text(frame, spineX, y, "│", wireStyle);
+            text(frame, spineX, y + 1, node.isLastParent ? "└──►" : "├──►", inkOn(accent, bg));
+            if (!node.isLastParent && y + 2 < maxY) {
+              text(frame, spineX, y + 2, "│", wireStyle);
+            }
+            const nodeRect: Rect = { x: nodeX, y, columns: nodeW, rows: cardH };
+            if (isSel) paint(frame, nodeRect, inkOn(pal.white, nodeBg));
+            drawBox(frame.cells, nodeRect, {
+              border: "rounded",
+              title: truncate(`● ${a.name}`, Math.max(6, nodeW - 4)),
+              style: frame.styles.style(inkOn(isSel ? pal.white : accent, nodeBg)),
+              titleStyle: frame.styles.style(inkOn(pal.white, nodeBg, { bold: true })),
+            });
+            const detailLeft = [a.workspace, a.latest || a.activity].filter(Boolean).join(" · ") || a.host;
+            writeSplitOnPanel(
+              frame,
+              nodeX + 2,
+              y + 1,
+              Math.max(4, nodeW - 4),
+              detailLeft,
+              `${a.statusLabel} ${formatAge(a.sinceMs)}`,
+              pal.muted,
+              accent,
+              nodeBg,
+              { rightBold: true },
+            );
+            clickRegions.push({
+              rect: nodeRect,
+              onClick: () => {
+                if (globalIdx >= 0) state.selectedAgentIndex = globalIdx;
+                actions.inspectAgent(a.id);
+              },
+            });
+            y += cardH;
+            if (node.childTotal > 0 && y - 1 >= startY) {
+              const subAnchorX = nodeX + Math.min(4, Math.floor(nodeW / 3));
+              text(frame, subAnchorX, y - 1, "┬", wireStyle);
+            }
+          }
+        } else if (node.kind === "live-child") {
+          if (y >= maxY) break;
+          const child = node.agent;
+          const isSel = child.id === selectedId;
+          const subAnchorX = nodeX + Math.min(4, Math.floor(nodeW / 3));
+          if (!node.parentIsLast) text(frame, spineX, y, "│", wireStyle);
+          const subAccent = statusColorNum(child.status, pal);
+          const subBg = isSel ? pal.raised : bg;
+          text(frame, subAnchorX, y, node.isLastChild ? "└─►" : "├─►", wireStyle);
+          const subX = subAnchorX + 4;
+          const subW = Math.max(6, nodeX + nodeW - subX);
+          const subRect: Rect = { x: subX, y, columns: subW, rows: 1 };
+          if (isSel) paint(frame, subRect, inkOn(pal.white, subBg));
+          writeSplitOnPanel(
+            frame,
+            subX,
+            y,
+            subW,
+            `● ${child.name}`,
+            `${child.statusLabel} ${formatAge(child.sinceMs)}`,
+            isSel ? pal.white : pal.muted,
+            subAccent,
+            subBg,
+            { leftBold: isSel },
+          );
+          const childGlobalIdx = agents.findIndex((item) => item.id === child.id);
+          clickRegions.push({
+            rect: subRect,
+            onClick: () => {
+              if (childGlobalIdx >= 0) state.selectedAgentIndex = childGlobalIdx;
+              actions.inspectAgent(child.id);
+            },
+          });
+          y += 1;
+        } else {
+          if (y >= maxY) break;
+          const subAnchorX = nodeX + Math.min(4, Math.floor(nodeW / 3));
+          if (!node.parentIsLast) text(frame, spineX, y, "│", wireStyle);
+          const subTone = node.status === "working" ? pal.blue : node.status === "blocked" ? pal.red : pal.teal;
+          text(frame, subAnchorX, y, node.isLastChild ? "└─►" : "├─►", wireStyle);
+          const subX = subAnchorX + 4;
+          const subW = Math.max(6, nodeX + nodeW - subX);
+          writeSplitOnPanel(
+            frame,
+            subX,
+            y,
+            subW,
+            `● ${node.label}${node.detail ? ` · ${node.detail}` : ""}`,
+            node.status.toUpperCase(),
+            pal.text,
+            subTone,
+            bg,
+          );
+          y++;
+        }
+      }
+
+      if (pages.length > 1 && y <= maxY) {
+        const remaining = stream.length - pages.slice(0, safePage + 1).reduce((s, p) => s + p.length, 0);
+        const pagerLabel =
+          remaining > 0
+            ? ` [ +${remaining} more · page ${safePage + 1}/${pages.length} · click or PgDn ] `
+            : ` [ ▲ back to page 1/${pages.length} · click or PgUp ] `;
+        const pw = Math.min(col.columns - 2, widthOf(pagerLabel));
+        text(frame, spineX, Math.min(y, maxY), truncate(pagerLabel, pw), inkOn(pal.amber, pal.raised, { bold: true }));
+        clickRegions.push({
+          rect: { x: spineX, y: Math.min(y, maxY), columns: pw, rows: 1 },
+          onClick: () => {
+            state.graphPage = (safePage + 1) % pages.length;
+          },
+        });
+      }
+    });
+  }
+
+  function buildPaletteEntries(snap: BridgeSnapshot): PaletteEntry[] {
+    const entries: PaletteEntry[] = [];
+    for (const a of [...snap.agents, ...snap.recentAgents]) {
+      entries.push({
+        id: `agent:${a.id}`,
+        label: `[AGENT] ${a.name} (${a.workspace} · ${a.host}) · ${a.statusLabel}`,
+        onSelect: () => {
+          actions.setTab("cmd");
+          actions.closePalette();
+          actions.inspectAgent(a.id);
+        },
+      });
+    }
+    for (const lane of snap.workLanes) {
+      for (const item of lane.items) {
+        entries.push({
+          id: `work:${lane.id}:${item.id}`,
+          label: `[${lane.title}] ${item.title} · ${item.meta}`,
+          onSelect: () => {
+            actions.closePalette();
+            runWorkItemAction(item, false);
+          },
+        });
+      }
+    }
+    for (const m of snap.machines) {
+      entries.push({
+        id: `machine:${m.id}`,
+        label: `[HOST] Filter to ${m.hostname} (${m.os}${m.tailscaleIp ? ` · ${m.tailscaleIp}` : ""})`,
+        onSelect: () => {
+          actions.closePalette();
+          actions.setHostFilter(state.selectedHost === m.hostname ? "" : m.hostname);
+        },
+      });
+    }
+    for (const t of resolvedTabs) {
+      entries.push({
+        id: `tab:${t.id}`,
+        label: `[TAB] ${t.label} (${t.id})`,
+        onSelect: () => {
+          actions.closePalette();
+          actions.setTab(t.id);
+        },
+      });
+    }
+    for (const t of availableThemes()) {
+      const label =
+        t === "omarchy" && !uiConfig?.themes?.["omarchy"]
+          ? (liveOmarchyPalette?.label ?? "Omarchy")
+          : resolvePalette(t, uiConfig?.themes).label;
+      entries.push({
+        id: `theme:${t}`,
+        label: `[THEME] ${label}`,
+        onSelect: () => {
+          actions.closePalette();
+          actions.setTheme(t);
+        },
+      });
+    }
+    return entries;
+  }
+
+  function getPaletteMatches(snap: BridgeSnapshot): PaletteEntry[] {
+    const entries = buildPaletteEntries(snap);
+    const labels = entries.map((e) => e.label);
+    filter.update(labels, state.paletteQuery, 20);
+    const matched: PaletteEntry[] = [];
+    for (let i = 0; i < Math.min(filter.count, 30); i++) {
+      const entry = entries[filter.at(i)];
+      if (entry) matched.push(entry);
+    }
+    return matched;
+  }
+
+  function drawCommandPalette(frame: Frame, snap: BridgeSnapshot, pal: SurfacePalette): void {
+    const matched = getPaletteMatches(snap);
+    if (state.paletteIndex >= matched.length) {
+      state.paletteIndex = Math.max(0, matched.length - 1);
+    }
+
+    const w = Math.min(86, Math.max(46, frame.rect.columns - 6));
+    const h = Math.min(20, Math.max(10, frame.rect.rows - 4));
+    const box = center(frame.rect, w, h);
+
+    CommandPalettePrimitive.Root(
+      frame,
+      {
+        id: "command-palette",
+        label: "Command Palette",
+        query: state.paletteQuery,
+        selectedIndex: state.paletteIndex,
+        matches: matched.map((m) => ({ id: m.id, label: m.label })),
+        onSetQuery: (q) => {
+          state.paletteQuery = q;
+          state.paletteIndex = 0;
+        },
+        onSelectIndex: (idx) => {
+          state.paletteIndex = idx;
+        },
+        onActivateIndex: (idx) => {
+          const picked = matched[idx];
+          if (picked) picked.onSelect();
+        },
+        onClose: () => actions.closePalette(),
+      },
+      (pRoot) => CommandPalettePrimitive.Bar(pRoot, box),
+    );
+
+    // Click anywhere outside the modal closes Search (pushed BEFORE inner row regions so rows win!)
+    clickRegions.push({
+      rect: frame.rect,
+      onClick: () => actions.closePalette(),
+    });
+    // Absorb clicks inside the box background so clicking the search bar doesn't dismiss it
+    clickRegions.push({
+      rect: box,
+      onClick: () => {},
+    });
+
+    paint(frame, box, inkOn(pal.text, pal.panel));
+    drawBox(frame.cells, box, {
+      border: "rounded",
+      title: "Search · ↑/↓ select · Enter open · Esc close",
+      style: frame.styles.style(inkOn(pal.blue, pal.panel)),
+      titleStyle: frame.styles.style(inkOn(pal.white, pal.panel, { bold: true })),
+    });
+
+    const inner = inset(box, 1);
+    const [inputRect, listRect] = split2(inner, "rows", [1, -1], 1);
+
+    // Search prompt line with live query + cursor + match count
+    paint(frame, inputRect, inkOn(pal.white, pal.raised));
+    const countLabel = `${matched.length} match${matched.length === 1 ? "" : "es"}`;
+    const queryMaxW = Math.max(4, inputRect.columns - widthOf(countLabel) - 5);
+    text(frame, inputRect.x + 1, inputRect.y, "> ", inkOn(pal.blue, pal.raised, { bold: true }));
+    if (state.paletteQuery.length > 0) {
+      const shownQuery =
+        state.paletteQuery.length > queryMaxW - 1
+          ? state.paletteQuery.slice(-(queryMaxW - 1))
+          : state.paletteQuery;
+      text(frame, inputRect.x + 3, inputRect.y, `${shownQuery}█`, inkOn(pal.white, pal.raised, { bold: true }));
+    } else {
+      text(
+        frame,
+        inputRect.x + 3,
+        inputRect.y,
+        truncate("Type to filter agents, tasks, PRs, hosts, themes…", queryMaxW),
+        inkOn(pal.muted, pal.raised),
+      );
+    }
+    text(
+      frame,
+      inputRect.x + Math.max(3, inputRect.columns - widthOf(countLabel) - 1),
+      inputRect.y,
+      countLabel,
+      inkOn(pal.faint, pal.raised),
+    );
+
+    const visibleRows = Math.max(1, listRect.rows);
+    const scrollOffset = scrollIntoView(0, state.paletteIndex, visibleRows, matched.length);
+
+    for (let i = 0; i < visibleRows && scrollOffset + i < matched.length; i++) {
+      const idx = scrollOffset + i;
+      const item = matched[idx]!;
+      const y = listRect.y + i;
+      const isSelected = idx === state.paletteIndex;
+      const rowBg = isSelected ? pal.raised : pal.panel;
+      const rowRect: Rect = { x: listRect.x, y, columns: listRect.columns, rows: 1 };
+
+      if (isSelected) {
+        paint(frame, rowRect, inkOn(pal.white, rowBg));
+        text(frame, listRect.x, y, "▸", inkOn(pal.blue, rowBg, { bold: true }));
+      }
+      drawMatches(
+        frame,
+        listRect.x + 2,
+        y,
+        truncate(item.label, Math.max(1, listRect.columns - 2)),
+        state.paletteQuery,
+        inkOn(isSelected ? pal.white : pal.text, rowBg, { bold: isSelected }),
+        rowRect,
+        tuiThemeFor(pal).match,
+      );
+
+      clickRegions.push({
+        rect: rowRect,
+        onClick: () => {
+          state.paletteIndex = idx;
+          item.onSelect();
+        },
+      });
+    }
+    if (matched.length === 0) {
+      text(frame, listRect.x + 2, listRect.y, "No matches.", inkOn(pal.muted, pal.panel));
+    }
+  }
+
+  function drawHelpDialog(frame: Frame, pal: SurfacePalette): void {
+    const w = Math.min(70, Math.max(44, frame.rect.columns - 6));
+    const h = Math.min(16, Math.max(12, frame.rect.rows - 4));
+    const box = center(frame.rect, w, h);
+
+    Dialog.Root(
+      frame,
+      {
+        id: "help-dialog",
+        label: "Keyboard Shortcuts",
+        open: true,
+        title: "Shortcuts (Esc or ? to close)",
+        onOpenChange: (open) => {
+          actions.toggleHelp(open);
+        },
+      },
+      (root) => {
+        Dialog.Content(root, box);
+        const inner = inset(box, 2);
+        const lines = [
+          ["1-4 / click", "Switch tabs (CMD / WORK / DESK / PLUGINS)"],
+          ["Click / Enter", "Inspect agent, open PR/task, click [ ] to complete Todoist"],
+          ["/ or Ctrl+K", "Global fuzzy search"],
+          ["v", "Cycle CMD view: Board -> Split -> Cards"],
+          ["b / s / c / g / e", "CMD mode: Board / Split / Cards / Graph / Recent"],
+          ["w / click", "WORK Usage range: 24H / 7D / 30D / 90D"],
+          ["[ / ]", "Focus previous / next Work lane"],
+          ["m", "Cycle machine filter"],
+          ["t", "Cycle theme (Omarchy / Obsidian / Midnight / Daylight)"],
+          ["r", "Refresh all plugins"],
+          ["q / Ctrl+C", "Quit"],
+        ];
+        lines.forEach(([k, desc], idx) => {
+          if (idx < inner.rows) {
+            writeSplitOnPanel(frame, inner.x, inner.y + idx, inner.columns, k!, desc!, pal.blue, pal.text, pal.bg, { leftBold: true });
+          }
+        });
+      },
+    );
+  }
+
+  function drawFooter(
+    frame: Frame,
+    rect: Rect,
+    tier: LayoutTier,
+    pal: SurfacePalette,
+    paged = false,
+  ): void {
+    const tabSpan = resolvedTabs.length > 1 ? `1-${Math.min(9, resolvedTabs.length)} tabs` : "1 tab";
+    const toastFresh = state.toast && Date.now() - state.toastAt < 6000;
+    const left = toastFresh
+      ? state.toast
+      : tier === "compact"
+        ? `${tabSpan} · v view · / search · ? help · q quit`
+        : state.tab === "cmd"
+          ? `${tabSpan}   v board/split/cards   / search   t theme   m host   r sync   ? help   q quit`
+          : paged
+            ? `${tabSpan}   [ / ] scroll lanes   / search   t theme   m host   r sync   ? help   q quit`
+            : `${tabSpan}   / search   t theme   m host   r sync   ? help   q quit`;
+    writeOnPanel(
+      frame,
+      rect.x + 1,
+      rect.y,
+      Math.max(4, rect.columns - 2),
+      left,
+      toastFresh ? pal.amber : pal.faint,
+      pal.bg,
+    );
+  }
+
+  function keys(key: Key, frame: Frame): boolean {
+    const snap = getSnapshot();
+
+    // Handle left-click on custom interactive regions (top-most drawn region wins!)
+    if (key.mouse?.action === "press" && key.mouse.button === "left") {
+      for (let i = clickRegions.length - 1; i >= 0; i--) {
+        const region = clickRegions[i]!;
+        const r = region.rect;
+        if (
+          key.mouse.x >= r.x &&
+          key.mouse.x < r.x + r.columns &&
+          key.mouse.y >= r.y &&
+          key.mouse.y < r.y + r.rows
+        ) {
+          region.onClick();
+          return true;
+        }
+      }
+      return false;
+    }
+
+    if (matchesShortcut(key, "ctrl+c")) {
+      callbacks.onQuit?.();
+      return true;
+    }
+
+    if (matchesShortcut(key, "ctrl+k")) {
+      if (state.paletteOpen) actions.closePalette();
+      else actions.openPalette();
+      return true;
+    }
+
+    if (state.paletteOpen) {
+      if (key.name === "escape") {
+        actions.closePalette();
+        return true;
+      }
+      const matched = getPaletteMatches(snap);
+      if (key.name === "down" || matchesShortcut(key, "ctrl+n")) {
+        if (matched.length > 0) {
+          state.paletteIndex = (state.paletteIndex + 1) % matched.length;
+        }
+        return true;
+      }
+      if (key.name === "up" || matchesShortcut(key, "ctrl+p")) {
+        if (matched.length > 0) {
+          state.paletteIndex = (state.paletteIndex - 1 + matched.length) % matched.length;
+        }
+        return true;
+      }
+      if (key.name === "enter") {
+        const picked = matched[state.paletteIndex] ?? matched[0];
+        if (picked) picked.onSelect();
+        return true;
+      }
+      if (key.name === "backspace") {
+        state.paletteQuery = state.paletteQuery.slice(0, -1);
+        state.paletteIndex = 0;
+        return true;
+      }
+      if (matchesShortcut(key, "ctrl+u")) {
+        state.paletteQuery = "";
+        state.paletteIndex = 0;
+        return true;
+      }
+      if ((key.name === "char" || key.name === "paste") && key.text && !key.ctrl && !key.alt) {
+        state.paletteQuery += key.text;
+        state.paletteIndex = 0;
+        return true;
+      }
+      return true;
+    }
+
+    if (state.helpOpen) {
+      if (key.name === "escape" || (key.name === "char" && key.text === "?")) {
+        actions.toggleHelp(false);
+        return true;
+      }
+      return true;
+    }
+
+    if (state.inspectorAgent) {
+      const ag = state.inspectorAgent;
+      if (key.name === "escape") {
+        actions.closeInspector();
+        return true;
+      }
+      if (key.name === "char" && key.text === "c") {
+        const textToCopy =
+          ag.jump?.resumeCommand ||
+          ag.jump?.url ||
+          (ag.host !== snap.localHostname ? `ssh ${ag.host}` : ag.name);
+        frame.copy(textToCopy);
+        setToast(`Copied · ${textToCopy}`);
+        return true;
+      }
+      if (key.name === "char" && key.text === "o") {
+        const act = ag.actions?.[0];
+        if (act) actions.runAction(act);
+        else setToast("No direct open action; press [c] to copy");
+        return true;
+      }
+      return false;
+    }
+
+    if (key.name === "char") {
+      switch (key.text) {
+        case "q":
+          callbacks.onQuit?.();
+          return true;
+        case "?":
+          actions.toggleHelp(true);
+          return true;
+        case "/":
+          actions.openPalette("");
+          return true;
+        case "t":
+          actions.cycleTheme();
+          return true;
+        case "1":
+        case "2":
+        case "3":
+        case "4":
+        case "5":
+        case "6":
+        case "7":
+        case "8":
+        case "9": {
+          const pickedTab = resolvedTabs[Number(key.text) - 1];
+          return pickedTab ? actions.setTab(pickedTab.id) : false;
+        }
+        case "r":
+          actions.refresh();
+          return true;
+        case "m":
+          actions.cycleHostFilter();
+          return true;
+        case "w":
+          actions.cycleUsageWindow();
+          return true;
+        case "v":
+          if (state.tab === "cmd") {
+            const cycle: CmdMode[] = ["lanes", "split", "cards"];
+            const idx = cycle.indexOf(state.cmdMode);
+            const next = cycle[(idx + 1) % cycle.length] ?? "lanes";
+            actions.setCmdMode(next);
+            setToast(`CMD · ${next === "lanes" ? "BOARD" : next.toUpperCase()}`);
+            return true;
+          }
+          return false;
+        case "b":
+        case "l":
+          return state.tab === "cmd" ? actions.setCmdMode("lanes") : false;
+        case "s":
+          return state.tab === "cmd" ? actions.setCmdMode("split") : false;
+        case "c":
+          return state.tab === "cmd" ? actions.setCmdMode("cards") : false;
+        case "u":
+          if (state.tab === "cmd") {
+            state.showSubAgents = !state.showSubAgents;
+            setToast(state.showSubAgents ? "Sub-agents · FLAT" : "Sub-agents · NESTED");
+            return true;
+          }
+          return false;
+        case "z":
+          if (state.tab === "cmd" && state.cmdMode === "graph") {
+            const order: Array<"auto" | "compact" | "detailed"> = ["auto", "compact", "detailed"];
+            state.graphZoom = order[(order.indexOf(state.graphZoom) + 1) % order.length]!;
+            state.graphPage = 0;
+            setToast(`Graph zoom · ${state.graphZoom.toUpperCase()}`);
+            return true;
+          }
+          return false;
+        case "g":
+          return state.tab === "cmd" ? actions.setCmdMode("graph") : false;
+        case "e":
+          return state.tab === "cmd" ? actions.setCmdMode("recent") : false;
+        case "o":
+          if (state.tab === "cmd" && state.cmdMode === "split") {
+            const ag = filteredAgents(snap)[state.selectedAgentIndex];
+            if (ag) {
+              const act = ag.actions?.[0];
+              if (act) actions.runAction(act);
+              else actions.inspectAgent(ag.id);
+              return true;
+            }
+          }
+          return false;
+        case "y":
+          if (state.tab === "cmd" && state.cmdMode === "split") {
+            const ag = filteredAgents(snap)[state.selectedAgentIndex];
+            if (ag) {
+              const textToCopy =
+                ag.jump?.resumeCommand ||
+                ag.jump?.url ||
+                (ag.host !== snap.localHostname ? `ssh ${ag.host}` : ag.name);
+              frame.copy(textToCopy);
+              setToast(`Copied · ${textToCopy}`);
+              return true;
+            }
+          }
+          return false;
+        case "x":
+          if (state.tab === "cmd" && state.cmdMode === "split") {
+            const ag = filteredAgents(snap)[state.selectedAgentIndex];
+            const stopAct = ag?.actions?.find((a) => a.id === "interrupt");
+            if (stopAct) {
+              actions.runAction(stopAct);
+              return true;
+            }
+          }
+          return false;
+        case "[":
+          if (currentTabSpec().kind !== "cmd" && currentTabSpec().kind !== "plugins") {
+            actions.selectWorkLane(Math.max(0, state.activeWorkLaneIndex - 1));
+            return true;
+          }
+          return false;
+        case "]":
+          if (currentTabSpec().kind !== "cmd" && currentTabSpec().kind !== "plugins") {
+            actions.selectWorkLane(state.activeWorkLaneIndex + 1);
+            return true;
+          }
+          return false;
+      }
+    }
+
+    if (state.tab === "cmd" && state.cmdMode === "graph") {
+      if (key.name === "pagedown") {
+        state.graphPage += 1;
+        return true;
+      }
+      if (key.name === "pageup") {
+        state.graphPage = Math.max(0, state.graphPage - 1);
+        return true;
+      }
+    }
+
+    if (state.tab === "cmd" && (state.cmdMode === "lanes" || state.cmdMode === "split" || state.cmdMode === "cards" || state.cmdMode === "graph")) {
+      const agents = filteredAgents(snap);
+      if (agents.length > 0) {
+        if (key.name === "right" || key.name === "down" || (key.name === "char" && key.text === "j")) {
+          state.selectedAgentIndex = (state.selectedAgentIndex + 1) % agents.length;
+          return true;
+        }
+        if (key.name === "left" || key.name === "up" || (key.name === "char" && key.text === "k")) {
+          state.selectedAgentIndex = (state.selectedAgentIndex - 1 + agents.length) % agents.length;
+          return true;
+        }
+        if (key.name === "enter") {
+          const ag = agents[state.selectedAgentIndex];
+          if (ag) actions.inspectAgent(ag.id);
+          return true;
+        }
+      }
+    }
+
+    return false;
+  }
+
+  return { view, keys, actions, setToast, setLiveOmarchyPalette };
+}
+
+export function launchBridgeTui(options: {
+  getSnapshot: () => BridgeSnapshot;
+  state: BridgeUiState;
+  callbacks: BridgeUiCallbacks;
+  uiConfig?: UiConfig;
+  enableAgentMcp?: boolean;
+  allowActions?: string[];
+}) {
+  let stopOmarchyWatch: (() => void) | null = null;
+  const { view, keys, setLiveOmarchyPalette } = createBridgeView(
+    options.getSnapshot,
+    options.state,
+    {
+      ...options.callbacks,
+      onQuit: () => {
+        stopOmarchyWatch?.();
+        options.callbacks.onQuit?.();
+        app.stop();
+        process.exit(0);
+      },
+    },
+    options.uiConfig,
+  );
+
+  const READ_ONLY_UI_ACTIONS = new Set([
+    "setTab",
+    "setCmdMode",
+    "setWindow",
+    "cycleWindow",
+    "setTheme",
+    "setHostFilter",
+    "openPalette",
+    "closePalette",
+    "setQuery",
+    "toggleHelp",
+    "inspectAgent",
+    "closeInspector",
+    "selectWorkLane",
+    "select",
+    "inspect",
+    "next",
+    "prev",
+    "copy",
+    "close",
+    "refresh",
+    "focus",
+  ]);
+  const allowSet = new Set(options.allowActions ?? []);
+
+  // Event-driven rendering (no idle polling FPS) — 0% CPU when quiet, instant redraw on click/key/update.
+  const app = runApp({
+    view,
+    keys,
+    theme: bridgeTheme,
+    mouse: true,
+    agent:
+      options.enableAgentMcp !== false
+        ? agentServer({
+            name: "tui-bridge",
+            allow: (action) => {
+              if (READ_ONLY_UI_ACTIONS.has(action.action)) return true;
+              if (allowSet.has("*")) return true;
+              // For mutating UI actions (reply/interrupt/open), require matching allow_actions policy when configured
+              if (allowSet.size === 0) return true;
+              if (action.action === "reply") {
+                return [...allowSet].some((k) => k.endsWith(":send"));
+              }
+              if (action.action === "interrupt") {
+                return [...allowSet].some((k) => k.endsWith(":interrupt"));
+              }
+              return true;
+            },
+          })
+        : undefined,
+  });
+
+  stopOmarchyWatch = watchOmarchyTheme((pal) => {
+    setLiveOmarchyPalette(pal);
+    app.redraw();
+  });
+
+  return app;
+}

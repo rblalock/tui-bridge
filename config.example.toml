@@ -1,0 +1,91 @@
+# TUI Bridge Configuration
+# Copy to: ~/.config/tui-bridge/config.toml
+
+[daemon]
+# Standalone by default; set to "hub" on your always-on machine or "spoke" on laptops.
+role = "standalone"
+# machine_name = "my-laptop"
+bind_host = "127.0.0.1"
+port = 7742
+# For spoke mode, point at your Tailscale Hub:
+# hub_url = "https://dev-box.your-tailnet.ts.net"
+# Or set env TUI_BRIDGE_TOKEN:
+# auth_token = ""
+
+[mcp]
+enabled = true
+# Optional dedicated token for /mcp (keeps Hub/Spoke daemon.auth_token separate from bots):
+# auth_token = ""
+# Optional zero-token Tailscale identity auth (only trusted on loopback via `tailscale serve`):
+# trust_tailscale_users = ["you@example.com"]
+# trust_tailscale_ips = ["100.64.0.42"]   # for tagged Tailscale bot nodes
+# Keep Tailscale-identity MCP auth read-only by default (true):
+# tailscale_read_only = true
+# Mutating actions are denied over MCP unless explicitly allowlisted:
+allow_actions = [
+  # "work-todoist:complete",
+  # "agents-herdr:focus",
+]
+
+[plugins]
+# Disable any built-in plugins you don't want:
+disabled = []
+# Additional directories to load drop-in TypeScript/JS plugins from:
+# user_dirs = ["~/my-bridge-plugins"]
+
+[ui]
+# Default theme: omarchy | obsidian | midnight | daylight | <custom-theme-name>
+# theme = "obsidian"
+# Default CMD view: board | split | cards | graph | recent
+# cmd_mode = "board"
+# Default usage window: 24h | 7d | 30d | 90d
+# usage_window = "7d"
+# Initial tab id on launch (cmd | work | desk | plugins | <custom-tab-id>)
+# default_tab = "cmd"
+# Set true to show ONLY the [[tabs]] defined below instead of merging with defaults:
+# replace_default_tabs = false
+
+# Optional custom tabs (inserted before PLUGINS, keys 1-9). See docs/customization.md:
+# [[tabs]]
+# id = "ops"
+# label = "OPS"
+# plugins = ["vercel-deploys", "http-health", "desk-docker"]
+# layout = "auto"      # auto | columns | grid | rows
+# exclusive = true     # true = move listed plugins here instead of mirroring
+
+# Optional custom themes (inherit omitted colors from base = obsidian|midnight|daylight):
+# [themes.catppuccin]
+# label = "Catppuccin Mocha"
+# base = "obsidian"
+# bg = "#1e1e2e"
+# panel = "#181825"
+# blue = "#89b4fa"
+# teal = "#94e2d5"
+# green = "#a6e3a1"
+# amber = "#f9e2af"
+# red = "#f38ba8"
+
+# Per-plugin placement works right inside any [<plugin-id>] table:
+# [http-health]
+# urls = ["https://api.example.com/health"]
+# tab = "ops"          # auto-creates an OPS tab if not declared in [[tabs]]!
+# priority = 10
+# hidden = false
+
+[todoist]
+# Or set env TODOIST_API_TOKEN
+token = ""
+
+[linear]
+# Optional opt-in plugin — set token or LINEAR_API_KEY env var
+token = ""
+
+[github]
+# Uses your existing `gh auth login`. Defaults to your signed-in GitHub username.
+# owners = ["your-handle", "your-org"]
+limit = 14
+
+# Add one [[calendar]] block per secret ICS feed:
+# [[calendar]]
+# label = "Work"
+# ics = "https://calendar.google.com/calendar/ical/.../private-.../basic.ics"

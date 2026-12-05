@@ -1,0 +1,54 @@
+import type { PluginManifest } from "@tui-bridge/sdk";
+import { cursorCloudPlugin } from "./agents/cursor-cloud.ts";
+import { devinPlugin } from "./agents/devin.ts";
+import { herdrPlugin } from "./agents/herdr.ts";
+import { rexPlugin } from "./agents/rex.ts";
+import { localSessionsPlugin } from "./agents/sessions.ts";
+import { t3Plugin } from "./agents/t3.ts";
+import { deskDockerPlugin } from "./desk/docker.ts";
+import { deskNetworkPlugin } from "./desk/network.ts";
+import { deskRexPlugin } from "./desk/rex.ts";
+import { deskSystemPlugin } from "./desk/system.ts";
+import { usageAggregatorPlugin } from "./usage/aggregator.ts";
+import { calendarPlugin } from "./work/calendar.ts";
+import { githubPlugin } from "./work/github.ts";
+import { linearPlugin } from "./work/linear.ts";
+import { todoistPlugin } from "./work/todoist.ts";
+
+export {
+  herdrPlugin,
+  rexPlugin,
+  t3Plugin,
+  devinPlugin,
+  cursorCloudPlugin,
+  localSessionsPlugin,
+  calendarPlugin,
+  todoistPlugin,
+  githubPlugin,
+  linearPlugin,
+  usageAggregatorPlugin,
+  deskSystemPlugin,
+  deskNetworkPlugin,
+  deskRexPlugin,
+  deskDockerPlugin,
+};
+
+export function builtinPlugins(): PluginManifest[] {
+  return [
+    herdrPlugin,
+    rexPlugin,
+    t3Plugin,
+    devinPlugin,
+    cursorCloudPlugin,
+    localSessionsPlugin,
+    calendarPlugin,
+    todoistPlugin,
+    githubPlugin,
+    linearPlugin,
+    usageAggregatorPlugin,
+    deskSystemPlugin,
+    deskNetworkPlugin,
+    deskRexPlugin,
+    deskDockerPlugin,
+  ];
+}

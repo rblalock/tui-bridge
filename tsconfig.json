@@ -1,0 +1,12 @@
+{
+  "extends": "./tsconfig.base.json",
+  "compilerOptions": {
+    "paths": {
+      "@tui-bridge/sdk": ["./packages/sdk/src/index.ts"],
+      "@tui-bridge/plugins": ["./packages/plugins/src/index.ts"],
+      "@tui-bridge/daemon": ["./packages/daemon/src/index.ts"],
+      "@tui-bridge/tui": ["./packages/tui/src/index.ts"]
+    }
+  },
+  "include": ["packages/*/src/**/*.ts", "packages/*/test/**/*.ts"]
+}

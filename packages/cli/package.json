@@ -1,0 +1,20 @@
+{
+  "name": "tui-bridge-cli",
+  "version": "0.1.0",
+  "type": "module",
+  "bin": {
+    "tui-bridge": "./src/cli.ts"
+  },
+  "exports": {
+    ".": "./src/cli.ts"
+  },
+  "dependencies": {
+    "@tui-bridge/sdk": "workspace:*",
+    "@tui-bridge/plugins": "workspace:*",
+    "@tui-bridge/daemon": "workspace:*",
+    "@tui-bridge/tui": "workspace:*"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json --noEmit"
+  }
+}

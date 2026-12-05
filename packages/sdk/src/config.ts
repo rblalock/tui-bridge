@@ -1,0 +1,322 @@
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync } from "node:fs";
+import { homedir, hostname, tmpdir } from "node:os";
+import { join } from "node:path";
+import { parseToml, type TomlValue } from "./toml.ts";
+import type {
+  BridgeConfig,
+  CustomThemeConfig,
+  PluginPlacementConfig,
+  TabConfig,
+  TabLayoutMode,
+  UsageWindowKey,
+} from "./types.ts";
+
+export function configDir(): string {
+  const base = process.env["XDG_CONFIG_HOME"] || join(homedir(), ".config");
+  return join(base, "tui-bridge");
+}
+
+export function cacheDir(): string {
+  const base = process.env["XDG_CACHE_HOME"] || join(homedir(), ".cache");
+  return join(base, "tui-bridge");
+}
+
+export function stateDir(): string {
+  const base = process.env["XDG_STATE_HOME"] || join(homedir(), ".local", "state");
+  return join(base, "tui-bridge");
+}
+
+export function defaultSocketPath(): string {
+  const uid = process.getuid?.() ?? 0;
+  const dir = join(tmpdir(), `tui-bridge-${uid}`);
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  return join(dir, "daemon.sock");
+}
+
+export function stableMachineId(name?: string): string {
+  const host = name || hostname();
+  const raw = `${host}:${process.platform}:${process.arch}`;
+  return createHash("sha256").update(raw).digest("hex").slice(0, 12);
+}
+
+function asRecord(v: TomlValue | unknown): Record<string, unknown> {
+  if (v && typeof v === "object" && !Array.isArray(v)) {
+    return v as Record<string, unknown>;
+  }
+  return {};
+}
+
+function asString(v: unknown, fallback = ""): string {
+  return typeof v === "string" ? v : fallback;
+}
+
+function asNumber(v: unknown, fallback: number): number {
+  return typeof v === "number" && Number.isFinite(v) ? v : fallback;
+}
+
+function asStringArray(v: unknown): string[] {
+  if (!Array.isArray(v)) return [];
+  return v.filter((x): x is string => typeof x === "string" && x.trim().length > 0);
+}
+
+function readTomlFile(path: string): Record<string, unknown> {
+  if (!existsSync(path)) return {};
+  try {
+    return parseToml(readFileSync(path, "utf8")) as Record<string, unknown>;
+  } catch {
+    return {};
+  }
+}
+
+export function loadConfig(explicitPath?: string): BridgeConfig {
+  const cfgDir = configDir();
+  const primaryPath = explicitPath || process.env["TUI_BRIDGE_CONFIG"] || join(cfgDir, "config.toml");
+  const primary = readTomlFile(primaryPath);
+
+  const daemon = asRecord(primary["daemon"]);
+  const mcp = asRecord(primary["mcp"]);
+  const pluginsSection = asRecord(primary["plugins"]);
+
+  const rawRole = asString(process.env["TUI_BRIDGE_ROLE"] || daemon["role"], "standalone");
+  const role: BridgeConfig["role"] =
+    rawRole === "hub" || rawRole === "spoke" ? rawRole : "standalone";
+
+  const machineName = asString(
+    process.env["TUI_BRIDGE_MACHINE"] || daemon["machine_name"] || daemon["machineName"],
+    hostname(),
+  );
+
+  const port = asNumber(
+    process.env["TUI_BRIDGE_PORT"] ? Number(process.env["TUI_BRIDGE_PORT"]) : daemon["port"],
+    7742,
+  );
+
+  const bindHost = asString(
+    process.env["TUI_BRIDGE_BIND"] || daemon["bind_host"] || daemon["bindHost"],
+    "127.0.0.1",
+  );
+
+  const hubUrl = asString(
+    process.env["TUI_BRIDGE_HUB"] || daemon["hub_url"] || daemon["hubUrl"],
+    "",
+  );
+
+  const authToken = asString(
+    process.env["TUI_BRIDGE_TOKEN"] || daemon["auth_token"] || daemon["authToken"],
+    "",
+  );
+
+  const pluginConfigs: Record<string, Record<string, unknown>> = {};
+  const placement: Record<string, PluginPlacementConfig> = {};
+
+  // Merge primary top-level plugin configs ([work-todoist], [todoist], [github], [[calendar]], etc.)
+  const aliases: Record<string, string> = {
+    todoist: "work-todoist",
+    linear: "work-linear",
+    github: "work-github",
+    calendar: "work-calendar",
+    usage: "usage-aggregator",
+  };
+
+  const reservedTopLevel = new Set(["daemon", "mcp", "plugins", "ui", "tabs", "theme", "themes"]);
+
+  const extractPlacement = (pluginId: string, tbl: Record<string, unknown>) => {
+    const p: PluginPlacementConfig = { ...(placement[pluginId] || {}) };
+    if (typeof tbl["tab"] === "string" && tbl["tab"].trim()) {
+      p.tab = tbl["tab"].trim().toLowerCase();
+    }
+    if (typeof tbl["priority"] === "number" && Number.isFinite(tbl["priority"])) {
+      p.priority = tbl["priority"];
+    }
+    if (typeof tbl["hidden"] === "boolean") {
+      p.hidden = tbl["hidden"];
+    }
+    if (p.tab !== undefined || p.priority !== undefined || p.hidden !== undefined) {
+      placement[pluginId] = p;
+    }
+  };
+
+  for (const [key, val] of Object.entries(primary)) {
+    if (reservedTopLevel.has(key)) continue;
+    const mapped = aliases[key] || key;
+    if (key === "calendar" && Array.isArray(val)) {
+      pluginConfigs[mapped] = { ...(pluginConfigs[mapped] || {}), calendars: val };
+    } else if (val && typeof val === "object" && !Array.isArray(val)) {
+      const rec = val as Record<string, unknown>;
+      pluginConfigs[mapped] = { ...(pluginConfigs[mapped] || {}), ...rec };
+      extractPlacement(mapped, rec);
+    }
+  }
+
+  // Also support [plugins.<id>] tables and [plugins.placement.<id>]
+  const placementSection = asRecord(pluginsSection["placement"]);
+  for (const [key, val] of Object.entries(placementSection)) {
+    const mapped = aliases[key] || key;
+    if (val && typeof val === "object" && !Array.isArray(val)) {
+      extractPlacement(mapped, val as Record<string, unknown>);
+    }
+  }
+
+  for (const [key, val] of Object.entries(pluginsSection)) {
+    if (key === "disabled" || key === "user_dirs" || key === "userDirs" || key === "placement") continue;
+    const mapped = aliases[key] || key;
+    if (val && typeof val === "object" && !Array.isArray(val)) {
+      const rec = val as Record<string, unknown>;
+      pluginConfigs[mapped] = { ...(pluginConfigs[mapped] || {}), ...rec };
+      extractPlacement(mapped, rec);
+    }
+  }
+
+  // Parse [ui] defaults
+  const uiSection = asRecord(primary["ui"]);
+  const rawCmdMode = asString(uiSection["cmd_mode"] ?? uiSection["cmdMode"]).toLowerCase();
+  const cmdMode =
+    rawCmdMode === "board" || rawCmdMode === "live" || rawCmdMode === "lanes"
+      ? "lanes"
+      : rawCmdMode === "split" || rawCmdMode === "cards" || rawCmdMode === "graph" || rawCmdMode === "recent"
+        ? rawCmdMode
+        : undefined;
+  const rawUsageWin = asString(uiSection["usage_window"] ?? uiSection["usageWindow"]).toLowerCase();
+  const usageWindow: UsageWindowKey | undefined =
+    rawUsageWin === "24h" || rawUsageWin === "7d" || rawUsageWin === "30d" || rawUsageWin === "90d"
+      ? rawUsageWin
+      : undefined;
+
+  // Parse [[tabs]] definitions
+  const rawTabs = Array.isArray(primary["tabs"]) ? primary["tabs"] : [];
+  const tabs: TabConfig[] = [];
+  for (const entry of rawTabs) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+    const rec = entry as Record<string, unknown>;
+    const rawId = asString(rec["id"] || rec["label"])
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9-]+/g, "-")
+      .replace(/^-+|-+$/g, "");
+    if (!rawId) continue;
+    const rawLayout = asString(rec["layout"], "auto").toLowerCase();
+    const layout: TabLayoutMode =
+      rawLayout === "columns" || rawLayout === "grid" || rawLayout === "rows" ? rawLayout : "auto";
+    const pluginsList = asStringArray(rec["plugins"]).map((p) => aliases[p] || p);
+    const cols =
+      typeof rec["columns"] === "number" && Number.isFinite(rec["columns"])
+        ? Math.max(1, Math.min(4, Math.round(rec["columns"])))
+        : undefined;
+    tabs.push({
+      id: rawId,
+      label: asString(rec["label"], rawId.toUpperCase()).trim() || rawId.toUpperCase(),
+      plugins: pluginsList.length > 0 ? pluginsList : undefined,
+      layout,
+      columns: cols,
+      hidden: rec["hidden"] === true ? true : undefined,
+      exclusive: rec["exclusive"] === true ? true : undefined,
+    });
+  }
+
+  // Parse custom themes from [themes.<name>] (and optional single [theme] shorthand)
+  const themes: Record<string, CustomThemeConfig> = {};
+  const parseThemeEntry = (slug: string, rec: Record<string, unknown>) => {
+    const clean = slug
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9-]+/g, "-")
+      .replace(/^-+|-+$/g, "");
+    if (!clean) return;
+    const rawBase = asString(rec["base"]).toLowerCase();
+    const base =
+      rawBase === "obsidian" || rawBase === "midnight" || rawBase === "daylight" || rawBase === "omarchy"
+        ? rawBase
+        : undefined;
+    const pick = (a: string, b?: string) => {
+      const v = asString(rec[a] ?? (b ? rec[b] : undefined)).trim();
+      return v || undefined;
+    };
+    themes[clean] = {
+      name: clean,
+      label: pick("label"),
+      base,
+      bg: pick("bg", "background"),
+      panel: pick("panel", "surface"),
+      panelFocus: pick("panel_focus", "panelFocus"),
+      raised: pick("raised"),
+      grid: pick("grid", "border"),
+      white: pick("white", "heading"),
+      text: pick("text", "foreground"),
+      muted: pick("muted"),
+      faint: pick("faint"),
+      blue: pick("blue", "accent"),
+      teal: pick("teal", "cyan"),
+      green: pick("green", "success"),
+      amber: pick("amber", "warn"),
+      red: pick("red", "danger"),
+      violet: pick("violet", "purple"),
+      heatLow: pick("heat_low", "heatLow"),
+      heatMid: pick("heat_mid", "heatMid"),
+      heatHigh: pick("heat_high", "heatHigh"),
+    };
+  };
+
+  const themesSection = asRecord(primary["themes"]);
+  for (const [slug, val] of Object.entries(themesSection)) {
+    if (val && typeof val === "object" && !Array.isArray(val)) {
+      parseThemeEntry(slug, val as Record<string, unknown>);
+    }
+  }
+  const singleTheme = asRecord(primary["theme"]);
+  if (Object.keys(singleTheme).length > 0) {
+    const name = asString(singleTheme["name"], "custom");
+    parseThemeEntry(name, singleTheme);
+  }
+
+  const userDirs = [
+    join(cfgDir, "plugins"),
+    ...asStringArray(pluginsSection["user_dirs"] ?? pluginsSection["userDirs"]),
+  ];
+
+  return {
+    machineName,
+    role,
+    port,
+    bindHost,
+    socketPath: asString(process.env["TUI_BRIDGE_SOCKET"] || daemon["socket"], defaultSocketPath()),
+    hubUrl,
+    authToken,
+    mcp: {
+      enabled: mcp["enabled"] !== false,
+      allowActions: asStringArray(mcp["allow_actions"] ?? mcp["allowActions"]),
+      authToken: asString(
+        process.env["TUI_BRIDGE_MCP_TOKEN"] || mcp["auth_token"] || mcp["authToken"],
+        "",
+      ),
+      trustTailscaleUsers: asStringArray(
+        mcp["trust_tailscale_users"] ?? mcp["trustTailscaleUsers"],
+      ),
+      trustTailscaleIps: asStringArray(
+        mcp["trust_tailscale_ips"] ?? mcp["trustTailscaleIps"],
+      ),
+      tailscaleReadOnly:
+        mcp["tailscale_read_only"] !== false && mcp["tailscaleReadOnly"] !== false,
+    },
+    plugins: {
+      disabled: asStringArray(pluginsSection["disabled"]),
+      userDirs,
+      config: pluginConfigs,
+    },
+    ui: {
+      theme: asString(process.env["TUI_BRIDGE_THEME"] || uiSection["theme"]).trim() || undefined,
+      cmdMode,
+      usageWindow,
+      defaultTab: asString(uiSection["default_tab"] ?? uiSection["defaultTab"]).trim().toLowerCase() || undefined,
+      showSubAgents:
+        typeof (uiSection["show_sub_agents"] ?? uiSection["showSubAgents"]) === "boolean"
+          ? Boolean(uiSection["show_sub_agents"] ?? uiSection["showSubAgents"])
+          : undefined,
+      replaceDefaultTabs:
+        uiSection["replace_default_tabs"] === true || uiSection["replaceDefaultTabs"] === true,
+      tabs,
+      placement,
+      themes,
+    },
+  };
+}

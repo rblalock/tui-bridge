@@ -1,0 +1,682 @@
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+import type { BridgeSnapshot, UiConfig } from "@tui-bridge/sdk";
+import { createTestApp } from "tui";
+import { createAgent } from "tui/agent";
+import {
+  buildCustomPalette,
+  buildFleetOsc7501,
+  createBridgeView,
+  createInitialUiState,
+  createRexStatusReporter,
+  formatOsc7501,
+  layoutTierOf,
+  paletteFromOmarchyToml,
+  resolveTabs,
+} from "../src/index.ts";
+
+function makeSampleSnapshot(): BridgeSnapshot {
+  const now = Date.now();
+  return {
+    generatedAt: now,
+    localMachineId: "m1",
+    localHostname: "dev-box",
+    role: "hub",
+    hubConnected: true,
+    machines: [
+      {
+        id: "m1",
+        hostname: "dev-box",
+        os: "linux",
+        arch: "x64",
+        role: "hub",
+        tailscaleIp: "100.64.0.1",
+        online: true,
+        lastSeenMs: now,
+        cpuPct: 21,
+        memPct: 32,
+        agentCount: 2,
+        attentionCount: 2,
+      },
+      {
+        id: "m2",
+        hostname: "laptop-dev",
+        os: "darwin",
+        arch: "arm64",
+        role: "spoke",
+        tailscaleIp: "100.64.0.10",
+        online: true,
+        lastSeenMs: now,
+        cpuPct: 14,
+        memPct: 48,
+        batteryPct: 82,
+        agentCount: 1,
+        attentionCount: 0,
+      },
+    ],
+    agents: [
+      {
+        id: "ag-1",
+        name: "Portable Terminal Agent Command Center",
+        kind: "t3",
+        kindLabel: "T3 · gemini",
+        workspace: "tui-bridge",
+        host: "dev-box",
+        status: "review",
+        statusLabel: "REVIEW READY",
+        activity: "Waiting for your response",
+        latest: "All tests passing",
+        sinceMs: now - 120_000,
+        usageModel: "gemini-2.5",
+        graph: [{ id: "s1", label: "Researcher", status: "done", detail: "audit" }],
+        jump: { kind: "t3code", url: "t3code://app/env/ag-1", resumeCommand: "echo resume ag-1" },
+      },
+      {
+        id: "ag-2",
+        name: "Prepare PR #322 for merge",
+        kind: "devin",
+        kindLabel: "Devin",
+        workspace: "acme-web",
+        host: "laptop-dev",
+        status: "working",
+        statusLabel: "WORKING",
+        activity: "Running checks",
+        latest: "Checking vitest suite",
+        sinceMs: now - 30_000,
+      },
+    ],
+    recentAgents: [],
+    bots: [
+      {
+        id: "b1",
+        name: "Ops Assistant",
+        host: "dev-box",
+        color: "#FFA31C",
+        streaming: false,
+        attention: true,
+        jumpUrl: "https://example.com/bots/b1",
+      },
+    ],
+    workLanes: [
+      {
+        id: "calendar",
+        pluginId: "work-calendar",
+        title: "CALENDAR",
+        subtitle: "SAT 5",
+        priority: 10,
+        items: [],
+        emptyHint: "Clear today",
+        collapsible: true,
+      },
+      {
+        id: "todoist",
+        pluginId: "work-todoist",
+        title: "TODOIST",
+        subtitle: "1 due",
+        priority: 20,
+        items: [
+          {
+            id: "t1",
+            title: "Ship TUI Bridge v0.1",
+            meta: "Today · Personal",
+            completable: true,
+            attention: true,
+            actions: [
+              { id: "complete", pluginId: "work-todoist", label: "Complete Task", args: { id: "t1" } },
+              { id: "open", pluginId: "work-todoist", label: "Open in Todoist", args: { url: "https://app.todoist.com/app/task/t1" } },
+            ],
+          },
+        ],
+        emptyHint: "Nothing due",
+      },
+      {
+        id: "github",
+        pluginId: "work-github",
+        title: "GITHUB",
+        subtitle: "octocat",
+        priority: 40,
+        stats: {
+          scope: "octocat",
+          rows: [
+            { label: "PRs opened", today: 2, week: 45, month: 21 },
+            { label: "PRs merged", today: 4, week: 42, month: 20 },
+            { label: "Commits", today: 3, week: 235, month: 191 },
+          ],
+          badges: [{ label: "open", value: "51" }],
+        },
+        items: [
+          {
+            id: "pr1",
+            title: "fix lint and review findings",
+            meta: "acme-web · CI failing",
+            badge: "2M",
+            tone: "danger",
+            attention: true,
+          },
+        ],
+        emptyHint: "No PRs",
+      },
+    ],
+    usage: {
+      generatedAt: now,
+      scopeLabel: "dev-box",
+      sources: [{ id: "t3", label: "T3", status: "ok" }],
+      windows: {
+        "24h": {
+          key: "24h",
+          totalTokens: 120_000_000,
+          sessions: 5,
+          estimatedCostUsd: 42.5,
+          reportedCostUsd: 0,
+          dailyTokens: [120_000_000],
+          dailyLabels: ["2026-12-05"],
+          providers: [{ id: "claude", label: "Claude", tokens: 120_000_000, sessions: 5, quotaUsedPct: 12, quotaLabel: "Weekly" }],
+        },
+        "7d": {
+          key: "7d",
+          totalTokens: 1_760_000_000,
+          sessions: 33,
+          estimatedCostUsd: 1009.26,
+          reportedCostUsd: 1.09,
+          dailyTokens: [100, 200, 300, 450, 320, 280, 110],
+          dailyLabels: ["1", "2", "3", "4", "5", "6", "7"],
+          providers: [
+            { id: "claude", label: "Claude", tokens: 1_730_000_000, sessions: 25, estimatedCostUsd: 964.17, quotaUsedPct: 18, quotaLabel: "Weekly" },
+            { id: "codex", label: "Codex", tokens: 35_450_000, sessions: 8, estimatedCostUsd: 45.08, quotaUsedPct: 23, quotaLabel: "Weekly" },
+          ],
+        },
+        "30d": {
+          key: "30d",
+          totalTokens: 3_000_000_000,
+          sessions: 90,
+          estimatedCostUsd: 1800,
+          reportedCostUsd: 4,
+          dailyTokens: [100, 200, 300],
+          dailyLabels: ["a", "b", "c"],
+          providers: [],
+        },
+        "90d": {
+          key: "90d",
+          totalTokens: 5_000_000_000,
+          sessions: 210,
+          estimatedCostUsd: 3200,
+          reportedCostUsd: 9,
+          dailyTokens: [100, 200, 300],
+          dailyLabels: ["a", "b", "c"],
+          providers: [],
+        },
+      },
+    },
+    hostSections: [
+      {
+        id: "sys:dev-box",
+        pluginId: "desk-system",
+        host: "dev-box",
+        title: "SYSTEM",
+        subtitle: "LOAD 2.45 · UP 20h",
+        priority: 10,
+        meters: [
+          { label: "CPU", valueText: "21%", fraction: 0.21, history: [10, 15, 25, 21] },
+          { label: "MEM", valueText: "19 / 60 GB", fraction: 0.32, history: [30, 31, 32, 32] },
+        ],
+        rows: [{ id: "p1", primary: "node", right: "4.2% · 0.5%" }],
+      },
+      {
+        id: "docker:dev-box",
+        pluginId: "desk-docker",
+        host: "dev-box",
+        title: "DOCKER",
+        subtitle: "1 running · 40 exited",
+        priority: 30,
+        rows: [{ id: "d1", primary: "app-postgres", secondary: "postgres:18", right: "RUN", tone: "success" }],
+        hiddenRowCount: 40,
+        hiddenRowLabel: "40 exited containers hidden",
+      },
+    ],
+    customWidgets: [],
+    attention: [
+      {
+        id: "attn-1",
+        severity: "high",
+        category: "agent",
+        title: "REVIEW READY: Portable Terminal Agent Command Center",
+        subtitle: "T3 · tui-bridge",
+        host: "dev-box",
+        pluginId: "agents-t3",
+      },
+    ],
+    events: [
+      {
+        id: "ev-1",
+        at: now - 5_000,
+        host: "dev-box",
+        severity: "high",
+        kind: "agent.review",
+        title: "Portable Terminal Agent Command Center is ready for review",
+      },
+    ],
+    plugins: [
+      {
+        id: "agents-t3",
+        name: "T3 Code Threads",
+        description: "Reads local T3 threads",
+        kind: "agent-source",
+        scope: "machine",
+        source: "builtin",
+        enabled: true,
+        detected: true,
+        status: "ok",
+        durationMs: 14,
+        pollIntervalMs: 5000,
+        actions: ["open"],
+        mcpTools: [],
+      },
+    ],
+  };
+}
+
+describe("@tui-bridge/tui responsive & agent-first primitives", () => {
+  it("classifies terminal breakpoints accurately", () => {
+    assert.equal(layoutTierOf({ x: 0, y: 0, columns: 60, rows: 18 }), "compact");
+    assert.equal(layoutTierOf({ x: 0, y: 0, columns: 100, rows: 30 }), "standard");
+    assert.equal(layoutTierOf({ x: 0, y: 0, columns: 160, rows: 40 }), "wide");
+    assert.equal(layoutTierOf({ x: 0, y: 0, columns: 240, rows: 28 }), "ultrawide");
+  });
+
+  it("renders all 4 tabs cleanly across compact, standard, wide, and ultrawide sizes", () => {
+    const snap = makeSampleSnapshot();
+    const sizes: Array<[number, number]> = [
+      [60, 18],
+      [100, 30],
+      [160, 40],
+      [240, 28],
+    ];
+
+    for (const [columns, rows] of sizes) {
+      const state = createInitialUiState("obsidian");
+      const { view, keys } = createBridgeView(() => snap, state);
+      const app = createTestApp({ columns, rows, view, keys });
+
+      const tabKeys: Array<[string, string]> = [
+        ["1", "cmd"],
+        ["2", "work"],
+        ["3", "desk"],
+        ["4", "plugins"],
+      ];
+      for (const [k, tab] of tabKeys) {
+        app.press(k);
+        app.settle();
+        assert.equal(state.tab, tab);
+        const screen = app.screen();
+        assert.equal(screen.length, rows);
+        const joined = screen.join("\n");
+        if (tab === "work") {
+          assert.match(joined, /CALENDAR.*Clear today/);
+          assert.match(joined, /TODOIST|USAGE|GITHUB/);
+        }
+      }
+    }
+  });
+
+  it("handles real mouse clicks on tabs, agent cards, Todoist checkbox vs title, and usage chips", () => {
+    const snap = makeSampleSnapshot();
+    const state = createInitialUiState("obsidian");
+    const fired: string[] = [];
+    const { view, keys } = createBridgeView(() => snap, state, {
+      onAction: (act) => {
+        fired.push(`${act.pluginId}:${act.id}`);
+        return { ok: true, message: "ok" };
+      },
+    });
+    const app = createTestApp({ columns: 144, rows: 30, view, keys, mouse: true });
+
+    // 1. Click first AgentGrid card on CMD -> opens Agent Inspector
+    app.click(10, 6);
+    app.settle();
+    assert.equal(state.inspectorAgent?.id, "ag-1");
+
+    // 2. Click outside inspector to close it
+    app.click(0, 0);
+    app.settle();
+    assert.equal(state.inspectorAgent, null);
+
+    // 3. Click WORK tab in header (" CMD (2) " is cols 1..9, " WORK " is cols 10..15)
+    app.click(11, 0);
+    app.settle();
+    assert.equal(state.tab, "work");
+
+    // 4. Click Todoist checkbox `[ ]` (row 7, col 2) -> completes; click title (row 7, col 10) -> opens!
+    app.click(2, 7);
+    app.settle();
+    assert.equal(fired[0], "work-todoist:complete");
+
+    app.click(10, 7);
+    app.settle();
+    assert.equal(fired[1], "work-todoist:open");
+
+    // 5. Click Usage `24H` chip on WORK -> switches usage window to 24h
+    const usageRow = app.screen()[5] ?? "";
+    const chip24Col = usageRow.indexOf("24H");
+    assert.ok(chip24Col > 0, "24H chip should be rendered on WORK screen");
+    app.click(chip24Col, 5);
+    app.settle();
+    assert.equal(state.usageWindow, "24h");
+
+    // 6. Click DESK tab and back to CMD, then click GRAPH pill
+    const headerRow = app.screen()[0] ?? "";
+    const deskCol = headerRow.indexOf("DESK");
+    assert.ok(deskCol > 0);
+    app.click(deskCol, 0);
+    app.settle();
+    assert.equal(state.tab, "desk");
+
+    const cmdCol = headerRow.indexOf("CMD");
+    app.click(cmdCol, 0);
+    app.settle();
+    assert.equal(state.tab, "cmd");
+
+    const modeRow = app.screen()[2] ?? "";
+    const splitCol = modeRow.indexOf("SPLIT");
+    assert.ok(splitCol > 0, "SPLIT pill should be visible on CMD subbar");
+    app.click(splitCol, 2);
+    app.settle();
+    assert.equal(state.cmdMode, "split");
+    assert.match(app.screen().join("\n"), /LATEST/);
+
+    // Cycle SPLIT -> CARDS -> BOARD with `v`
+    app.press("v");
+    app.settle();
+    assert.equal(state.cmdMode, "cards");
+    app.press("v");
+    app.settle();
+    assert.equal(state.cmdMode, "lanes");
+    assert.match(app.screen().join("\n"), /NEEDS YOU/);
+
+    const graphCol = modeRow.indexOf("GRAPH");
+    assert.ok(graphCol > 0);
+    app.click(graphCol, 2);
+    app.settle();
+    assert.equal(state.cmdMode, "graph");
+    const graphScreen = app.screen().join("\n");
+    assert.match(graphScreen, /╭/);
+    assert.match(graphScreen, /►/);
+
+    // 7. Press `/` to open Search, type "daylight", press Enter -> selects Daylight theme and closes palette!
+    app.press("/");
+    app.settle();
+    assert.equal(state.paletteOpen, true);
+    for (const ch of "daylight") {
+      app.press(ch);
+    }
+    app.settle();
+    assert.equal(state.paletteQuery, "daylight");
+    assert.match(app.screen().join("\n"), /daylight█/);
+    app.press("enter");
+    app.settle();
+    assert.equal(state.paletteOpen, false);
+    assert.equal(state.theme, "daylight");
+  });
+
+  it("lets an AI agent inspect and drive every human interaction structurally via tui/agent", () => {
+    const snap = makeSampleSnapshot();
+    snap.agents[0]!.actions = [
+      { id: "open", pluginId: "agents-t3", label: "Open", mutating: true },
+      { id: "send", pluginId: "agents-herdr", label: "Reply", args: { target: "t1" }, mutating: true },
+    ];
+    const state = createInitialUiState("obsidian");
+    let refreshed = false;
+    const sentReplies: string[] = [];
+    const { view, keys } = createBridgeView(() => snap, state, {
+      onRefresh: () => {
+        refreshed = true;
+      },
+      onAction: (act) => {
+        if (act.id === "send") sentReplies.push(String(act.args?.["text"] || ""));
+        return { ok: true, message: "sent" };
+      },
+    });
+    const app = createTestApp({ columns: 140, rows: 34, view, keys });
+    const agent = createAgent(app);
+
+    const initial = agent.snapshot();
+    const ctrl = initial.components.find((c) => c.ref === "bridge-controller");
+    assert.ok(ctrl, "bridge-controller primitive should be exposed to tui/agent");
+    assert.equal(ctrl.state["tab"], "cmd");
+    assert.equal(ctrl.state["machinesOnline"], 2);
+
+    const res1 = agent.act({
+      steps: [{ ref: "agent-grid", action: "inspect", args: ["ag-1"] }],
+    });
+    assert.equal(res1.ok, true, res1.error);
+    assert.equal(state.inspectorAgent?.id, "ag-1");
+
+    const inspector = res1.snapshot.components.find((c) => c.ref === "agent-inspector");
+    assert.ok(inspector, "agent-inspector primitive should be exposed when open");
+    assert.equal(inspector.state["workspace"], "tui-bridge");
+    assert.equal(inspector.state["canReply"], true);
+    assert.ok(inspector.actions.includes("copy"));
+    assert.ok(inspector.actions.includes("reply"));
+
+    const resReply = agent.act({
+      steps: [{ ref: "agent-inspector", action: "reply", args: ["ship it"] }],
+    });
+    assert.equal(resReply.ok, true, resReply.error);
+    assert.deepEqual(sentReplies, ["ship it"]);
+
+    // Verify agent-graph and command-palette primitives are exposed and drivable
+    const resGraph = agent.act({
+      steps: [
+        { ref: "agent-inspector", action: "close", args: [] },
+        { ref: "bridge-controller", action: "setCmdMode", args: ["graph"] },
+      ],
+    });
+    assert.equal(resGraph.ok, true, resGraph.error);
+    assert.ok(resGraph.snapshot.components.some((c) => c.ref === "agent-graph"));
+
+    const resPal = agent.act({
+      steps: [
+        { ref: "bridge-controller", action: "openPalette", args: ["daylight"] },
+      ],
+    });
+    assert.equal(resPal.ok, true, resPal.error);
+    const palComp = resPal.snapshot.components.find((c) => c.ref === "command-palette");
+    assert.ok(palComp, "command-palette primitive should be exposed when search is open");
+    const resPalPick = agent.act({
+      steps: [{ ref: "command-palette", action: "select", args: ["daylight"] }],
+    });
+    assert.equal(resPalPick.ok, true, resPalPick.error);
+    assert.equal(state.theme, "daylight");
+    assert.equal(state.paletteOpen, false);
+
+    const res2 = agent.act({
+      steps: [
+        { ref: "bridge-controller", action: "setTab", args: ["work"] },
+        { ref: "usage-panel", action: "setWindow", args: ["24h"] },
+        { ref: "bridge-controller", action: "refresh", args: [] },
+      ],
+    });
+    assert.equal(res2.ok, true, res2.error);
+    assert.equal(state.tab, "work");
+    assert.equal(state.usageWindow, "24h");
+    assert.equal(refreshed, true);
+
+    const usageComp = res2.snapshot.components.find((c) => c.ref === "usage-panel");
+    assert.ok(usageComp);
+    assert.equal(usageComp.state["window"], "24h");
+    assert.equal(usageComp.state["totalTokens"], 120_000_000);
+
+    for (const theme of ["omarchy", "midnight", "daylight", "obsidian"] as const) {
+      const resT = agent.act({
+        steps: [{ ref: "bridge-controller", action: "setTheme", args: [theme] }],
+      });
+      assert.equal(resT.ok, true, resT.error);
+      assert.equal(state.theme, theme);
+      const ctrlNow = resT.snapshot.components.find((c) => c.ref === "bridge-controller");
+      assert.equal(ctrlNow?.state["theme"], theme);
+    }
+  });
+
+  it("maps Omarchy dark and light colors.toml dynamically into SurfacePalette", () => {
+    const darkPal = paletteFromOmarchyToml(
+      `
+mode = "dark"
+accent = "#8fb1d7"
+background = "#0e1720"
+darker_background = "#070c10"
+foreground = "#d5ceb1"
+cyan = "#8ecfca"
+green = "#a7c8a5"
+yellow = "#c8cd94"
+red = "#d19c8d"
+`,
+      "dusk-dark",
+    );
+    assert.equal(darkPal.name, "omarchy");
+    assert.equal(darkPal.label, "Omarchy · dusk-dark");
+    assert.equal(darkPal.bg, 0x070c10);
+    assert.equal(darkPal.panel, 0x0e1720);
+    assert.equal(darkPal.blue, 0x8fb1d7);
+    assert.equal(darkPal.teal, 0x8ecfca);
+
+    const lightPal = paletteFromOmarchyToml(
+      `
+mode = "light"
+accent = "#0068d6"
+background = "#f4f2ed"
+foreground = "#171717"
+`,
+      "paper-light",
+    );
+    assert.equal(lightPal.bg, 0xf4f2ed);
+    assert.equal(lightPal.text, 0x171717);
+    assert.notEqual(lightPal.panel, lightPal.bg);
+  });
+
+  it("supports customizable tabs, cross-tab plugin placement, and custom themes", () => {
+    const snap = makeSampleSnapshot();
+    const uiCfg: UiConfig = {
+      theme: "catppuccin",
+      cmdMode: "split",
+      usageWindow: "30d",
+      defaultTab: "ops",
+      tabs: [
+        {
+          id: "ops",
+          label: "OPS",
+          plugins: ["work-github", "usage-aggregator", "desk-docker"],
+          layout: "columns",
+          columns: 3,
+          exclusive: true,
+        },
+      ],
+      placement: {
+        "work-todoist": { tab: "tasks", priority: 5 },
+      },
+      themes: {
+        catppuccin: {
+          name: "catppuccin",
+          label: "Catppuccin Mocha",
+          base: "obsidian",
+          bg: "#1e1e2e",
+          panel: "#181825",
+          blue: "#89b4fa",
+          teal: "#94e2d5",
+        },
+      },
+    };
+
+    const tabs = resolveTabs(uiCfg);
+    assert.deepEqual(
+      tabs.map((t) => t.id),
+      ["cmd", "work", "desk", "ops", "tasks", "plugins"],
+    );
+
+    const pal = buildCustomPalette(uiCfg.themes["catppuccin"]!);
+    assert.equal(pal.bg, 0x1e1e2e);
+    assert.equal(pal.panel, 0x181825);
+    assert.equal(pal.blue, 0x89b4fa);
+    assert.equal(pal.label, "Catppuccin Mocha");
+
+    const state = createInitialUiState(undefined, uiCfg);
+    assert.equal(state.tab, "ops");
+    assert.equal(state.theme, "catppuccin");
+    assert.equal(state.cmdMode, "split");
+    assert.equal(state.usageWindow, "30d");
+
+    const { view, keys } = createBridgeView(() => snap, state, {}, uiCfg);
+    const app = createTestApp({ columns: 150, rows: 30, view, keys, mouse: true });
+    app.settle();
+    const opsScreen = app.screen().join("\n");
+    assert.match(opsScreen, /OPS/);
+    assert.match(opsScreen, /GITHUB/);
+    assert.match(opsScreen, /USAGE/);
+    assert.match(opsScreen, /DOCKER/);
+
+    // Number key 5 jumps to auto-created `TASKS` tab holding moved Todoist lane
+    app.press("5");
+    app.settle();
+    assert.equal(state.tab, "tasks");
+    const tasksScreen = app.screen().join("\n");
+    assert.match(tasksScreen, /TODOIST/);
+
+    // Verify `t` cycles cleanly through built-in + custom themes
+    const visited = new Set<string>([state.theme]);
+    for (let i = 0; i < 6; i++) {
+      app.press("t");
+      app.settle();
+      visited.add(state.theme);
+    }
+    assert.equal(visited.has("catppuccin"), true);
+    assert.equal(visited.has("obsidian"), true);
+  });
+
+  it("exposes WorkLanePrimitive to tui/agent and emits spec-compliant OSC 7501 for Rex", () => {
+    const snap = makeSampleSnapshot();
+    const state = createInitialUiState("obsidian");
+    state.tab = "work";
+    const ran: string[] = [];
+    const { view, keys } = createBridgeView(() => snap, state, {
+      onAction: (act) => {
+        ran.push(`${act.pluginId}:${act.id}`);
+        return { ok: true, message: "OK" };
+      },
+    });
+    const app = createTestApp({ columns: 150, rows: 30, view, keys, mouse: true });
+    const agent = createAgent(app);
+    const snapA = agent.snapshot();
+    const todoLane = snapA.components.find((c) => c.ref === "work-todoist");
+    assert.ok(todoLane, "WorkLanePrimitive should be discoverable by tui/agent");
+    assert.equal(todoLane.items.length, 1);
+
+    const firstId = todoLane.items[0]!.value;
+    const actRes = agent.act({
+      steps: [{ ref: "work-todoist", action: "complete", args: [firstId] }],
+    });
+    assert.equal(actRes.ok, true, actRes.error);
+    assert.deepEqual(ran, ["work-todoist:complete"]);
+
+    // Verify OSC 7501 formatting & deduplicated Rex status reporter
+    const blockedSeq = formatOsc7501({
+      state: "blocked",
+      kind: "permission",
+      app: "tui-bridge",
+      msg: "Approval needed",
+    });
+    assert.equal(
+      blockedSeq,
+      `\x1b]7501;state=blocked:kind=permission:app=tui-bridge:msg=${Buffer.from("Approval needed").toString("base64")}\x1b\\`,
+    );
+
+    const written: string[] = [];
+    const reporter = createRexStatusReporter((s) => written.push(s), true);
+    reporter.report(snap);
+    reporter.report(snap); // deduplicated!
+    assert.equal(written.length, 1);
+    assert.match(written[0]!, /^\x1b\]7501;state=blocked:kind=question:app=tui-bridge:msg=/);
+    reporter.clear();
+    assert.equal(written[1], "\x1b]7501;clear\x1b\\");
+
+    const idleSnap = { ...snap, agents: [], attention: [] };
+    assert.match(buildFleetOsc7501(idleSnap), /state=idle:app=tui-bridge/);
+  });
+});

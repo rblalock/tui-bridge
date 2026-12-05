@@ -1,0 +1,738 @@
+import { mkdirSync } from "node:fs";
+import { arch, platform } from "node:os";
+import {
+  cacheDir,
+  stableMachineId,
+  stateDir,
+  type AgentItem,
+  type AttentionItem,
+  type BotItem,
+  type BridgeConfig,
+  type BridgeEvent,
+  type BridgeSnapshot,
+  type CustomWidget,
+  type HostSection,
+  type MachineInfo,
+  type NodeSnapshot,
+  type PluginActionResult,
+  type PluginCollectResult,
+  type PluginContext,
+  type PluginHealth,
+  type UsageSnapshot,
+  type WorkLane,
+} from "@tui-bridge/sdk";
+import type { LoadedPlugin } from "./loader.ts";
+
+const STATUS_RANK: Record<string, number> = {
+  blocked: 0,
+  review: 1,
+  working: 2,
+  idle: 3,
+  done: 4,
+  offline: 5,
+};
+
+const SEVERITY_RANK: Record<string, number> = {
+  critical: 0,
+  high: 1,
+  normal: 2,
+};
+
+interface PluginState {
+  loaded: LoadedPlugin;
+  enabled: boolean;
+  detected: boolean;
+  status: PluginHealth["status"];
+  inFlight: boolean;
+  lastRunMs: number;
+  durationMs: number;
+  error?: string;
+  result: PluginCollectResult | null;
+  timer?: NodeJS.Timeout;
+}
+
+export type RemoteActionDispatcher = (
+  targetHost: string,
+  pluginId: string,
+  actionId: string,
+  args: Record<string, unknown>,
+) => Promise<PluginActionResult>;
+
+export class BridgeStore {
+  readonly config: BridgeConfig;
+  readonly machineId: string;
+  readonly hostname: string;
+  private readonly pluginStates = new Map<string, PluginState>();
+  private readonly remoteNodes = new Map<string, { snapshot: NodeSnapshot; online: boolean; lastSeenMs: number }>();
+  private readonly prevAgentStatuses = new Map<string, string>();
+  private readonly events: BridgeEvent[] = [];
+  private readonly listeners = new Set<(snap: BridgeSnapshot) => void>();
+  private hubConnected = false;
+  private remoteDispatcher?: RemoteActionDispatcher;
+  private machineMeta: Partial<Pick<MachineInfo, "cpuPct" | "memPct" | "batteryPct" | "tailscaleIp" | "tailscaleName">> = {};
+  private readonly resolvedCacheDir: string;
+  private readonly resolvedStateDir: string;
+
+  constructor(config: BridgeConfig, plugins: LoadedPlugin[]) {
+    this.config = config;
+    this.hostname = config.machineName;
+    this.machineId = stableMachineId(this.hostname);
+    this.resolvedCacheDir = cacheDir();
+    this.resolvedStateDir = stateDir();
+    mkdirSync(this.resolvedCacheDir, { recursive: true, mode: 0o700 });
+    mkdirSync(this.resolvedStateDir, { recursive: true, mode: 0o700 });
+
+    const disabledSet = new Set(config.plugins.disabled);
+    for (const loaded of plugins) {
+      const enabled = !disabledSet.has(loaded.manifest.id);
+      this.pluginStates.set(loaded.manifest.id, {
+        loaded,
+        enabled,
+        detected: true,
+        status: enabled ? "idle" : "disabled",
+        inFlight: false,
+        lastRunMs: 0,
+        durationMs: 0,
+        result: null,
+      });
+    }
+  }
+
+  setRemoteActionDispatcher(fn: RemoteActionDispatcher): void {
+    this.remoteDispatcher = fn;
+  }
+
+  setHubConnected(connected: boolean): void {
+    if (this.hubConnected !== connected) {
+      this.hubConnected = connected;
+      this.emitChange();
+    }
+  }
+
+  subscribe(listener: (snap: BridgeSnapshot) => void): () => void {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  }
+
+  private emitChange(): void {
+    const snap = this.getBridgeSnapshot();
+    for (const fn of this.listeners) {
+      try {
+        fn(snap);
+      } catch {
+        // never let a subscriber crash the daemon
+      }
+    }
+  }
+
+  private pushEvent(host: string, severity: BridgeEvent["severity"], kind: string, title: string, detail?: string): void {
+    this.events.unshift({
+      id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      at: Date.now(),
+      host,
+      severity,
+      kind,
+      title,
+      detail,
+    });
+    if (this.events.length > 80) this.events.length = 80;
+  }
+
+  createContext(pluginId: string): PluginContext {
+    return {
+      host: this.hostname,
+      machineId: this.machineId,
+      config: this.config.plugins.config[pluginId] ?? {},
+      globalConfig: this.config,
+      cacheDir: this.resolvedCacheDir,
+      stateDir: this.resolvedStateDir,
+      nowMs: () => Date.now(),
+      log: (_level, _msg) => {
+        // Keep stdout clean for stdio MCP mode
+      },
+    };
+  }
+
+  async start(): Promise<void> {
+    const initJobs: Promise<void>[] = [];
+    for (const [id, st] of this.pluginStates) {
+      if (!st.enabled) continue;
+      // Spoke nodes skip account-scoped plugins if connected to a hub? No—run them if configured locally,
+      // hub deduplicates lanes by pluginId preferring hub's own account lanes.
+      initJobs.push(this.initPlugin(id, st));
+    }
+    await Promise.allSettled(initJobs);
+    this.emitChange();
+  }
+
+  stop(): void {
+    for (const st of this.pluginStates.values()) {
+      if (st.timer) {
+        clearInterval(st.timer);
+        st.timer = undefined;
+      }
+    }
+  }
+
+  private async initPlugin(id: string, st: PluginState): Promise<void> {
+    const ctx = this.createContext(id);
+    if (st.loaded.manifest.detect) {
+      try {
+        st.detected = Boolean(await st.loaded.manifest.detect(ctx));
+      } catch {
+        st.detected = false;
+      }
+    }
+    if (!st.detected) {
+      st.status = "undetected";
+      return;
+    }
+    await this.runPlugin(id);
+    const interval = Math.max(2000, st.loaded.manifest.pollIntervalMs || 15_000);
+    st.timer = setInterval(() => {
+      void this.runPlugin(id);
+    }, interval);
+  }
+
+  async runPlugin(id: string): Promise<void> {
+    const st = this.pluginStates.get(id);
+    if (!st || !st.enabled || !st.detected || st.inFlight) return;
+    st.inFlight = true;
+    const started = Date.now();
+    try {
+      const ctx = this.createContext(id);
+      const res = await st.loaded.manifest.collect(ctx);
+      st.result = res;
+      st.status = "ok";
+      st.error = undefined;
+      st.lastRunMs = Date.now();
+      st.durationMs = st.lastRunMs - started;
+      if (res.machineMeta) {
+        this.machineMeta = { ...this.machineMeta, ...res.machineMeta };
+      }
+      if (res.agents) {
+        this.trackAgentTransitions(res.agents);
+      }
+      this.emitChange();
+    } catch (err) {
+      st.status = "error";
+      st.error = err instanceof Error ? err.message : String(err);
+      st.lastRunMs = Date.now();
+      st.durationMs = st.lastRunMs - started;
+      this.emitChange();
+    } finally {
+      st.inFlight = false;
+    }
+  }
+
+  async refreshAll(): Promise<void> {
+    const jobs: Promise<void>[] = [];
+    for (const id of this.pluginStates.keys()) {
+      jobs.push(this.runPlugin(id));
+    }
+    await Promise.allSettled(jobs);
+  }
+
+  getUsageByHost(windowKey: "24h" | "7d" | "30d" | "90d"): Array<{
+    host: string;
+    online: boolean;
+    totalTokens: number;
+    sessions: number;
+    estimatedCostUsd: number;
+    reportedCostUsd: number;
+    providers: Array<{ id: string; label: string; tokens: number; estimatedCostUsd?: number | null }>;
+  }> {
+    const out: Array<{
+      host: string;
+      online: boolean;
+      totalTokens: number;
+      sessions: number;
+      estimatedCostUsd: number;
+      reportedCostUsd: number;
+      providers: Array<{ id: string; label: string; tokens: number; estimatedCostUsd?: number | null }>;
+    }> = [];
+    const localSnap = this.getLocalNodeSnapshot();
+    if (localSnap.usage) {
+      const w = localSnap.usage.windows[windowKey];
+      out.push({
+        host: localSnap.machine.hostname,
+        online: true,
+        totalTokens: w.totalTokens,
+        sessions: w.sessions,
+        estimatedCostUsd: w.estimatedCostUsd,
+        reportedCostUsd: w.reportedCostUsd,
+        providers: w.providers.map((p) => ({
+          id: p.id,
+          label: p.label,
+          tokens: p.tokens,
+          estimatedCostUsd: p.estimatedCostUsd,
+        })),
+      });
+    }
+    for (const entry of this.remoteNodes.values()) {
+      const u = entry.snapshot.usage;
+      if (!u) continue;
+      const w = u.windows[windowKey];
+      out.push({
+        host: entry.snapshot.machine.hostname,
+        online: entry.online,
+        totalTokens: w.totalTokens,
+        sessions: w.sessions,
+        estimatedCostUsd: w.estimatedCostUsd,
+        reportedCostUsd: w.reportedCostUsd,
+        providers: w.providers.map((p) => ({
+          id: p.id,
+          label: p.label,
+          tokens: p.tokens,
+          estimatedCostUsd: p.estimatedCostUsd,
+        })),
+      });
+    }
+    return out.sort((a, b) => b.totalTokens - a.totalTokens);
+  }
+
+  private trackAgentTransitions(agents: AgentItem[]): void {
+    for (const a of agents) {
+      const prev = this.prevAgentStatuses.get(a.id);
+      if (prev && prev !== a.status) {
+        if (a.status === "blocked") {
+          this.pushEvent(a.host, "critical", "agent.blocked", `${a.name} needs approval`, a.workspace);
+        } else if (a.status === "review" && prev === "working") {
+          this.pushEvent(a.host, "high", "agent.review", `${a.name} is ready for review`, a.workspace);
+        }
+      }
+      this.prevAgentStatuses.set(a.id, a.status);
+    }
+  }
+
+  upsertRemoteNode(snapshot: NodeSnapshot): void {
+    const key = snapshot.machine.id;
+    const existing = this.remoteNodes.get(key);
+    if (!existing || !existing.online) {
+      this.pushEvent(
+        snapshot.machine.hostname,
+        "normal",
+        "node.online",
+        `${snapshot.machine.hostname} connected`,
+        snapshot.machine.tailscaleIp || snapshot.machine.os,
+      );
+    }
+    this.trackAgentTransitions(snapshot.agents);
+    this.remoteNodes.set(key, {
+      snapshot: { ...snapshot, machine: { ...snapshot.machine, online: true, lastSeenMs: Date.now() } },
+      online: true,
+      lastSeenMs: Date.now(),
+    });
+    this.emitChange();
+  }
+
+  markRemoteNodeOffline(machineId: string): void {
+    const entry = this.remoteNodes.get(machineId);
+    if (!entry) return;
+    if (entry.online) {
+      entry.online = false;
+      entry.snapshot.machine.online = false;
+      this.pushEvent(
+        entry.snapshot.machine.hostname,
+        "high",
+        "node.offline",
+        `${entry.snapshot.machine.hostname} went offline`,
+      );
+      this.emitChange();
+    }
+  }
+
+  getPluginHealthList(): PluginHealth[] {
+    const list: PluginHealth[] = [];
+    for (const st of this.pluginStates.values()) {
+      const m = st.loaded.manifest;
+      list.push({
+        id: m.id,
+        name: m.name,
+        description: m.description,
+        kind: m.kind,
+        scope: m.scope,
+        source: st.loaded.source,
+        enabled: st.enabled,
+        detected: st.detected,
+        status: st.status,
+        lastRunMs: st.lastRunMs || undefined,
+        durationMs: st.durationMs || undefined,
+        error: st.error,
+        pollIntervalMs: m.pollIntervalMs,
+        actions: Object.keys(m.actions ?? {}),
+        mcpTools: (m.mcpTools ?? []).map((t) => t.name),
+      });
+    }
+    return list;
+  }
+
+  getLocalNodeSnapshot(): NodeSnapshot {
+    const agents: AgentItem[] = [];
+    const recentAgents: AgentItem[] = [];
+    const bots: BotItem[] = [];
+    const workLanes: WorkLane[] = [];
+    const hostSections: HostSection[] = [];
+    const customWidgets: CustomWidget[] = [];
+    const explicitAttention: AttentionItem[] = [];
+    let usage: UsageSnapshot | null = null;
+
+    for (const st of this.pluginStates.values()) {
+      const r = st.result;
+      if (!r) continue;
+      if (r.agents) agents.push(...r.agents);
+      if (r.recentAgents) recentAgents.push(...r.recentAgents);
+      if (r.bots) bots.push(...r.bots);
+      if (r.workLanes) workLanes.push(...r.workLanes);
+      if (r.hostSections) hostSections.push(...r.hostSections);
+      if (r.customWidgets) customWidgets.push(...r.customWidgets);
+      if (r.attention) explicitAttention.push(...r.attention);
+      if (r.usage && r.usage.windows) {
+        usage = r.usage as UsageSnapshot;
+      }
+    }
+
+    const attention = synthesizeAttention(
+      agents,
+      bots,
+      workLanes,
+      usage,
+      explicitAttention,
+      this.hostname,
+    );
+
+    const machine: MachineInfo = {
+      id: this.machineId,
+      hostname: this.hostname,
+      os: platform(),
+      arch: arch(),
+      role: this.config.role,
+      tailscaleIp: this.machineMeta.tailscaleIp,
+      tailscaleName: this.machineMeta.tailscaleName,
+      online: true,
+      lastSeenMs: Date.now(),
+      cpuPct: this.machineMeta.cpuPct,
+      memPct: this.machineMeta.memPct,
+      batteryPct: this.machineMeta.batteryPct,
+      agentCount: agents.length,
+      attentionCount: attention.length,
+    };
+
+    return {
+      machine,
+      generatedAt: Date.now(),
+      agents,
+      recentAgents,
+      bots,
+      workLanes,
+      usage,
+      hostSections,
+      customWidgets,
+      attention,
+      plugins: this.getPluginHealthList(),
+    };
+  }
+
+  getBridgeSnapshot(): BridgeSnapshot {
+    const local = this.getLocalNodeSnapshot();
+    const machines: MachineInfo[] = [local.machine];
+    const agents: AgentItem[] = [...local.agents];
+    const recentAgents: AgentItem[] = [...local.recentAgents];
+    const bots: BotItem[] = [...local.bots];
+    const workLaneMap = new Map<string, WorkLane>();
+    for (const l of local.workLanes) workLaneMap.set(l.id, l);
+    const hostSections: HostSection[] = [...local.hostSections];
+    const customWidgets: CustomWidget[] = [...local.customWidgets];
+    const attention: AttentionItem[] = [...local.attention];
+
+    const remoteUsages: UsageSnapshot[] = [];
+    for (const entry of this.remoteNodes.values()) {
+      const r = entry.snapshot;
+      machines.push({ ...r.machine, online: entry.online, lastSeenMs: entry.lastSeenMs });
+      if (entry.online) {
+        agents.push(...r.agents);
+        recentAgents.push(...r.recentAgents);
+        bots.push(...r.bots);
+        for (const l of r.workLanes) {
+          if (!workLaneMap.has(l.id)) workLaneMap.set(l.id, l);
+        }
+        if (r.usage) remoteUsages.push(r.usage);
+        hostSections.push(...r.hostSections);
+        customWidgets.push(...r.customWidgets);
+        attention.push(...r.attention);
+      } else {
+        attention.push({
+          id: `node-offline:${r.machine.id}`,
+          severity: "high",
+          category: "host",
+          title: `${r.machine.hostname} is offline`,
+          subtitle: `Last seen ${new Date(entry.lastSeenMs).toLocaleTimeString()}`,
+          host: r.machine.hostname,
+          pluginId: "core",
+          sinceMs: entry.lastSeenMs,
+        });
+      }
+    }
+
+    const mergedUsage = mergeUsageSnapshots(local.usage, remoteUsages);
+
+    agents.sort(
+      (a, b) =>
+        (STATUS_RANK[a.status] ?? 9) - (STATUS_RANK[b.status] ?? 9) || b.sinceMs - a.sinceMs,
+    );
+    recentAgents.sort((a, b) => b.sinceMs - a.sinceMs);
+    const workLanes = [...workLaneMap.values()].sort((a, b) => a.priority - b.priority);
+    hostSections.sort((a, b) => a.priority - b.priority || a.host.localeCompare(b.host));
+    customWidgets.sort((a, b) => a.priority - b.priority);
+    attention.sort(
+      (a, b) =>
+        (SEVERITY_RANK[a.severity] ?? 9) - (SEVERITY_RANK[b.severity] ?? 9) ||
+        (b.sinceMs ?? 0) - (a.sinceMs ?? 0),
+    );
+
+    return {
+      generatedAt: Date.now(),
+      localMachineId: this.machineId,
+      localHostname: this.hostname,
+      role: this.config.role,
+      hubConnected: this.hubConnected,
+      machines,
+      agents,
+      recentAgents: recentAgents.slice(0, 40),
+      bots,
+      workLanes,
+      usage: mergedUsage,
+      hostSections,
+      customWidgets,
+      attention,
+      events: [...this.events],
+      plugins: local.plugins,
+    };
+  }
+
+  getPlugin(pluginId: string): LoadedPlugin | undefined {
+    return this.pluginStates.get(pluginId)?.loaded;
+  }
+
+  getAllLoadedPlugins(): LoadedPlugin[] {
+    return [...this.pluginStates.values()].map((s) => s.loaded);
+  }
+
+  async runAction(
+    pluginId: string,
+    actionId: string,
+    args: Record<string, unknown> = {},
+    targetHost?: string,
+  ): Promise<PluginActionResult> {
+    if (targetHost && targetHost !== this.hostname && this.remoteDispatcher) {
+      return this.remoteDispatcher(targetHost, pluginId, actionId, args);
+    }
+
+    const st = this.pluginStates.get(pluginId);
+    if (!st) return { ok: false, message: `Unknown plugin "${pluginId}"` };
+    const action = st.loaded.manifest.actions?.[actionId];
+    if (!action) return { ok: false, message: `Plugin "${pluginId}" has no action "${actionId}"` };
+
+    try {
+      const result = await action.run(this.createContext(pluginId), args);
+      if (result.ok) {
+        this.pushEvent(this.hostname, "normal", `action.${pluginId}.${actionId}`, result.message);
+        if (result.refresh) {
+          void this.runPlugin(pluginId);
+        }
+      }
+      return result;
+    } catch (err) {
+      return { ok: false, message: err instanceof Error ? err.message : String(err) };
+    }
+  }
+}
+
+function synthesizeAttention(
+  agents: AgentItem[],
+  bots: BotItem[],
+  workLanes: WorkLane[],
+  usage: UsageSnapshot | null,
+  explicit: AttentionItem[],
+  host: string,
+): AttentionItem[] {
+  const out: AttentionItem[] = [...explicit];
+  const seen = new Set(out.map((x) => x.id));
+
+  for (const a of agents) {
+    if (a.status !== "blocked" && a.status !== "review") continue;
+    const id = `attn:agent:${a.id}`;
+    if (seen.has(id)) continue;
+    seen.add(id);
+    out.push({
+      id,
+      severity: a.status === "blocked" ? "critical" : "high",
+      category: "agent",
+      title: `${a.statusLabel}: ${a.name}`,
+      subtitle: [a.kindLabel, a.workspace, a.latest || a.activity].filter(Boolean).join(" · "),
+      host: a.host,
+      pluginId: "agents",
+      sinceMs: a.sinceMs,
+      action: a.actions?.[0],
+    });
+  }
+
+  const activeAgentNames = new Set(agents.map((a) => a.name));
+  for (const b of bots) {
+    if (!b.attention || activeAgentNames.has(b.name)) continue;
+    const id = `attn:bot:${b.id}`;
+    if (seen.has(id)) continue;
+    seen.add(id);
+    out.push({
+      id,
+      severity: "high",
+      category: "bot",
+      title: `Unread bot: ${b.name}`,
+      subtitle: b.streaming ? "Streaming response" : "Waiting for reply",
+      host: b.host,
+      pluginId: "bots",
+      action: b.jumpUrl
+        ? {
+            id: "open",
+            pluginId: "bots",
+            label: `Open ${b.name}`,
+            host: b.host,
+            args: { url: b.jumpUrl },
+            mutating: true,
+          }
+        : undefined,
+    });
+  }
+
+  for (const lane of workLanes) {
+    for (const item of lane.items) {
+      if (!item.attention) continue;
+      const id = `attn:work:${lane.id}:${item.id}`;
+      if (seen.has(id)) continue;
+      seen.add(id);
+      const category: AttentionItem["category"] =
+        lane.id === "github"
+          ? "pr"
+          : lane.id === "calendar"
+            ? "meeting"
+            : lane.id === "todoist"
+              ? "task"
+              : "custom";
+      out.push({
+        id,
+        severity: item.tone === "danger" ? "critical" : item.badge === "NOW" ? "critical" : "high",
+        category,
+        title: item.badge ? `[${item.badge}] ${item.title}` : item.title,
+        subtitle: item.meta,
+        host,
+        pluginId: lane.pluginId,
+        action: item.actions?.[0],
+      });
+    }
+  }
+
+  if (usage) {
+    const w7 = usage.windows["7d"];
+    for (const p of w7.providers) {
+      if (typeof p.quotaUsedPct === "number" && p.quotaUsedPct >= 85) {
+        const id = `attn:quota:${p.id}`;
+        if (seen.has(id)) continue;
+        seen.add(id);
+        out.push({
+          id,
+          severity: p.quotaUsedPct >= 95 ? "critical" : "high",
+          category: "quota",
+          title: `${p.label} quota at ${p.quotaUsedPct}%`,
+          subtitle: [p.quotaLabel, p.resetLabel].filter(Boolean).join(" · "),
+          host,
+          pluginId: "usage-aggregator",
+        });
+      }
+    }
+  }
+
+  return out;
+}
+
+function mergeUsageSnapshots(
+  local: UsageSnapshot | null,
+  remotes: UsageSnapshot[],
+): UsageSnapshot | null {
+  if (!local && remotes.length === 0) return null;
+  if (remotes.length === 0) return local;
+  const all = [local, ...remotes].filter((x): x is UsageSnapshot => x !== null);
+  const base = all[0]!;
+  const keys = ["24h", "7d", "30d", "90d"] as const;
+  const windows = {} as UsageSnapshot["windows"];
+
+  for (const k of keys) {
+    const bw = base.windows[k];
+    const dailyMap = new Map<string, number>();
+    bw.dailyLabels.forEach((lbl, idx) => dailyMap.set(lbl, bw.dailyTokens[idx] ?? 0));
+
+    const provMap = new Map<string, (typeof bw.providers)[number]>();
+    for (const p of bw.providers) provMap.set(p.id, { ...p });
+
+    let totalTokens = bw.totalTokens;
+    let sessions = bw.sessions;
+    let estimatedCostUsd = bw.estimatedCostUsd;
+    let reportedCostUsd = bw.reportedCostUsd;
+
+    for (const other of all.slice(1)) {
+      const ow = other.windows[k];
+      totalTokens += ow.totalTokens;
+      sessions += ow.sessions;
+      estimatedCostUsd += ow.estimatedCostUsd;
+      reportedCostUsd += ow.reportedCostUsd;
+      ow.dailyLabels.forEach((lbl, idx) => {
+        dailyMap.set(lbl, (dailyMap.get(lbl) ?? 0) + (ow.dailyTokens[idx] ?? 0));
+      });
+      for (const p of ow.providers) {
+        const cur = provMap.get(p.id);
+        if (!cur) {
+          provMap.set(p.id, { ...p });
+        } else {
+          // Sum machine-local transcript tokens/costs; keep freshest account-wide quota pct (never sum quotas!)
+          cur.tokens += p.tokens;
+          cur.sessions += p.sessions;
+          cur.estimatedCostUsd = (cur.estimatedCostUsd ?? 0) + (p.estimatedCostUsd ?? 0) || null;
+          cur.reportedCostUsd = (cur.reportedCostUsd ?? 0) + (p.reportedCostUsd ?? 0) || null;
+          if (cur.quotaUsedPct === null || cur.quotaUsedPct === undefined) {
+            cur.quotaUsedPct = p.quotaUsedPct;
+            cur.quotaLabel = p.quotaLabel;
+            cur.resetLabel = p.resetLabel;
+          }
+        }
+      }
+    }
+
+    const dailyLabels = [...dailyMap.keys()].sort();
+    windows[k] = {
+      key: k,
+      totalTokens,
+      sessions,
+      estimatedCostUsd,
+      reportedCostUsd,
+      dailyLabels,
+      dailyTokens: dailyLabels.map((l) => dailyMap.get(l) ?? 0),
+      providers: [...provMap.values()].sort(
+        (a, b) => b.tokens - a.tokens || (b.quotaUsedPct ?? -1) - (a.quotaUsedPct ?? -1),
+      ),
+    };
+  }
+
+  return {
+    generatedAt: Math.max(...all.map((u) => u.generatedAt)),
+    scopeLabel: `${all.length} hosts`,
+    windows,
+    sources: all.flatMap((u) =>
+      u.sources.map((s) => ({
+        ...s,
+        label:
+          u.scopeLabel && !s.label.includes(`(${u.scopeLabel})`)
+            ? `${s.label} (${u.scopeLabel})`
+            : s.label,
+      })),
+    ),
+  };
+}

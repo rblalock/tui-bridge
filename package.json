@@ -1,0 +1,25 @@
+{
+  "name": "tui-bridge",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Portable, pluggable, multi-machine AI Agent & Work Command Center TUI with Tailscale sync and MCP",
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "build": "pnpm -r build",
+    "typecheck": "tsc -b",
+    "test": "node --test packages/*/test/*.test.ts",
+    "start": "node packages/cli/src/cli.ts",
+    "demo": "node packages/cli/src/cli.ts --demo",
+    "daemon": "node packages/cli/src/cli.ts daemon",
+    "mcp": "node packages/cli/src/cli.ts mcp",
+    "status": "node packages/cli/src/cli.ts status",
+    "plugin:verify": "node packages/cli/src/cli.ts plugin verify"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "typescript": "^5.9.0"
+  }
+}
