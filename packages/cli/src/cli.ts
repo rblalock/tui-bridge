@@ -293,19 +293,19 @@ async function runUi(cfg: BridgeConfig, flags: Record<string, string | boolean>)
           }
           return { ok: true, message: `Demo: ${act.label}` };
         }
-        // When running inside a Rex terminal pane (`$REX_BLOCK`), route web URLs and same-host
-        // localhost ports through `rex open` directly from this TUI pane so they open on the
-        // active Rex client machine. Remote localhost ports forward through the Hub to that host.
+        // Open web URLs and same-host localhost ports directly from the TUI client process
+        // (using `rex open` when inside Rex, or local `xdg-open`/`open` on desktop) so clicks
+        // always open in the browser on the machine where the user is sitting!
+        // Remote host loopback ports forward through the Hub to that host.
         const actionUrl = typeof act.args?.["url"] === "string" ? act.args["url"] : "";
-        const canOpenLocallyInRex =
+        const canOpenLocally =
           !isLoopbackUrl(actionUrl) || !act.host || act.host === cfg.machineName;
         if (
-          isRunningInRex() &&
           actionUrl &&
-          canOpenLocallyInRex &&
+          canOpenLocally &&
           (act.id === "open" || act.id === "open_port" || act.id === "open_url")
         ) {
-          return openExternalUrl(actionUrl, { preferRex: true });
+          return openExternalUrl(actionUrl, { preferRex: isRunningInRex() });
         }
         if (client) return client.runAction(act.pluginId, act.id, act.args, act.host);
         if (embeddedDaemon) {

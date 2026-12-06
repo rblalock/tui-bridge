@@ -2307,19 +2307,120 @@ function parseCanvasColor(raw: number | string | undefined): number | null {
   return null;
 }
 
-function computeDeskCanvasRows(rect: Rect, sec: HostSection): number {
+interface DeskSectionLayout {
+  errorY: number | null;
+  meters: Array<{
+    meter: NonNullable<HostSection["meters"]>[number];
+    labelY: number;
+    barPixelY: number | null;
+    curveTopRow: number | null;
+    curveRows: number;
+    axisY: number | null;
+  }>;
+  canvas: {
+    topRow: number;
+    rows: number;
+    captionY: number | null;
+  } | null;
+  kvStartY: number;
+  kvs: Array<{ kv: NonNullable<HostSection["keyValues"]>[number]; y: number }>;
+  autoDividerY: number | null;
+  rows: Array<{ row: NonNullable<HostSection["rows"]>[number]; y: number }>;
+  hiddenFooterY: number | null;
+}
+
+function computeDeskCanvasRows(rect: Rect, sec: HostSection, startY: number): number {
   if (!sec.canvas) return 0;
-  let used = 4; // header + top/bottom padding
-  if (sec.error) used += 1;
-  for (const m of sec.meters ?? []) {
-    used += 3 + (m.history && m.history.length > 2 ? (m.curveRows ?? 2) : 0);
+  const maxY = rect.y + rect.rows - 1;
+  let afterCanvas = 0;
+  if (sec.canvas.caption || sec.canvas.legend) afterCanvas += 2;
+  const kvCount = sec.keyValues?.length ?? 0;
+  const rowCount = Math.min(sec.rows?.length ?? 0, 6);
+  afterCanvas += kvCount + rowCount;
+  if (kvCount > 0 && rowCount > 0 && !(sec.keyValues ?? []).some((k) => k.layout === "divider")) {
+    afterCanvas += 1;
   }
-  used += (sec.keyValues ?? []).length;
-  used += Math.min(sec.rows?.length ?? 0, 6);
-  if ((sec.keyValues?.length ?? 0) > 0 && (sec.rows?.length ?? 0) > 0) used += 1; // divider
-  if (sec.canvas.caption || sec.canvas.legend) used += 2;
-  const avail = rect.rows - used;
+  const avail = maxY - startY - afterCanvas;
   return Math.max(6, Math.min(avail, Math.max(8, rect.rows - 8)));
+}
+
+/**
+ * Single source of truth for vertical row placement inside a Desk / Custom card.
+ * Shared by pixel painting, text drawing, AND mouse click hit-testing so clicks
+ * never drift from rendered rows!
+ */
+function layoutDeskSection(rect: Rect, sec: HostSection): DeskSectionLayout {
+  const maxY = rect.y + rect.rows - 1;
+  let y = rect.y + 3;
+  let errorY: number | null = null;
+  if (sec.error && y < maxY) {
+    errorY = y++;
+  }
+
+  const meters: DeskSectionLayout["meters"] = [];
+  for (const m of sec.meters ?? []) {
+    if (y + 1 >= maxY) break;
+    const labelY = y;
+    const showBar = !m.hideBar;
+    const barPixelY = showBar ? (y + 1) * 2 + 1 : null;
+    y += showBar ? 2 : 1;
+
+    const curveRows = m.curveRows ?? 2;
+    const minRectForCurve = curveRows > 2 ? 12 : 16;
+    let curveTopRow: number | null = null;
+    let axisY: number | null = null;
+    if (m.history && m.history.length > 2 && y + curveRows < maxY && rect.rows >= minRectForCurve) {
+      curveTopRow = y;
+      y += curveRows;
+      if (m.axisLabels && m.axisLabels.length > 0 && y < maxY) {
+        axisY = y++;
+      }
+    }
+    y += 1;
+    meters.push({ meter: m, labelY, barPixelY, curveTopRow, curveRows, axisY });
+  }
+
+  let canvas: DeskSectionLayout["canvas"] = null;
+  if (sec.canvas && y + 6 < maxY) {
+    const reservedCaption = sec.canvas.caption || sec.canvas.legend ? 1 : 0;
+    const canvasRows = Math.min(maxY - y - reservedCaption, computeDeskCanvasRows(rect, sec, y));
+    if (canvasRows >= 6) {
+      const topRow = y;
+      y += canvasRows;
+      let captionY: number | null = null;
+      if ((sec.canvas.caption || sec.canvas.legend) && y < maxY) {
+        captionY = y++;
+      }
+      if (y < maxY) y += 1;
+      canvas = { topRow, rows: canvasRows, captionY };
+    }
+  }
+
+  const kvStartY = y;
+  const kvs: DeskSectionLayout["kvs"] = [];
+  let hasExplicitDivider = false;
+  for (const kv of sec.keyValues ?? []) {
+    if (y >= maxY) break;
+    if (kv.layout === "divider") hasExplicitDivider = true;
+    kvs.push({ kv, y: y++ });
+  }
+
+  const rawKvs = sec.keyValues ?? [];
+  const lastKvIsHeading = rawKvs.length > 0 && rawKvs[rawKvs.length - 1]!.layout === "heading";
+  let autoDividerY: number | null = null;
+  if ((sec.meters?.length || rawKvs.length) && sec.rows?.length && !hasExplicitDivider && !lastKvIsHeading && y < maxY) {
+    autoDividerY = y++;
+  }
+
+  const reservedFooter = sec.hiddenRowLabel ? 1 : 0;
+  const rows: DeskSectionLayout["rows"] = [];
+  for (const row of sec.rows ?? []) {
+    if (y >= maxY - reservedFooter) break;
+    rows.push({ row, y: y++ });
+  }
+
+  const hiddenFooterY = sec.hiddenRowLabel && maxY - 1 >= y ? maxY - 1 : null;
+  return { errorY, meters, canvas, kvStartY, kvs, autoDividerY, rows, hiddenFooterY };
 }
 
 function paintSectionCanvasPixels(
@@ -2443,31 +2544,28 @@ export function paintDeskSectionPixels(surface: PixelSurface, rect: Rect, sec: H
   surface.panel(rect);
   const x = rect.x + 2;
   const w = Math.max(4, rect.columns - 4);
-  let y = rect.y + 3;
-  const maxY = rect.y + rect.rows - 1;
-  if (sec.error) y += 1;
+  const layout = layoutDeskSection(rect, sec);
 
-  for (const m of sec.meters ?? []) {
-    if (y + 1 >= maxY) break;
+  for (const entry of layout.meters) {
+    const m = entry.meter;
     const color = toneColorNum(m.tone, pal);
-    const key = `${sec.id}:${m.label}`;
-    let spring = deskMeterSprings.get(key);
-    if (!spring) {
-      spring = createSpring(m.fraction, { stiffness: 180, damping: 26, precision: 0.004 });
-      deskMeterSprings.set(key, spring);
-    } else {
-      spring.to(m.fraction);
+    if (entry.barPixelY !== null) {
+      const key = `${sec.id}:${m.label}`;
+      let spring = deskMeterSprings.get(key);
+      if (!spring) {
+        spring = createSpring(m.fraction, { stiffness: 180, damping: 26, precision: 0.004 });
+        deskMeterSprings.set(key, spring);
+      } else {
+        spring.to(m.fraction);
+      }
+      const smoothed = frame ? spring.update(frame) : m.fraction;
+      surface.bar(x, entry.barPixelY, w, Math.max(0, Math.min(1, smoothed)), color);
     }
-    const smoothed = frame ? spring.update(frame) : m.fraction;
-    surface.bar(x, (y + 1) * 2 + 1, w, Math.max(0, Math.min(1, smoothed)), color);
-    y += 2;
-    const curveRows = m.curveRows ?? 2;
-    const minRectForCurve = curveRows > 2 ? 12 : 16;
-    if (m.history && m.history.length > 2 && y + curveRows < maxY && rect.rows >= minRectForCurve) {
-      const hPx = curveRows * 2;
+    if (entry.curveTopRow !== null && m.history && m.history.length > 2) {
+      const hPx = entry.curveRows * 2;
       const minVal = m.historyMin ?? 0;
       const maxVal = m.historyMax ?? 100;
-      surface.areaCurve(x, y * 2, w, hPx, m.history, color, {
+      surface.areaCurve(x, entry.curveTopRow * 2, w, hPx, m.history, color, {
         fillAlpha: 0.38,
         min: minVal,
         max: maxVal,
@@ -2479,23 +2577,16 @@ export function paintDeskSectionPixels(surface: PixelSurface, rect: Rect, sec: H
         const span = Math.max(0.001, maxVal - minVal);
         const norm = Math.max(0, Math.min(1, (val - minVal) / span));
         const dotX = Math.round(x + (clampedIdx / (m.history.length - 1)) * (w - 1));
-        const dotY = Math.round(y * 2 + (hPx - 1) - norm * (hPx - 2));
+        const dotY = Math.round(entry.curveTopRow * 2 + (hPx - 1) - norm * (hPx - 2));
         surface.glow(dotX, dotY, 2.2, pal.amber, 0.85);
         surface.dot(dotX, dotY, pal.white, 1);
       }
-      y += curveRows;
-    }
-    y += 1;
-  }
-
-  if (sec.canvas && y + 6 < maxY) {
-    const canvasRows = Math.min(maxY - y - (sec.canvas.caption || sec.canvas.legend ? 1 : 0), computeDeskCanvasRows(rect, sec));
-    if (canvasRows >= 6) {
-      paintSectionCanvasPixels(surface, x, y, w, canvasRows, sec.canvas);
     }
   }
 
-  // Dividers in DESK sections are drawn as crisp 1px box-drawing rules in DeskSectionPrimitive
+  if (layout.canvas && sec.canvas) {
+    paintSectionCanvasPixels(surface, x, layout.canvas.topRow, w, layout.canvas.rows, sec.canvas);
+  }
 }
 
 export const DeskSectionPrimitive = definePrimitive<
@@ -2555,6 +2646,8 @@ export const DeskSectionPrimitive = definePrimitive<
         const w = Math.max(4, rect.columns - 4);
         const maxY = rect.y + rect.rows - 1;
 
+        const layout = layoutDeskSection(rect, sec);
+
         writeSplitOnPanel(
           frame,
           x,
@@ -2568,64 +2661,59 @@ export const DeskSectionPrimitive = definePrimitive<
           { leftBold: true },
         );
 
-        let y = rect.y + 3;
-        if (sec.error && y < maxY) {
-          writeOnPanel(frame, x, y++, w, `✕ ${sec.error}`, pal.amber, pal.panel);
+        if (layout.errorY !== null && sec.error) {
+          writeOnPanel(frame, x, layout.errorY, w, `✕ ${sec.error}`, pal.amber, pal.panel);
         }
 
-        for (const m of sec.meters ?? []) {
-          if (y + 1 >= maxY) break;
+        for (const entry of layout.meters) {
+          const m = entry.meter;
           const color = toneColorNum(m.tone, pal);
-          writeSplitOnPanel(frame, x, y, w, m.label, m.valueText, pal.muted, color, pal.panel, {
+          writeSplitOnPanel(frame, x, entry.labelY, w, m.label, m.valueText, pal.muted, color, pal.panel, {
             rightBold: true,
           });
-          y += 2;
-          const curveRows = m.curveRows ?? 2;
-          const minRectForCurve = curveRows > 2 ? 12 : 16;
-          if (m.history && m.history.length > 2 && y + curveRows < maxY && rect.rows >= minRectForCurve) {
-            y += curveRows;
-          }
-          y += 1;
-        }
-
-        if (sec.canvas && y + 6 < maxY) {
-          const canvasRows = Math.min(
-            maxY - y - (sec.canvas.caption || sec.canvas.legend ? 1 : 0),
-            computeDeskCanvasRows(rect, sec),
-          );
-          if (canvasRows >= 6) {
-            y += canvasRows;
-            if ((sec.canvas.caption || sec.canvas.legend) && y < maxY) {
-              writeSplitOnPanel(
-                frame,
-                x,
-                y++,
-                w,
-                sec.canvas.caption ?? "",
-                sec.canvas.legend ?? "",
-                pal.muted,
-                pal.faint,
-                pal.panel,
-              );
+          if (entry.axisY !== null && m.axisLabels && m.axisLabels.length > 0) {
+            const labels = m.axisLabels;
+            for (let i = 0; i < labels.length; i++) {
+              const lbl = labels[i]!;
+              const lw = lbl.length;
+              const frac = labels.length > 1 ? i / (labels.length - 1) : 0;
+              const rawX =
+                i === 0
+                  ? x
+                  : i === labels.length - 1
+                    ? x + Math.max(0, w - lw)
+                    : x + Math.round(frac * (w - lw));
+              if (rawX >= x && rawX + lw <= x + w) {
+                text(frame, rawX, entry.axisY, lbl, inkOn(pal.faint, pal.panel));
+              }
             }
-            if (y < maxY) y += 1;
           }
         }
 
-        const kvs = sec.keyValues ?? [];
-        let hasExplicitDivider = false;
-        for (const kv of kvs) {
-          if (y >= maxY) break;
+        if (layout.canvas && layout.canvas.captionY !== null && sec.canvas) {
+          writeSplitOnPanel(
+            frame,
+            x,
+            layout.canvas.captionY,
+            w,
+            sec.canvas.caption ?? "",
+            sec.canvas.legend ?? "",
+            pal.muted,
+            pal.faint,
+            pal.panel,
+          );
+        }
+
+        for (const { kv, y } of layout.kvs) {
           if (kv.layout === "divider") {
-            hasExplicitDivider = true;
-            writeOnPanel(frame, x, y++, w, "─".repeat(w), pal.grid, pal.panel);
+            writeOnPanel(frame, x, y, w, "─".repeat(w), pal.grid, pal.panel);
             continue;
           }
           if (kv.layout === "hero") {
             writeOnPanel(
               frame,
               x,
-              y++,
+              y,
               w,
               kv.value,
               kv.tone === "danger" ? pal.red : pal.white,
@@ -2638,7 +2726,7 @@ export const DeskSectionPrimitive = definePrimitive<
             writeOnPanel(
               frame,
               x,
-              y++,
+              y,
               w,
               kv.value,
               kv.tone === "muted" ? pal.muted : kv.tone === "accent" ? pal.teal : pal.text,
@@ -2650,7 +2738,7 @@ export const DeskSectionPrimitive = definePrimitive<
             writeSplitOnPanel(
               frame,
               x,
-              y++,
+              y,
               w,
               kv.label,
               kv.value,
@@ -2664,7 +2752,7 @@ export const DeskSectionPrimitive = definePrimitive<
           writeSplitOnPanel(
             frame,
             x,
-            y++,
+            y,
             w,
             kv.label,
             kv.value,
@@ -2675,20 +2763,17 @@ export const DeskSectionPrimitive = definePrimitive<
           );
         }
 
-        const lastKvIsHeading = kvs.length > 0 && kvs[kvs.length - 1]!.layout === "heading";
-        if ((sec.meters?.length || kvs.length) && sec.rows?.length && !hasExplicitDivider && !lastKvIsHeading && y < maxY) {
-          writeOnPanel(frame, x, y++, w, "─".repeat(w), pal.grid, pal.panel);
+        if (layout.autoDividerY !== null) {
+          writeOnPanel(frame, x, layout.autoDividerY, w, "─".repeat(w), pal.grid, pal.panel);
         }
 
-        const reservedFooter = sec.hiddenRowLabel ? 1 : 0;
-        for (const row of sec.rows ?? []) {
-          if (y >= maxY - reservedFooter) break;
+        for (const { row, y } of layout.rows) {
           const dot =
             row.tone === "success" ? "● " : row.tone === "danger" ? "✕ " : row.tone === "warn" ? "● " : "";
           writeSplitOnPanel(
             frame,
             x,
-            y++,
+            y,
             w,
             `${dot}${row.primary}${row.secondary ? `  ${row.secondary}` : ""}`,
             row.right ?? "",
@@ -2698,8 +2783,8 @@ export const DeskSectionPrimitive = definePrimitive<
           );
         }
 
-        if (sec.hiddenRowLabel && maxY - 1 >= y) {
-          writeOnPanel(frame, x, maxY - 1, w, `▸ ${sec.hiddenRowLabel}`, pal.faint, pal.panel);
+        if (layout.hiddenFooterY !== null && sec.hiddenRowLabel) {
+          writeOnPanel(frame, x, layout.hiddenFooterY, w, `▸ ${sec.hiddenRowLabel}`, pal.faint, pal.panel);
         }
       },
       mouse: (key, part) => {
@@ -2708,35 +2793,13 @@ export const DeskSectionPrimitive = definePrimitive<
         const { rect, props } = part;
         const sec = props.section;
         if (!props.onRowAction || !sec.rows?.length) return false;
-        const maxY = rect.y + rect.rows - 1;
-        let y = rect.y + 3;
-        if (sec.error && y < maxY) y++;
-        for (const mt of sec.meters ?? []) {
-          if (y + 1 >= maxY) break;
-          y += 2;
-          if (mt.history && mt.history.length > 2 && y + 2 < maxY && rect.rows >= 16) y += 2;
-          y += 1;
-        }
-        const kvs = sec.keyValues ?? [];
-        const hasExplicitDivider = kvs.some((kv) => kv.layout === "divider");
-        if (sec.meters?.length && kvs.length && !hasExplicitDivider && y < maxY) y++;
-        for (const _kv of kvs) {
-          if (y >= maxY) break;
-          y++;
-        }
-        const lastKvIsHeading = kvs.length > 0 && kvs[kvs.length - 1]!.layout === "heading";
-        if ((sec.meters?.length || kvs.length) && sec.rows?.length && !hasExplicitDivider && !lastKvIsHeading && y < maxY) {
-          y++;
-        }
-        const reservedFooter = sec.hiddenRowLabel ? 1 : 0;
-        for (const row of sec.rows) {
-          if (y >= maxY - reservedFooter) break;
+        const layout = layoutDeskSection(rect, sec);
+        for (const { row, y } of layout.rows) {
           const act = row.actions?.[0];
           if (m.y === y && act) {
             props.onRowAction(act);
             return true;
           }
-          y++;
         }
         return false;
       },

@@ -206,6 +206,10 @@ export interface HostMeter {
   nowIndex?: number;
   /** Optional taller curve height in terminal rows (default 2). */
   curveRows?: number;
+  /** Omit the linear progress bar when the area curve itself is the primary visual. */
+  hideBar?: boolean;
+  /** Optional evenly spaced X-axis labels rendered directly beneath the curve (e.g. hourly times). */
+  axisLabels?: string[];
 }
 
 export interface HostRow {

@@ -84,6 +84,50 @@ export function degreesToCompass(deg: number | null | undefined): string {
   return COMPASS_16[idx] ?? "N";
 }
 
+const WMO_ICONS: Record<number, string> = {
+  0: "☀",
+  1: "☀",
+  2: "◐",
+  3: "☁",
+  45: "≡",
+  48: "≡",
+  51: "☂",
+  53: "☂",
+  55: "☂",
+  61: "☂",
+  63: "☂",
+  65: "☂",
+  71: "❄",
+  73: "❄",
+  75: "❄",
+  80: "☂",
+  81: "☂",
+  82: "⚡",
+  95: "⚡",
+  96: "⚡",
+  99: "⚡",
+};
+
+function wmoIcon(code: number | null | undefined): string {
+  if (typeof code !== "number") return "•";
+  return WMO_ICONS[code] ?? "•";
+}
+
+function formatHourShort(hour24: number): string {
+  const h = ((hour24 % 24) + 24) % 24;
+  if (h === 0) return "12a";
+  if (h < 12) return `${h}a`;
+  if (h === 12) return "12p";
+  return `${h - 12}p`;
+}
+
+function formatHourClock(hour24: number): string {
+  const h = ((hour24 % 24) + 24) % 24;
+  const ampm = h >= 12 ? "PM" : "AM";
+  const h12 = h % 12 === 0 ? 12 : h % 12;
+  return `${h12}:00 ${ampm}`;
+}
+
 function wmoDescription(code: number | null | undefined): string {
   if (typeof code !== "number") return "Unknown";
   return WMO_LABELS[code] ?? `Code ${code}`;
@@ -752,6 +796,41 @@ export const weatherPlugin = definePlugin({
       const uv = typeof cur.uv_index === "number" ? cur.uv_index : null;
       const sunrise = fc.daily?.sunrise?.[0] ? formatClockTime(fc.daily.sunrise[0]!) : "—";
       const sunset = fc.daily?.sunset?.[0] ? formatClockTime(fc.daily.sunset[0]!) : "—";
+      const todayHi = typeof fc.daily?.temperature_2m_max?.[0] === "number" ? Math.round(fc.daily.temperature_2m_max[0]!) : null;
+      const todayLo = typeof fc.daily?.temperature_2m_min?.[0] === "number" ? Math.round(fc.daily.temperature_2m_min[0]!) : null;
+
+      // 24h temperature curve for Today
+      const todayTemps = (fc.hourly?.temperature_2m ?? []).slice(0, 24).filter((v): v is number => typeof v === "number");
+      const tempMinCurve = todayTemps.length > 0 ? Math.min(...todayTemps) - 2 : 50;
+      const tempMaxCurve = todayTemps.length > 0 ? Math.max(...todayTemps) + 2 : 95;
+      const windCap = units === "metric" ? 50 : 30;
+      const condMeters: NonNullable<CustomWidget["meters"]> = [];
+      if (todayTemps.length >= 6) {
+        condMeters.push({
+          label: "TODAY'S TEMP",
+          valueText:
+            todayHi !== null && todayLo !== null
+              ? `Hi ${todayHi}${tempSym} · Lo ${todayLo}${tempSym}`
+              : `${tempVal ?? "—"}${tempSym}`,
+          fraction: 0.5,
+          tone: "warn",
+          hideBar: true,
+          history: todayTemps,
+          historyMin: tempMinCurve,
+          historyMax: tempMaxCurve,
+          nowIndex: Math.min(todayTemps.length - 1, Math.round(nowParts.hourIndex)),
+          curveRows: 4,
+          axisLabels: ["12a", "4a", "8a", "12p", "4p", "8p", "11p"],
+        });
+      }
+      if (windSpeed !== null) {
+        condMeters.push({
+          label: `WIND · ${windSpeed} ${windSym} ${windDir}`,
+          valueText: windGusts !== null ? `gusts ${windGusts} ${windSym}` : windDir,
+          fraction: Math.min(1, windSpeed / windCap),
+          tone: windSpeed >= (units === "metric" ? 32 : 20) ? "warn" : "accent",
+        });
+      }
 
       const forecastRows: HostRow[] = [];
       const dayTimes = fc.daily?.time ?? [];
@@ -764,11 +843,12 @@ export const weatherPlugin = definePlugin({
         const hi = Math.round(fc.daily?.temperature_2m_max?.[i] ?? 0);
         const lo = Math.round(fc.daily?.temperature_2m_min?.[i] ?? 0);
         const rain = fc.daily?.precipitation_probability_max?.[i] ?? 0;
-        const cond = wmoDescription(fc.daily?.weather_code?.[i]);
+        const code = fc.daily?.weather_code?.[i];
+        const cond = wmoDescription(code);
         forecastRows.push({
           id: `day-${dStr}`,
-          primary: `${dayName.padEnd(5)} ${cond}`,
-          right: `${rain > 0 ? `${rain}% · ` : ""}${hi}°/${lo}°`,
+          primary: `${wmoIcon(code)} ${dayName.padEnd(5)} ${cond}`,
+          right: `${rain >= 10 ? `${rain}% · ` : ""}${hi}° / ${lo}°`,
           tone: rain >= 60 ? "warn" : i === 0 ? "accent" : "normal",
         });
       }
@@ -782,10 +862,11 @@ export const weatherPlugin = definePlugin({
         subtitle: spot.label,
         defaultTab,
         priority: 10,
+        meters: condMeters.length > 0 ? condMeters : undefined,
         keyValues: [
           {
             label: "",
-            value: `${tempVal !== null ? `${tempVal}${tempSym}` : "—"} · ${wmoDescription(cur.weather_code)}`,
+            value: `${wmoIcon(cur.weather_code)} ${tempVal !== null ? `${tempVal}${tempSym}` : "—"} · ${wmoDescription(cur.weather_code)}`,
             layout: "hero",
           },
           {
@@ -793,17 +874,6 @@ export const weatherPlugin = definePlugin({
             value: `Feels ${feelsVal !== null ? `${feelsVal}${tempSym}` : "—"}  ·  RH ${cur.relative_humidity_2m ?? "—"}%  ·  UV ${uv !== null ? uv.toFixed(1) : "—"}`,
             layout: "subline",
             tone: "muted",
-          },
-          { label: "", value: "", layout: "divider" },
-          {
-            label: "WIND",
-            value: windSpeed !== null ? `${windSpeed} ${windSym} ${windDir}` : "—",
-            tone: (windSpeed ?? 0) >= 20 ? "warn" : "accent",
-            layout: "heading",
-          },
-          {
-            label: "Gusts",
-            value: windGusts !== null ? `${windGusts} ${windSym} (${Math.round(cur.wind_direction_10m ?? 0)}°)` : "—",
           },
           { label: "Sun", value: `↑ ${sunrise}  ·  ↓ ${sunset}`, tone: "muted" },
           { label: "", value: "", layout: "divider" },
@@ -834,6 +904,10 @@ export const weatherPlugin = definePlugin({
           ? hourlyPreds.map((p) => Number(p.v)).filter((n) => Number.isFinite(n))
           : synthesizeHourlyTidesFromHilo(hiloPreds, nowParts.dateStr);
 
+      const stationUrl = station
+        ? `https://tidesandcurrents.noaa.gov/noaatidepredictions.html?id=${encodeURIComponent(station.id)}`
+        : windyUrl;
+
       if (hourlyVals.length >= 6) {
         const vals = hourlyVals;
         const minH = Math.min(...vals);
@@ -846,29 +920,55 @@ export const weatherPlugin = definePlugin({
         const slope = (vals[Math.min(vals.length - 1, i0 + 1)] ?? currentFt) - (vals[Math.max(0, i0 - 1)] ?? currentFt);
         const rising = slope >= 0;
 
-        // Find next upcoming High/Low tide
+        // Next High/Low shown as exact clock time (e.g. "High at 6:28 PM")
         const nextEvent = hiloPreds.find((p) => {
           const pm = parseLocalMinutes(p.t);
           return pm !== null && pm >= nowParts.minutesEpoch;
         });
-        const nextMins = nextEvent ? (parseLocalMinutes(nextEvent.t) ?? nowParts.minutesEpoch) - nowParts.minutesEpoch : null;
         const nextStr = nextEvent
-          ? `${nextEvent.type === "H" ? "High" : "Low"} in ${formatCountdown(nextMins ?? 0)}`
+          ? `${nextEvent.type === "H" ? "High" : "Low"} at ${formatClockTime(nextEvent.t)}`
           : "";
 
         tideMeter = [
           {
-            label: `TIDE · ${rising ? "RISING ↗" : "FALLING ↘"}`,
+            label: rising ? "RISING ↗" : "FALLING ↘",
             valueText: `${currentFt.toFixed(2)} ${heightSym}${nextStr ? ` · ${nextStr}` : ""}`,
             fraction: maxH > minH ? (currentFt - minH) / (maxH - minH) : 0.5,
             tone: "accent",
+            hideBar: true,
             history: vals,
             historyMin: minH - 0.15,
             historyMax: maxH + 0.15,
             nowIndex: Math.round(nowIdxFloat),
             curveRows: 5,
+            axisLabels: ["12a", "4a", "8a", "12p", "4p", "8p", "11p"],
           },
         ];
+
+        // Concise hourly tide lookahead (next 6 hours)
+        const startH = Math.min(vals.length - 1, Math.floor(nowParts.hourIndex));
+        for (let offset = 0; offset < 6 && startH + offset < vals.length; offset++) {
+          const h = startH + offset;
+          const v = vals[h]!;
+          const prevV = vals[Math.max(0, h - 1)] ?? v;
+          const nextV = vals[Math.min(vals.length - 1, h + 1)] ?? v;
+          const arrow = nextV > prevV + 0.04 ? "↗" : nextV < prevV - 0.04 ? "↘" : "•";
+          const timeLbl = (offset === 0 ? "Now" : formatHourClock(h)).padEnd(8);
+          tideRows.push({
+            id: `tide-hr-${h}`,
+            primary: `${timeLbl}  ${arrow}`,
+            right: `${v.toFixed(2)} ${heightSym}`,
+            tone: offset === 0 ? "accent" : "normal",
+            actions: [
+              {
+                id: "open_url",
+                pluginId: "weather",
+                label: "Open NOAA Tides",
+                args: { url: stationUrl },
+              },
+            ],
+          });
+        }
 
         tideStateSummary = {
           station: station?.name,
@@ -880,91 +980,78 @@ export const weatherPlugin = definePlugin({
         };
       }
 
-      const stationUrl = station
-        ? `https://tidesandcurrents.noaa.gov/noaatidepredictions.html?id=${encodeURIComponent(station.id)}`
-        : windyUrl;
-
-      let markedNext = false;
-      for (const p of hiloPreds.slice(0, 6)) {
-        const pm = parseLocalMinutes(p.t);
-        const isUpcoming = pm !== null && pm >= nowParts.minutesEpoch;
-        const isNext = isUpcoming && !markedNext;
-        if (isNext) markedNext = true;
-        const isToday = p.t.startsWith(nowParts.dateStr);
-        const dayTag = isToday ? "" : " (tmrw)";
-        tideRows.push({
-          id: `tide-${p.t}`,
-          primary: `${p.type === "H" ? "▲ HIGH" : "▼ LOW "}  ${formatClockTime(p.t)}${dayTag}`,
-          right: `${Number(p.v).toFixed(2)} ${heightSym}`,
-          tone: isNext ? "accent" : isUpcoming ? "normal" : "muted",
-          actions: [
-            {
-              id: "open_url",
-              pluginId: "weather",
-              label: "Open NOAA Tides",
-              args: { url: stationUrl },
-            },
-          ],
-        });
-      }
-
-      const marineKvs: NonNullable<CustomWidget["keyValues"]> = [];
+      // Today's High/Low turning points + Ocean swell/water in clean, non-repeating KVs
+      const tideKvs: NonNullable<CustomWidget["keyValues"]> = [];
       if (marineCur) {
-        marineKvs.push({ label: "MARINE / SURF", value: spot.label, layout: "heading", tone: "muted" });
         if (typeof marineCur.wave_height === "number") {
           const per = typeof marineCur.wave_period === "number" ? ` @ ${marineCur.wave_period.toFixed(1)}s` : "";
           const dir =
             typeof marineCur.wave_direction === "number" ? ` ${degreesToCompass(marineCur.wave_direction)}` : "";
-          marineKvs.push({
+          tideKvs.push({
             label: "Swell",
             value: `${marineCur.wave_height.toFixed(1)} ${heightSym}${per}${dir}`,
             tone: marineCur.wave_height >= 5 ? "warn" : "accent",
           });
         }
         if (typeof marineCur.sea_surface_temperature === "number") {
-          marineKvs.push({
-            label: "Water Temp",
+          tideKvs.push({
+            label: "Water",
             value: `${marineCur.sea_surface_temperature.toFixed(1)}${tempSym}`,
             tone: "success",
           });
         }
-        if (tideRows.length > 0) {
-          marineKvs.push({ label: "", value: "", layout: "divider" });
-          marineKvs.push({ label: "TIDE SCHEDULE", value: "MLLW", layout: "heading", tone: "muted" });
+      }
+
+      // Show today's High/Low summary compactly (one line each, no redundant MLLW header)
+      const todayHilo = hiloPreds.filter((p) => p.t.startsWith(nowParts.dateStr));
+      if (todayHilo.length > 0) {
+        if (tideKvs.length > 0) tideKvs.push({ label: "", value: "", layout: "divider" });
+        for (const p of todayHilo) {
+          const pm = parseLocalMinutes(p.t);
+          const isUpcoming = pm !== null && pm >= nowParts.minutesEpoch;
+          tideKvs.push({
+            label: `${p.type === "H" ? "▲ High" : "▼ Low "}  ${formatClockTime(p.t)}`,
+            value: `${Number(p.v).toFixed(2)} ${heightSym}`,
+            tone: isUpcoming ? "accent" : "muted",
+          });
         }
-      } else if (tideRows.length > 0) {
-        marineKvs.push({ label: "TIDE SCHEDULE", value: "MLLW", layout: "heading", tone: "muted" });
-      } else {
-        marineKvs.push({
+      } else if (!station) {
+        tideKvs.push({
           label: "Tides",
-          value: "No NOAA coastal tide station within 50 mi",
+          value: "No NOAA coastal station within 50 mi",
           tone: "muted",
         });
       }
 
+      if (tideRows.length > 0) {
+        tideKvs.push({ label: "", value: "", layout: "divider" });
+        tideKvs.push({ label: "HOURLY TIDES", value: heightSym, layout: "heading", tone: "muted" });
+      }
+
+      const shortStation = station ? station.name.split(",")[0]!.trim() : spot.label;
       const tidesWidget: CustomWidget = {
         id: "weather-tides",
         pluginId: "weather",
         title: "TIDES & MARINE",
-        subtitle: station ? station.name : spot.label,
+        subtitle: shortStation,
         defaultTab,
         priority: 20,
         meters: tideMeter,
-        keyValues: marineKvs,
+        keyValues: tideKvs,
         rows: tideRows,
       };
 
       // ── CARD 3: LIVE RADAR ─────────────────────────────────────────────────
-      // Next 6 hours precip probabilities
+      // Next 5 hours precip probabilities with hour labels (e.g. "2p 1% · 3p 4%")
       const hourlyTimes = fc.hourly?.time ?? [];
       const hourlyRain = fc.hourly?.precipitation_probability ?? [];
       const startHourIdx = Math.max(0, Math.floor(nowParts.hourIndex));
-      const next6Rain: string[] = [];
+      const nextRainParts: string[] = [];
       let peakRain6h = 0;
-      for (let h = 0; h < 6 && startHourIdx + h < hourlyTimes.length; h++) {
+      for (let h = 0; h < 4 && startHourIdx + h < hourlyTimes.length; h++) {
         const rp = hourlyRain[startHourIdx + h] ?? 0;
         if (rp > peakRain6h) peakRain6h = rp;
-        next6Rain.push(`${rp}%`);
+        nextRainParts.push(`${formatHourShort(startHourIdx + h)} ${rp}%`);
       }
 
       const radarWidget: CustomWidget = {
@@ -977,15 +1064,15 @@ export const weatherPlugin = definePlugin({
         canvas: radarRes?.canvas,
         keyValues: [
           {
-            label: "Next 6h Rain",
-            value: next6Rain.length > 0 ? next6Rain.join(" · ") : "—",
+            label: "Rain",
+            value: nextRainParts.length > 0 ? nextRainParts.join(" · ") : "—",
             tone: peakRain6h >= 50 ? "warn" : "muted",
           },
         ],
         rows: [
           {
             id: "open-windy",
-            primary: "↗ Open interactive radar (Windy)",
+            primary: "↗ Windy Interactive Radar",
             right: spot.label,
             tone: "accent",
             actions: [
@@ -1001,8 +1088,8 @@ export const weatherPlugin = definePlugin({
             ? [
                 {
                   id: "open-noaa",
-                  primary: `↗ Open NOAA Tide Chart (#${station.id})`,
-                  right: `${Math.round(station.distanceKm * 0.621371)} mi`,
+                  primary: `↗ NOAA Tide Chart (${shortStation})`,
+                  right: `#${station.id}`,
                   tone: "normal" as const,
                   actions: [
                     {

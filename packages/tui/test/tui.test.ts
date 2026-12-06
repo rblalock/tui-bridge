@@ -914,13 +914,36 @@ foreground = "#171717"
             legend: "Wind ESE 10 mph",
             radarOverlay: { rings: 3, windDeg: 112, windMph: 10, sweepAngleDeg: 45 },
           },
+          keyValues: [{ label: "Rain", value: "2p 1% · 3p 4%" }],
+          rows: [
+            {
+              id: "open-windy",
+              primary: "↗ Windy Interactive Radar",
+              right: "Sample",
+              tone: "accent",
+              actions: [
+                {
+                  id: "open_url",
+                  pluginId: "weather",
+                  label: "Open Windy Radar",
+                  args: { url: "https://www.windy.com/test" },
+                },
+              ],
+            },
+          ],
         },
       ],
     };
 
+    const openedUrls: string[] = [];
     const state = createInitialUiState("obsidian");
     // Zero local uiConfig (like a spoke connecting to a Hub!)
-    const { view, keys } = createBridgeView(() => snap, state);
+    const { view, keys } = createBridgeView(() => snap, state, {
+      onAction: (act) => {
+        if (typeof act.args?.["url"] === "string") openedUrls.push(act.args["url"]);
+        return { ok: true, message: "Opened" };
+      },
+    });
     const app = createTestApp({ columns: 150, rows: 36, view, keys, mouse: true });
     app.settle();
     const header = app.screen()[0]!;
@@ -930,10 +953,19 @@ foreground = "#171717"
     app.press("4");
     app.settle();
     assert.equal(state.tab, "weather");
-    const weatherScreen = app.screen().join("\n");
+    const lines = app.screen();
+    const weatherScreen = lines.join("\n");
     assert.match(weatherScreen, /TIDES & MARINE/);
     assert.match(weatherScreen, /LIVE RADAR/);
     assert.match(weatherScreen, /Precip echoes 33%/);
     assert.match(weatherScreen, /Wind ESE 10 mph/);
+
+    // Click the exact rendered "Windy Interactive Radar" row below the PixelCanvas!
+    const windyRowIdx = lines.findIndex((l) => l.includes("Windy Interactive Radar"));
+    assert.ok(windyRowIdx >= 0, "Expected Windy link row to be visible below radar canvas");
+    const windyCol = lines[windyRowIdx]!.indexOf("Windy Interactive Radar") + 2;
+    app.click(windyCol, windyRowIdx);
+    app.settle();
+    assert.deepEqual(openedUrls, ["https://www.windy.com/test"]);
   });
 });
