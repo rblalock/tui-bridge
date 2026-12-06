@@ -382,6 +382,52 @@ export class BridgeDaemon {
       return;
     }
 
+    if (url.pathname === "/api/board/snapshot" && req.method === "GET") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify(this.store.board?.getSnapshot() ?? { enabled: false }));
+      return;
+    }
+
+    if (url.pathname.startsWith("/api/board/threads/") && req.method === "GET") {
+      const threadId = decodeURIComponent(url.pathname.slice("/api/board/threads/".length));
+      const full = this.store.board?.getThread(threadId);
+      if (!full) {
+        res.writeHead(404, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: false, error: "Thread not found" }));
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: true, ...full, cursor: this.store.board?.getLatestCursor() ?? 0 }));
+      return;
+    }
+
+    if (url.pathname === "/api/board/events" && req.method === "GET") {
+      const since = Number(url.searchParams.get("since") ?? "0") || 0;
+      const channel = url.searchParams.get("channel") || undefined;
+      const limit = Number(url.searchParams.get("limit") ?? "50") || 50;
+      const events = this.store.board?.readEvents({ sinceCursor: since, channel, limit }) ?? [];
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: true, cursor: this.store.board?.getLatestCursor() ?? 0, events }));
+      return;
+    }
+
+    if (url.pathname === "/api/board/action" && req.method === "POST") {
+      try {
+        const body = JSON.parse(await readBody(req)) as Record<string, unknown>;
+        const result = await this.store.runAction(
+          "board",
+          String(body["actionId"] || ""),
+          (body["args"] as Record<string, unknown>) ?? {},
+        );
+        res.writeHead(result.ok ? 200 : 400, { "Content-Type": "application/json" });
+        res.end(JSON.stringify(result));
+      } catch (err) {
+        res.writeHead(400, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: false, message: err instanceof Error ? err.message : "Bad request" }));
+      }
+      return;
+    }
+
     res.writeHead(404, { "Content-Type": "application/json" });
     res.end(JSON.stringify({ error: "Not found" }));
   }

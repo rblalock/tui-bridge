@@ -13,7 +13,7 @@ import { type LayoutTier, split2 } from "./layout.ts";
 export interface ResolvedTab {
   id: string;
   label: string;
-  kind: "cmd" | "work" | "desk" | "plugins" | "custom";
+  kind: "cmd" | "board" | "work" | "desk" | "plugins" | "custom";
   plugins?: string[];
   layout: TabLayoutMode;
   columns?: number;
@@ -51,7 +51,7 @@ const DEFAULT_TABS: ResolvedTab[] = [
 ];
 
 function kindOfTabId(id: string): ResolvedTab["kind"] {
-  if (id === "cmd" || id === "work" || id === "desk" || id === "plugins") return id;
+  if (id === "cmd" || id === "board" || id === "work" || id === "desk" || id === "plugins") return id;
   return "custom";
 }
 
@@ -73,7 +73,7 @@ function toResolvedTab(cfg: TabConfig): ResolvedTab {
  */
 export function resolveTabs(
   ui?: UiConfig,
-  snap?: Pick<BridgeSnapshot, "customWidgets">,
+  snap?: Pick<BridgeSnapshot, "customWidgets" | "board">,
 ): ResolvedTab[] {
   let list: Array<ResolvedTab & { hidden?: boolean }>;
   if (ui?.replaceDefaultTabs && ui.tabs.length > 0) {
@@ -119,6 +119,18 @@ export function resolveTabs(
     if (pluginsIdx >= 0) list.splice(pluginsIdx, 0, autoTab);
     else list.push(autoTab);
   };
+
+  // Auto-insert the native `BOARD` tab right after `CMD` whenever the Coordination Board is enabled
+  if (snap?.board?.enabled && !knownIds.has("board")) {
+    const explicitlyHidden = (ui?.tabs ?? []).some((t) => t.id === "board" && t.hidden);
+    if (!explicitlyHidden) {
+      knownIds.add("board");
+      const boardTab: ResolvedTab = { id: "board", label: "BOARD", kind: "board", layout: "auto" };
+      const cmdIdx = list.findIndex((t) => t.id === "cmd");
+      if (cmdIdx >= 0) list.splice(cmdIdx + 1, 0, boardTab);
+      else list.unshift(boardTab);
+    }
+  }
 
   for (const placement of Object.values(ui?.placement ?? {})) {
     addAutoTab(placement.tab);

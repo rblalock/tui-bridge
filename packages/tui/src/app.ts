@@ -1,6 +1,8 @@
 import {
   formatAge,
   type AgentItem,
+  type BoardMessage,
+  type BoardThread,
   type BridgeSnapshot,
   type HostRow,
   type PluginActionRef,
@@ -99,6 +101,12 @@ export interface BridgeUiState {
   inspectorAgent: AgentItem | null;
   inspectedRow: HostRow | null;
   inspectedRowScroll: number;
+  boardFilter: string;
+  boardSelectedThreadId: string | null;
+  boardThreadMessages: Record<string, BoardMessage[]>;
+  boardComposerMode: "reply" | "new_task" | "new_post" | null;
+  boardComposerText: string;
+  boardDetailScroll: number;
   toast: string;
   toastAt: number;
   connected: boolean;
@@ -134,6 +142,12 @@ export function createInitialUiState(
     inspectorAgent: null,
     inspectedRow: null,
     inspectedRowScroll: 0,
+    boardFilter: "all",
+    boardSelectedThreadId: null,
+    boardThreadMessages: {},
+    boardComposerMode: null,
+    boardComposerText: "",
+    boardDetailScroll: 0,
     toast: "",
     toastAt: 0,
     connected: true,
@@ -359,6 +373,19 @@ export function createBridgeView(
           state.showSubAgents,
         );
       }
+    } else if (activeTab.kind === "board") {
+      if (tier === "compact") {
+        surface.panel(bodyRect);
+      } else if (tier === "standard") {
+        const [leftR, rightR] = split2(bodyRect, "columns", [38, -1], 1);
+        surface.panel(leftR);
+        surface.panel(rightR);
+      } else {
+        const [chR, listR, detailR] = split3(bodyRect, "columns", [25, 48, -1], 1);
+        surface.panel(chR);
+        surface.panel(listR);
+        surface.panel(detailR);
+      }
     } else if (isWidgetTab && tabPlan) {
       usageHover = paintUnifiedTabPixels(frame, bodyRect, tabPlan, snap);
     } else if (activeTab.kind === "plugins") {
@@ -396,6 +423,8 @@ export function createBridgeView(
 
     if (activeTab.kind === "cmd") {
       drawCmdText(frame, bodyRect, snap, tier, pal);
+    } else if (activeTab.kind === "board") {
+      drawBoardText(frame, bodyRect, snap, tier, pal);
     } else if (isWidgetTab && tabPlan) {
       drawUnifiedTabText(frame, bodyRect, activeTab, tabPlan, snap, pal, usageHover);
     } else if (activeTab.kind === "plugins") {
@@ -498,6 +527,11 @@ export function createBridgeView(
       let label = t.label;
       if (t.kind === "cmd" && snap.agents.length > 0) {
         label = `${t.label} (${snap.agents.length})`;
+      } else if (t.kind === "board" && snap.board) {
+        const attn = snap.board.threads.filter(
+          (th) => th.status === "held" || (th.kind === "proposal" && th.status === "open"),
+        ).length;
+        if (attn > 0) label = `${t.label} (${attn})`;
       } else if (t.kind === "plugins" && tier === "compact" && t.label === "PLUGINS") {
         label = "PLG";
       }
@@ -1983,6 +2017,513 @@ export function createBridgeView(
     );
   }
 
+  const boardLoadedTimestamps = new Map<string, number>();
+
+  function getFilteredBoardThreads(snap: BridgeSnapshot): BoardThread[] {
+    const all = snap.board?.threads ?? [];
+    const f = state.boardFilter;
+    let list: BoardThread[];
+    if (f === "all") {
+      list = all;
+    } else if (f === "proposals") {
+      list = all.filter((t) => t.kind === "proposal" && t.status === "open");
+    } else if (f === "held") {
+      list = all.filter((t) => t.status === "held");
+    } else if (f === "ready") {
+      list = all.filter((t) => t.kind === "task" && t.status === "ready");
+    } else {
+      list = all.filter((t) => t.channel === f);
+    }
+    const statusOrder = (t: BoardThread): number => {
+      if (t.status === "held") return 0;
+      if (t.kind === "proposal" && t.status === "open") return 1;
+      if (t.status === "claimed") return 2;
+      if (t.status === "ready") return 3;
+      if (t.status === "open") return 4;
+      if (t.status === "blocked") return 5;
+      return 6;
+    };
+    return [...list].sort((a, b) => statusOrder(a) - statusOrder(b) || b.updatedAt - a.updatedAt);
+  }
+
+  function hydrateBoardThread(threadId: string, updatedAt: number, force = false): void {
+    if (!callbacks.onAction) return;
+    const lastLoaded = boardLoadedTimestamps.get(threadId) ?? 0;
+    if (!force && lastLoaded >= updatedAt && state.boardThreadMessages[threadId]) return;
+    boardLoadedTimestamps.set(threadId, Math.max(updatedAt, Date.now()));
+    void Promise.resolve(
+      callbacks.onAction({
+        id: "read_thread",
+        pluginId: "board",
+        label: "Load Thread",
+        args: { threadId },
+      }),
+    ).then((res) => {
+      if (res.ok && res.data && typeof res.data === "object") {
+        const msgs = (res.data as { messages?: BoardMessage[] }).messages;
+        if (Array.isArray(msgs)) {
+          state.boardThreadMessages[threadId] = msgs;
+          callbacks.onRedraw?.();
+        }
+      }
+    });
+  }
+
+  function runBoardUiAction(actionId: string, args: Record<string, unknown>, afterRefreshThreadId?: string): void {
+    if (!callbacks.onAction) return;
+    void Promise.resolve(
+      callbacks.onAction({ id: actionId, pluginId: "board", label: actionId, args }),
+    ).then((res) => {
+      setToast(res.ok ? `✓ ${res.message}` : `✕ ${res.message}`);
+      const createdId =
+        res.ok && res.data && typeof res.data === "object"
+          ? ((res.data as { thread?: { id?: string } }).thread?.id ?? undefined)
+          : undefined;
+      if (createdId) {
+        state.boardSelectedThreadId = createdId;
+        state.boardDetailScroll = 0;
+        hydrateBoardThread(createdId, Date.now(), true);
+      } else if (afterRefreshThreadId) {
+        hydrateBoardThread(afterRefreshThreadId, Date.now(), true);
+      }
+      callbacks.onRedraw?.();
+    });
+  }
+
+  function drawBoardText(
+    frame: Frame,
+    rect: Rect,
+    snap: BridgeSnapshot,
+    tier: LayoutTier,
+    pal: SurfacePalette,
+  ): void {
+    const board = snap.board;
+    if (!board || !board.enabled) {
+      writeOnPanel(frame, rect.x + 2, rect.y + 1, Math.max(10, rect.columns - 4), "Coordination Board is disabled in config.toml ([board] enabled = false).", pal.muted, pal.panel);
+      return;
+    }
+
+    const filtered = getFilteredBoardThreads(snap);
+    if (
+      filtered.length > 0 &&
+      (!state.boardSelectedThreadId || !filtered.some((t) => t.id === state.boardSelectedThreadId))
+    ) {
+      state.boardSelectedThreadId = filtered[0]!.id;
+      state.boardDetailScroll = 0;
+    }
+    const selected = filtered.find((t) => t.id === state.boardSelectedThreadId) ?? null;
+    if (selected) {
+      hydrateBoardThread(selected.id, selected.updatedAt);
+    }
+
+    let chRect: Rect | null = null;
+    let listRect: Rect;
+    let detailRect: Rect | null = null;
+    if (tier === "compact") {
+      listRect = rect;
+    } else if (tier === "standard") {
+      [listRect, detailRect] = split2(rect, "columns", [38, -1], 1);
+    } else {
+      [chRect, listRect, detailRect] = split3(rect, "columns", [25, 48, -1], 1);
+    }
+
+    // ── COL 1: CHANNELS & QUEUE FILTERS ──
+    if (chRect) {
+      const ix = chRect.x + 2;
+      const iw = Math.max(8, chRect.columns - 4);
+      const maxY = chRect.y + chRect.rows - 1;
+      const backendTag = board.backendActive === "xor" ? "XOR sync" : "SQLite";
+      writeSplitOnPanel(frame, ix, chRect.y + 1, iw, "BOARD", backendTag, pal.white, board.backendActive === "xor" ? pal.teal : pal.muted, pal.panel, { leftBold: true });
+
+      let y = chRect.y + 3;
+      const allThreads = board.threads;
+      const propCnt = allThreads.filter((t) => t.kind === "proposal" && t.status === "open").length;
+      const heldCnt = allThreads.filter((t) => t.status === "held").length;
+      const readyCnt = allThreads.filter((t) => t.kind === "task" && t.status === "ready").length;
+
+      const filters: Array<{ id: string; label: string; count: number; tone: number }> = [
+        { id: "all", label: "● All Activity", count: allThreads.length, tone: pal.text },
+        { id: "proposals", label: "★ Proposals", count: propCnt, tone: propCnt > 0 ? pal.amber : pal.muted },
+        { id: "held", label: "⚑ Held · You", count: heldCnt, tone: heldCnt > 0 ? pal.red : pal.muted },
+        { id: "ready", label: "○ Ready Queue", count: readyCnt, tone: readyCnt > 0 ? pal.green : pal.muted },
+      ];
+
+      for (const flt of filters) {
+        if (y >= maxY - 2) break;
+        const active = state.boardFilter === flt.id;
+        const rowBg = active ? pal.raised : pal.panel;
+        const rowRect: Rect = { x: chRect.x + 1, y, columns: Math.max(4, chRect.columns - 2), rows: 1 };
+        if (active) paint(frame, rowRect, inkOn(pal.white, rowBg));
+        writeSplitOnPanel(
+          frame,
+          ix,
+          y,
+          iw,
+          flt.label,
+          flt.count > 0 ? String(flt.count) : "",
+          active ? pal.white : flt.tone,
+          active ? pal.white : pal.muted,
+          rowBg,
+          { leftBold: active },
+        );
+        clickRegions.push({
+          rect: rowRect,
+          onClick: () => {
+            state.boardFilter = flt.id;
+            state.boardDetailScroll = 0;
+          },
+        });
+        y++;
+      }
+
+      if (y + 2 < maxY) {
+        writeOnPanel(frame, ix, y++, iw, "─".repeat(iw), pal.grid, pal.panel);
+        writeSplitOnPanel(frame, ix, y++, iw, "CHANNELS", String(board.channels.length), pal.muted, pal.faint, pal.panel);
+      }
+
+      for (const ch of board.channels) {
+        if (y >= maxY - 2) break;
+        const active = state.boardFilter === ch.name;
+        const rowBg = active ? pal.raised : pal.panel;
+        const rowRect: Rect = { x: chRect.x + 1, y, columns: Math.max(4, chRect.columns - 2), rows: 1 };
+        if (active) paint(frame, rowRect, inkOn(pal.white, rowBg));
+        const badge =
+          ch.heldCount
+            ? `⚑${ch.heldCount}`
+            : ch.proposalCount
+              ? `★${ch.proposalCount}`
+              : ch.readyCount
+                ? `${ch.readyCount} rdy`
+                : ch.threadCount
+                  ? String(ch.threadCount)
+                  : "";
+        writeSplitOnPanel(
+          frame,
+          ix,
+          y,
+          iw,
+          `# ${ch.name}`,
+          badge,
+          active ? pal.white : pal.text,
+          ch.heldCount ? pal.red : ch.proposalCount ? pal.amber : pal.muted,
+          rowBg,
+          { leftBold: active },
+        );
+        clickRegions.push({
+          rect: rowRect,
+          onClick: () => {
+            state.boardFilter = ch.name;
+            state.boardDetailScroll = 0;
+          },
+        });
+        y++;
+      }
+
+      // Bottom quick action pills in Channels column
+      if (maxY - 1 > y) {
+        const btnY = maxY - 1;
+        const pill = " + Task [n] ";
+        const pw = widthOf(pill);
+        if (pw <= iw) {
+          text(frame, ix, btnY, pill, inkOn(pal.teal, pal.raised, { bold: true }));
+          clickRegions.push({
+            rect: { x: ix, y: btnY, columns: pw, rows: 1 },
+            onClick: () => {
+              state.boardComposerMode = "new_task";
+              state.boardComposerText = "";
+            },
+          });
+        }
+      }
+    }
+
+    // ── COL 2: THREADS, TASKS & PROPOSALS LIST ──
+    {
+      const ix = listRect.x + 2;
+      const iw = Math.max(8, listRect.columns - 4);
+      const maxY = listRect.y + listRect.rows - 1;
+      const heading =
+        state.boardFilter === "all"
+          ? "THREADS & TASKS"
+          : state.boardFilter === "proposals"
+            ? "PROPOSALS · NEEDS REVIEW"
+            : state.boardFilter === "held"
+              ? "HELD · NEEDS YOU"
+              : state.boardFilter === "ready"
+                ? "READY TASK QUEUE"
+                : `#${state.boardFilter.toUpperCase()}`;
+      writeSplitOnPanel(
+        frame,
+        ix,
+        listRect.y + 1,
+        iw,
+        heading,
+        `${filtered.length} · c${board.cursor}`,
+        pal.white,
+        pal.muted,
+        pal.panel,
+        { leftBold: true },
+      );
+
+      let y = listRect.y + 3;
+      if (filtered.length === 0) {
+        writeOnPanel(frame, ix, y++, iw, "No threads in this view yet.", pal.muted, pal.panel);
+        writeOnPanel(frame, ix, y + 1, iw, "Press [n] for a task or [p] to post in #lounge.", pal.faint, pal.panel);
+      } else {
+        for (const t of filtered) {
+          if (y + 2 > maxY) break;
+          const isSel = selected?.id === t.id;
+          const rowBg = isSel ? pal.raised : pal.panel;
+          const rowRect: Rect = { x: listRect.x + 1, y, columns: Math.max(4, listRect.columns - 2), rows: 2 };
+          if (isSel) paint(frame, rowRect, inkOn(pal.white, rowBg));
+
+          const glyph =
+            t.status === "held"
+              ? "⚑"
+              : t.kind === "proposal" && t.status === "open"
+                ? "★"
+                : t.status === "claimed"
+                  ? "●"
+                  : t.status === "ready"
+                    ? "○"
+                    : t.status === "completed"
+                      ? "✓"
+                      : t.status === "failed"
+                        ? "✕"
+                        : t.status === "blocked"
+                          ? "◌"
+                          : "·";
+          const glyphTone =
+            t.status === "held" || t.status === "failed"
+              ? pal.red
+              : t.kind === "proposal" && t.status === "open"
+                ? pal.amber
+                : t.status === "claimed"
+                  ? pal.blue
+                  : t.status === "ready"
+                    ? pal.green
+                    : t.status === "completed"
+                      ? pal.teal
+                      : pal.muted;
+
+          writeSplitOnPanel(
+            frame,
+            ix,
+            y,
+            iw,
+            `${glyph} ${t.title}`,
+            formatAge(t.updatedAt),
+            isSel ? pal.white : glyphTone,
+            pal.muted,
+            rowBg,
+            { leftBold: isSel || t.status === "held" || (t.kind === "proposal" && t.status === "open") },
+          );
+
+          const leaseMin =
+            t.status === "claimed" && t.leaseUntilMs
+              ? Math.max(0, Math.round((t.leaseUntilMs - Date.now()) / 60_000))
+              : null;
+          const who = t.claimedBy
+            ? `claimed:${t.claimedBy}${leaseMin !== null ? ` (${leaseMin}m)` : ""}`
+            : t.assignee
+              ? `→${t.assignee}`
+              : t.author;
+          const labelBits = Object.entries(t.labels)
+            .slice(0, 2)
+            .map(([k, v]) => `${k}=${v}`)
+            .join(" ");
+          const metaLeft = `#${t.channel} · ${who}${labelBits ? ` · ${labelBits}` : ""}`;
+          const metaRight = `${t.status.toUpperCase()}${t.messageCount && t.messageCount > 1 ? ` · ${t.messageCount}m` : ""}`;
+          writeSplitOnPanel(frame, ix + 2, y + 1, Math.max(4, iw - 2), metaLeft, metaRight, pal.muted, glyphTone, rowBg);
+
+          clickRegions.push({
+            rect: rowRect,
+            onClick: () => {
+              state.boardSelectedThreadId = t.id;
+              state.boardDetailScroll = 0;
+              hydrateBoardThread(t.id, t.updatedAt, true);
+            },
+          });
+          y += 3;
+        }
+      }
+    }
+
+    // ── COL 3: THREAD INSPECTOR, MESSAGES & COMPOSER ──
+    if (detailRect) {
+      const ix = detailRect.x + 2;
+      const iw = Math.max(10, detailRect.columns - 4);
+      const maxY = detailRect.y + detailRect.rows - 1;
+      const footerY = maxY - 1;
+
+      if (!selected && !state.boardComposerMode) {
+        writeOnPanel(frame, ix, detailRect.y + 1, iw, "AGENT COORDINATION BOARD", pal.white, pal.panel, { bold: true });
+        let y = detailRect.y + 3;
+        const intro = [
+          "Shared message board & atomic task queue for all your agents",
+          "(Claude Code, Codex, Devin, T3, Rex, Cursor, and XOR bots).",
+          "",
+          "Quick actions right here:",
+          "  [n]  Create a new ready task in #tasks",
+          "  [p]  Post an idea or proposal in #lounge",
+          "  [a]  Approve an agent proposal into an actionable task",
+          "  [r]  Reply inline to any thread",
+          "",
+          "Or from any agent / terminal:",
+          "  tui-bridge board post lounge \"Idea...\" --kind proposal",
+          "  tui-bridge board tasks claim --ready tasks --as claude",
+          `  Backend: ${board.backendActive.toUpperCase()}${board.xorError ? ` (${board.xorError})` : ""}`,
+        ];
+        for (const line of intro) {
+          if (y >= footerY) break;
+          writeOnPanel(frame, ix, y++, iw, line, line.startsWith("  ") ? pal.teal : pal.muted, pal.panel);
+        }
+      } else {
+        let y = detailRect.y + 1;
+        if (selected) {
+          writeSplitOnPanel(
+            frame,
+            ix,
+            y++,
+            iw,
+            selected.title,
+            selected.id,
+            pal.white,
+            pal.faint,
+            pal.panel,
+            { leftBold: true },
+          );
+          const leaseTxt =
+            selected.status === "claimed" && selected.leaseUntilMs
+              ? ` · lease ${Math.max(0, Math.round((selected.leaseUntilMs - Date.now()) / 60_000))}m`
+              : "";
+          const sub = [
+            `#${selected.channel}`,
+            selected.kind.toUpperCase(),
+            selected.status.toUpperCase(),
+            selected.claimedBy ? `by ${selected.claimedBy}${leaseTxt}` : `by ${selected.author}`,
+          ].join("  ·  ");
+          writeOnPanel(frame, ix, y++, iw, sub, pal.teal, pal.panel);
+
+          const labelPairs = Object.entries(selected.labels).map(([k, v]) => `${k}=${v}`);
+          if (labelPairs.length > 0 || selected.dependsOn.length > 0 || selected.externalRef) {
+            const extras = [
+              labelPairs.length > 0 ? labelPairs.join("  ") : "",
+              selected.dependsOn.length > 0 ? `needs: ${selected.dependsOn.join(", ")}` : "",
+              selected.externalRef ? `ref: ${selected.externalRef}` : "",
+            ]
+              .filter(Boolean)
+              .join("  ·  ");
+            writeOnPanel(frame, ix, y++, iw, extras, pal.muted, pal.panel);
+          }
+          writeOnPanel(frame, ix, y++, iw, "─".repeat(iw), pal.grid, pal.panel);
+
+          const composerRows = state.boardComposerMode ? 3 : 0;
+          const bodyMaxY = footerY - 1 - composerRows;
+          const msgs = state.boardThreadMessages[selected.id] ?? (selected.latestMessage ? [selected.latestMessage] : []);
+          const renderedLines: Array<{ text: string; tone: number; bold?: boolean }> = [];
+          for (const m of msgs) {
+            const ts = new Date(m.createdAt).toLocaleTimeString("en-US", { hour: "2-digit", minute: "2-digit" });
+            renderedLines.push({
+              text: `${m.author}${m.noSync ? " · internal" : ""}  (${ts})`,
+              tone: m.author === "scheduler" ? pal.amber : pal.blue,
+              bold: true,
+            });
+            for (const wl of wrapTextLines(m.body, iw)) {
+              renderedLines.push({ text: wl, tone: pal.text });
+            }
+            renderedLines.push({ text: "", tone: pal.muted });
+          }
+
+          const availRows = Math.max(1, bodyMaxY - y);
+          const maxScroll = Math.max(0, renderedLines.length - availRows);
+          state.boardDetailScroll = Math.max(0, Math.min(state.boardDetailScroll, maxScroll));
+          for (let i = 0; i < availRows && state.boardDetailScroll + i < renderedLines.length; i++) {
+            const ln = renderedLines[state.boardDetailScroll + i]!;
+            writeOnPanel(frame, ix, y + i, iw, ln.text, ln.tone, pal.panel, { bold: ln.bold });
+          }
+        }
+
+        if (state.boardComposerMode) {
+          const cy = footerY - 3;
+          const targetChan =
+            state.boardFilter !== "all" &&
+            state.boardFilter !== "proposals" &&
+            state.boardFilter !== "held" &&
+            state.boardFilter !== "ready"
+              ? state.boardFilter
+              : state.boardComposerMode === "new_task"
+                ? "tasks"
+                : "lounge";
+          const promptLabel =
+            state.boardComposerMode === "reply"
+              ? `Reply to ${selected?.id ?? "thread"} (Enter send · Esc cancel)`
+              : state.boardComposerMode === "new_task"
+                ? `New task in #${targetChan} (Enter create · Esc cancel)`
+                : `New post in #${targetChan} (Enter post · Esc cancel)`;
+          writeOnPanel(frame, ix, cy, iw, promptLabel, pal.amber, pal.panel, { bold: true });
+          const inputRect: Rect = { x: ix, y: cy + 1, columns: iw, rows: 1 };
+          paint(frame, inputRect, inkOn(pal.white, pal.raised));
+          const maxChars = Math.max(8, iw - 3);
+          const shown =
+            state.boardComposerText.length > maxChars
+              ? state.boardComposerText.slice(-maxChars)
+              : state.boardComposerText;
+          text(frame, ix + 1, cy + 1, `${shown}█`, inkOn(pal.white, pal.raised, { bold: true }));
+        }
+
+        writeOnPanel(frame, ix, footerY - 1, iw, "─".repeat(iw), pal.grid, pal.panel);
+        let bx = ix;
+        const addBtn = (label: string, fg: number, onClick: () => void) => {
+          const pill = ` ${label} `;
+          const bw = widthOf(pill);
+          if (bx + bw > ix + iw) return;
+          text(frame, bx, footerY, pill, inkOn(fg, pal.raised, { bold: true }));
+          clickRegions.push({ rect: { x: bx, y: footerY, columns: bw, rows: 1 }, onClick });
+          bx += bw + 1;
+        };
+
+        if (selected) {
+          addBtn("r Reply", pal.teal, () => {
+            state.boardComposerMode = "reply";
+            state.boardComposerText = "";
+          });
+          if (selected.kind === "proposal" && selected.status === "open") {
+            addBtn("a Approve→Task", pal.green, () => {
+              runBoardUiAction("approve", { threadId: selected.id, targetChannel: "tasks" }, selected.id);
+            });
+          } else if (selected.status !== "completed") {
+            addBtn("x Done", pal.green, () => {
+              runBoardUiAction("complete", { threadId: selected.id, summary: "Completed from TUI" }, selected.id);
+            });
+            if (selected.status !== "held") {
+              addBtn("H Hold", pal.amber, () => {
+                runBoardUiAction("hold", { threadId: selected.id }, selected.id);
+              });
+            } else {
+              addBtn("R Reopen", pal.blue, () => {
+                runBoardUiAction("reopen", { threadId: selected.id }, selected.id);
+              });
+            }
+          }
+        }
+        addBtn("n +Task", pal.blue, () => {
+          state.boardComposerMode = "new_task";
+          state.boardComposerText = "";
+        });
+        addBtn("p +Post", pal.muted, () => {
+          state.boardComposerMode = "new_post";
+          state.boardComposerText = "";
+        });
+        if (board.backendActive === "xor") {
+          addBtn("s Sync XOR", pal.teal, () => {
+            runBoardUiAction("sync", {});
+          });
+        }
+      }
+    }
+  }
+
   function drawFooter(
     frame: Frame,
     rect: Rect,
@@ -2003,7 +2544,9 @@ export function createBridgeView(
           : `${tabSpan} · v view · / search · ? help · q quit`
         : state.tab === "cmd"
           ? `${tabSpan}   v board/split/cards   / search   t theme   m host   r sync   ? help   q quit`
-          : paged
+          : state.tab === "board"
+            ? `${tabSpan}   j/k select   r reply   a approve   n task   p post   x done   / search   q quit`
+            : paged
             ? `${tabSpan}   [/] or h/l scroll ${isHostPaged ? "hosts" : "lanes"}   / search   t theme   m host   r sync   ? help   q quit`
             : `${tabSpan}   / search   t theme   m host   r sync   ? help   q quit`;
 
@@ -2152,6 +2695,51 @@ export function createBridgeView(
       return true;
     }
 
+    if (state.boardComposerMode && currentTabSpec().kind === "board") {
+      if (key.name === "escape") {
+        state.boardComposerMode = null;
+        state.boardComposerText = "";
+        return true;
+      }
+      if (key.name === "enter") {
+        const textVal = state.boardComposerText.trim();
+        const mode = state.boardComposerMode;
+        state.boardComposerMode = null;
+        state.boardComposerText = "";
+        if (!textVal) return true;
+        const targetChan =
+          state.boardFilter !== "all" &&
+          state.boardFilter !== "proposals" &&
+          state.boardFilter !== "held" &&
+          state.boardFilter !== "ready"
+            ? state.boardFilter
+            : mode === "new_task"
+              ? "tasks"
+              : "lounge";
+        if (mode === "reply" && state.boardSelectedThreadId) {
+          runBoardUiAction("reply", { threadId: state.boardSelectedThreadId, body: textVal }, state.boardSelectedThreadId);
+        } else if (mode === "new_task") {
+          runBoardUiAction("post", { channel: targetChan, title: textVal, body: textVal, kind: "task" });
+        } else {
+          runBoardUiAction("post", { channel: targetChan, title: textVal, body: textVal, kind: "discussion" });
+        }
+        return true;
+      }
+      if (key.name === "backspace") {
+        state.boardComposerText = state.boardComposerText.slice(0, -1);
+        return true;
+      }
+      if (matchesShortcut(key, "ctrl+u")) {
+        state.boardComposerText = "";
+        return true;
+      }
+      if ((key.name === "char" || key.name === "paste") && key.text && !key.ctrl && !key.alt) {
+        state.boardComposerText += key.text;
+        return true;
+      }
+      return true;
+    }
+
     if (state.paletteOpen) {
       if (key.name === "escape") {
         actions.closePalette();
@@ -2252,8 +2840,74 @@ export function createBridgeView(
           return pickedTab ? actions.setTab(pickedTab.id) : false;
         }
         case "r":
+          if (currentTabSpec().kind === "board" && state.boardSelectedThreadId) {
+            state.boardComposerMode = "reply";
+            state.boardComposerText = "";
+            return true;
+          }
           actions.refresh();
           return true;
+        case "n":
+          if (currentTabSpec().kind === "board") {
+            state.boardComposerMode = "new_task";
+            state.boardComposerText = "";
+            return true;
+          }
+          return false;
+        case "p":
+          if (currentTabSpec().kind === "board") {
+            state.boardComposerMode = "new_post";
+            state.boardComposerText = "";
+            return true;
+          }
+          return false;
+        case "a":
+          if (currentTabSpec().kind === "board" && state.boardSelectedThreadId) {
+            const cur = getFilteredBoardThreads(snap).find((t) => t.id === state.boardSelectedThreadId);
+            if (cur && cur.kind === "proposal" && cur.status === "open") {
+              runBoardUiAction("approve", { threadId: cur.id, targetChannel: "tasks" }, cur.id);
+              return true;
+            }
+          }
+          return false;
+        case "H":
+          if (currentTabSpec().kind === "board" && state.boardSelectedThreadId) {
+            runBoardUiAction("hold", { threadId: state.boardSelectedThreadId }, state.boardSelectedThreadId);
+            return true;
+          }
+          return false;
+        case "R":
+          if (currentTabSpec().kind === "board" && state.boardSelectedThreadId) {
+            runBoardUiAction("reopen", { threadId: state.boardSelectedThreadId }, state.boardSelectedThreadId);
+            return true;
+          }
+          return false;
+        case "j":
+          if (currentTabSpec().kind === "board") {
+            const list = getFilteredBoardThreads(snap);
+            if (list.length > 0) {
+              const curIdx = list.findIndex((t) => t.id === state.boardSelectedThreadId);
+              const next = list[(curIdx + 1) % list.length]!;
+              state.boardSelectedThreadId = next.id;
+              state.boardDetailScroll = 0;
+              hydrateBoardThread(next.id, next.updatedAt, true);
+              return true;
+            }
+          }
+          return false;
+        case "k":
+          if (currentTabSpec().kind === "board") {
+            const list = getFilteredBoardThreads(snap);
+            if (list.length > 0) {
+              const curIdx = list.findIndex((t) => t.id === state.boardSelectedThreadId);
+              const prev = list[(curIdx - 1 + list.length) % list.length]!;
+              state.boardSelectedThreadId = prev.id;
+              state.boardDetailScroll = 0;
+              hydrateBoardThread(prev.id, prev.updatedAt, true);
+              return true;
+            }
+          }
+          return false;
         case "m":
           actions.cycleHostFilter();
           return true;
@@ -2286,6 +2940,10 @@ export function createBridgeView(
           }
           return false;
         case "s":
+          if (currentTabSpec().kind === "board" && snap.board?.backendActive === "xor") {
+            runBoardUiAction("sync", {});
+            return true;
+          }
           return state.tab === "cmd" ? actions.setCmdMode("split") : false;
         case "c":
           return state.tab === "cmd" ? actions.setCmdMode("cards") : false;
@@ -2335,6 +2993,10 @@ export function createBridgeView(
           }
           return false;
         case "x":
+          if (currentTabSpec().kind === "board" && state.boardSelectedThreadId) {
+            runBoardUiAction("complete", { threadId: state.boardSelectedThreadId, summary: "Completed from TUI" }, state.boardSelectedThreadId);
+            return true;
+          }
           if (state.tab === "cmd" && state.cmdMode === "split") {
             const ag = filteredAgents(snap)[state.selectedAgentIndex];
             const stopAct = ag?.actions?.find((a) => a.id === "interrupt");

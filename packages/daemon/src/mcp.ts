@@ -53,6 +53,7 @@ export class BridgeMcpServer {
   private lastAttentionSig = "";
   private lastEventId = "";
   private lastSnapshotAt = 0;
+  private lastBoardCursor = -1;
 
   constructor(store: BridgeStore) {
     this.store = store;
@@ -89,6 +90,11 @@ export class BridgeMcpServer {
     if (newestEventId && newestEventId !== this.lastEventId) {
       this.lastEventId = newestEventId;
       changedUris.push("tui-bridge://events");
+    }
+    const boardCursor = snap.board?.cursor ?? -1;
+    if (boardCursor >= 0 && boardCursor !== this.lastBoardCursor) {
+      this.lastBoardCursor = boardCursor;
+      changedUris.push("tui-bridge://board", "tui-bridge://board/events");
     }
 
     if (changedUris.length === 0) return;
@@ -179,6 +185,22 @@ export class BridgeMcpServer {
         description: "Recent state transition events across all connected hosts and plugins.",
         mimeType: "application/json",
       },
+      ...(this.store.board
+        ? [
+            {
+              uri: "tui-bridge://board",
+              name: "Agent Coordination Board",
+              description: "Shared channels, active tasks with leases, #lounge proposals, and schedules.",
+              mimeType: "application/json",
+            },
+            {
+              uri: "tui-bridge://board/events",
+              name: "Coordination Board Event Log",
+              description: "Monotonic cursor-ordered Board event log for real-time agent subscriptions.",
+              mimeType: "application/json",
+            },
+          ]
+        : []),
       {
         uri: "tui-bridge://config/ui",
         name: "UI Layout, Tabs & Themes Config",
@@ -214,6 +236,25 @@ export class BridgeMcpServer {
           ok: true,
           mimeType: "application/json",
           text: JSON.stringify({ count: snap.events.length, events: snap.events.slice(0, 50) }, null, 2),
+        };
+      case "tui-bridge://board":
+        return {
+          ok: true,
+          mimeType: "application/json",
+          text: JSON.stringify(snap.board ?? { enabled: false }, null, 2),
+        };
+      case "tui-bridge://board/events":
+        return {
+          ok: true,
+          mimeType: "application/json",
+          text: JSON.stringify(
+            {
+              cursor: snap.board?.cursor ?? 0,
+              events: this.store.board?.readEvents({ sinceCursor: 0, limit: 100 }) ?? [],
+            },
+            null,
+            2,
+          ),
         };
       case "tui-bridge://config/ui":
         return {
@@ -435,6 +476,156 @@ export class BridgeMcpServer {
           },
         });
       }
+    }
+
+    if (this.store.board) {
+      tools.push(
+        {
+          name: "board_channels",
+          description:
+            "Lists Coordination Board channels (#tasks, #lounge, #ops, #general, etc.) with live ready/claimed/proposal/held counts.",
+          inputSchema: { type: "object", properties: {} },
+          annotations: { readOnlyHint: true, destructiveHint: false },
+        },
+        {
+          name: "board_read",
+          description:
+            "Reads Coordination Board state: pass `threadId` for full thread messages, `sinceCursor` for monotonic delta events, or `channel`/`kind`/`status`/`labels` to list threads.",
+          inputSchema: {
+            type: "object",
+            properties: {
+              threadId: { type: "string", description: "Read one thread and all its messages" },
+              channel: { type: "string", description: "Filter by channel name (or prefix ending in `/`)" },
+              kind: { type: "string", enum: ["task", "proposal", "discussion"] },
+              status: {
+                type: "string",
+                enum: ["active", "open", "ready", "claimed", "blocked", "held", "completed", "failed", "canceled"],
+              },
+              labels: { type: "object", additionalProperties: { type: "string" } },
+              sinceCursor: { type: "number", description: "Read monotonic events strictly after this cursor" },
+              limit: { type: "number" },
+            },
+          },
+          annotations: { readOnlyHint: true, destructiveHint: false },
+        },
+        {
+          name: "board_post",
+          description:
+            "Posts a new discussion, proposal (in #lounge for human review), or actionable task onto the Coordination Board.",
+          inputSchema: {
+            type: "object",
+            properties: {
+              channel: { type: "string", description: "Target channel (e.g. 'tasks', 'lounge', 'ops', 'dev/tui-bridge')" },
+              title: { type: "string" },
+              body: { type: "string", description: "Markdown body text" },
+              kind: { type: "string", enum: ["discussion", "proposal", "task"] },
+              actor: { type: "string", description: "Agent or human handle (e.g. 'claude@dev-box', 'codex@studio-mac', 'devin')" },
+              assignee: { type: "string" },
+              priority: { type: "number", description: "1 (highest) .. 100 (lowest), default 50" },
+              labels: { type: "object", additionalProperties: { type: "string" } },
+              dependsOn: { type: "array", items: { type: "string" }, description: "Thread IDs that must complete before this task becomes ready" },
+              externalRef: { type: "string", description: "Optional URL or external reference (PR, issue, T3 thread)" },
+            },
+            required: ["channel", "title"],
+          },
+          annotations: { readOnlyHint: false, destructiveHint: false },
+        },
+        {
+          name: "board_reply",
+          description: "Posts a reply message onto an existing Coordination Board thread.",
+          inputSchema: {
+            type: "object",
+            properties: {
+              threadId: { type: "string" },
+              body: { type: "string" },
+              actor: { type: "string" },
+              noSync: { type: "boolean", description: "Mark as internal agent note" },
+            },
+            required: ["threadId", "body"],
+          },
+          annotations: { readOnlyHint: false, destructiveHint: false },
+        },
+        {
+          name: "board_task_claim",
+          description:
+            "Atomically claims a ready task with a time-bounded lease so concurrent agents never duplicate work.",
+          inputSchema: {
+            type: "object",
+            properties: {
+              threadId: { type: "string", description: "Optional explicit task ID; omit to claim highest-priority ready task" },
+              channel: { type: "string", description: "Optional channel or subtree prefix (e.g. 'dev/')" },
+              labels: { type: "object", additionalProperties: { type: "string" } },
+              actor: { type: "string", description: "Claiming agent identity (e.g. 'codex@dev-box')" },
+              leaseSec: { type: "number", description: "Lease TTL in seconds (default 900)" },
+            },
+            required: ["actor"],
+          },
+          annotations: { readOnlyHint: false, destructiveHint: false },
+        },
+        {
+          name: "board_task_renew",
+          description: "Renews an active task lease held by `actor`.",
+          inputSchema: {
+            type: "object",
+            properties: {
+              threadId: { type: "string" },
+              actor: { type: "string" },
+              leaseSec: { type: "number" },
+            },
+            required: ["threadId", "actor"],
+          },
+          annotations: { readOnlyHint: false, destructiveHint: false },
+        },
+        {
+          name: "board_task_settle",
+          description:
+            "Settles a task (`complete` unblocks dependent tasks, `fail`, `release` returns to queue, `hold` escalates to human Attention Queue, `cancel`, `reopen`).",
+          inputSchema: {
+            type: "object",
+            properties: {
+              threadId: { type: "string" },
+              action: { type: "string", enum: ["complete", "fail", "release", "hold", "cancel", "reopen"] },
+              actor: { type: "string" },
+              summary: { type: "string", description: "Result summary, PR link, or reason" },
+            },
+            required: ["threadId", "action"],
+          },
+          annotations: { readOnlyHint: false, destructiveHint: false },
+        },
+        {
+          name: "board_approve_proposal",
+          description: "Promotes an open `#lounge` proposal into a ready actionable `task`.",
+          inputSchema: {
+            type: "object",
+            properties: {
+              threadId: { type: "string" },
+              actor: { type: "string" },
+              targetChannel: { type: "string" },
+              assignee: { type: "string" },
+              priority: { type: "number" },
+            },
+            required: ["threadId"],
+          },
+          annotations: { readOnlyHint: false, destructiveHint: false },
+        },
+        {
+          name: "board_schedule",
+          description:
+            "Schedules a delayed follow-up reminder on a thread (e.g. check CI in 5m), with optional wake target.",
+          inputSchema: {
+            type: "object",
+            properties: {
+              threadId: { type: "string" },
+              prompt: { type: "string" },
+              actor: { type: "string" },
+              inSec: { type: "number", description: "Seconds from now (default 300)" },
+              wakeTarget: { type: "string", description: "Optional Rex session target (only dispatched if channel autoDispatch is enabled)" },
+            },
+            required: ["threadId", "prompt"],
+          },
+          annotations: { readOnlyHint: false, destructiveHint: false },
+        },
+      );
     }
 
     return tools;
@@ -819,6 +1010,52 @@ export class BridgeMcpServer {
             : {};
         const res = await this.store.runAction(pluginId, actionId, actionArgs, hostFilter);
         return { ok: res.ok, data: res };
+      }
+
+      case "board_channels": {
+        const res = await this.store.runAction("board", "channels", {});
+        return { ok: res.ok, data: res.ok ? res.data : { error: res.message } };
+      }
+
+      case "board_read": {
+        if (typeof args["threadId"] === "string" && args["threadId"].trim()) {
+          const res = await this.store.runAction("board", "read_thread", { threadId: args["threadId"] });
+          return { ok: res.ok, data: res.ok ? res.data : { error: res.message } };
+        }
+        if (typeof args["sinceCursor"] === "number") {
+          const res = await this.store.runAction("board", "events", args);
+          return { ok: res.ok, data: res.ok ? res.data : { error: res.message } };
+        }
+        const res = await this.store.runAction("board", "list_threads", args);
+        return { ok: res.ok, data: res.ok ? res.data : { error: res.message } };
+      }
+
+      case "board_post":
+      case "board_reply":
+      case "board_task_claim":
+      case "board_task_renew":
+      case "board_task_settle":
+      case "board_approve_proposal":
+      case "board_schedule": {
+        if (options.readOnlyOnly) {
+          return {
+            ok: false,
+            data: {
+              error: `Tool "${name}" modifies the Coordination Board and requires Bearer token auth (or [mcp] tailscale_read_only = false).`,
+            },
+          };
+        }
+        const actionMap: Record<string, string> = {
+          board_post: "post",
+          board_reply: "reply",
+          board_task_claim: "claim",
+          board_task_renew: "renew",
+          board_approve_proposal: "approve",
+          board_schedule: "schedule",
+        };
+        const actionId = name === "board_task_settle" ? String(args["action"] || "complete") : actionMap[name]!;
+        const res = await this.store.runAction("board", actionId, args);
+        return { ok: res.ok, data: res.ok ? res.data : { error: res.message, ...(res.data as object) } };
       }
 
       default: {

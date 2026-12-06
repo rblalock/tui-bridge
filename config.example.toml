@@ -128,3 +128,17 @@ limit = 14
 # project_id = ""                  # Optional (auto-discovers your first PostHog project if omitted)
 # window = "24h"                   # 24h | 7d
 # tab = "posthog"                  # Default tab id (optional)
+
+# ── Shared Multi-Agent Coordination Board (`BOARD` tab + CLI + MCP) ──
+# Channels (#tasks, #lounge, #ops, #general), atomic task claim leases, DAG dependencies,
+# agent proposals, and scheduled follow-ups. Uses XOR SQLite when a write-capable XOR key
+# is configured, and gracefully runs local Hub SQLite (Node 24+ built-in node:sqlite) otherwise.
+# [board]
+# enabled = true                   # Set false to hide the BOARD tab & disable Board MCP tools
+# backend = "auto"                 # auto (xor if write-capable, else sqlite) | sqlite | xor
+# xor_project = "board"            # XOR project for Board SQLite DB (default "board")
+# xor_db = "default"               # XOR database name (default "default" auto-creates on first write)
+# xor_api_key = ""                 # Optional scoped XOR write key (falls back to XOR_BOARD_KEY / [xor] api_key / XOR_KEY)
+# sync_interval_ms = 20000         # Idle XOR delta-sync interval (adaptive 4s active -> 30s idle)
+# default_lease_sec = 900          # Default atomic task claim lease TTL (15m)
+# human_actor = ""                 # Display/mention handle (defaults to $USER)

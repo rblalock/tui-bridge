@@ -1,0 +1,596 @@
+import { existsSync } from "node:fs";
+import { createConnection } from "node:net";
+import { BoardEngine } from "@tui-bridge/daemon";
+import {
+  formatAge,
+  type BoardChannel,
+  type BoardEvent,
+  type BoardMessage,
+  type BoardThread,
+  type BridgeConfig,
+  type PluginActionResult,
+} from "@tui-bridge/sdk";
+
+function parseDurationSec(raw: string | boolean | undefined, fallbackSec: number): number {
+  if (typeof raw !== "string" || !raw.trim()) return fallbackSec;
+  const s = raw.trim().toLowerCase();
+  const m = /^(\d+(?:\.\d+)?)\s*(s|sec|m|min|h|hr|d)?$/.exec(s);
+  if (!m) return fallbackSec;
+  const n = Number(m[1]);
+  const unit = m[2] || "s";
+  if (unit === "d") return Math.round(n * 86_400);
+  if (unit === "h" || unit === "hr") return Math.round(n * 3_600);
+  if (unit === "m" || unit === "min") return Math.round(n * 60);
+  return Math.round(n);
+}
+
+function parseLabels(raw: string | boolean | undefined): Record<string, string> | undefined {
+  if (typeof raw !== "string" || !raw.trim()) return undefined;
+  const out: Record<string, string> = {};
+  for (const part of raw.split(",")) {
+    const eq = part.indexOf("=");
+    if (eq > 0) {
+      out[part.slice(0, eq).trim()] = part.slice(eq + 1).trim();
+    }
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+async function callBoardOverUnix(
+  socketPath: string,
+  actionId: string,
+  args: Record<string, unknown>,
+): Promise<PluginActionResult | null> {
+  if (!existsSync(socketPath)) return null;
+  return new Promise((resolveDone) => {
+    const sock = createConnection(socketPath);
+    const reqId = `cli-${Date.now()}`;
+    let buf = "";
+    let settled = false;
+    const finish = (val: PluginActionResult | null) => {
+      if (settled) return;
+      settled = true;
+      sock.destroy();
+      resolveDone(val);
+    };
+    const timer = setTimeout(() => finish(null), 5000);
+    sock.on("connect", () => {
+      sock.write(`${JSON.stringify({ type: "action", id: reqId, pluginId: "board", actionId, args })}\n`);
+    });
+    sock.on("data", (chunk: Buffer) => {
+      buf += chunk.toString("utf8");
+      let idx = buf.indexOf("\n");
+      while (idx >= 0) {
+        const line = buf.slice(0, idx).trim();
+        buf = buf.slice(idx + 1);
+        if (line) {
+          try {
+            const msg = JSON.parse(line) as { type?: string; id?: string; result?: PluginActionResult };
+            if (msg.type === "action_result" && msg.id === reqId && msg.result) {
+              clearTimeout(timer);
+              finish(msg.result);
+              return;
+            }
+          } catch {
+            // ignore
+          }
+        }
+        idx = buf.indexOf("\n");
+      }
+    });
+    sock.on("error", () => {
+      clearTimeout(timer);
+      finish(null);
+    });
+  });
+}
+
+async function callBoardOverHttp(
+  baseUrl: string,
+  token: string,
+  actionId: string,
+  args: Record<string, unknown>,
+): Promise<PluginActionResult | null> {
+  try {
+    const headers: Record<string, string> = { "Content-Type": "application/json" };
+    if (token) headers["Authorization"] = `Bearer ${token}`;
+    const resp = await fetch(`${baseUrl.replace(/\/$/, "")}/api/board/action`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ actionId, args }),
+      signal: AbortSignal.timeout(8000),
+    });
+    if (!resp.ok && resp.status === 404) return null;
+    return (await resp.json()) as PluginActionResult;
+  } catch {
+    return null;
+  }
+}
+
+async function runBoardRpc(
+  cfg: BridgeConfig,
+  flags: Record<string, string | boolean>,
+  actionId: string,
+  args: Record<string, unknown>,
+): Promise<PluginActionResult> {
+  // 1. Hub URL (when spoke or explicit --hub)
+  const hubUrl = flags["local"]
+    ? ""
+    : typeof flags["hub"] === "string"
+      ? flags["hub"].trim()
+      : cfg.hubUrl?.trim() || "";
+  if (hubUrl) {
+    const remote = await callBoardOverHttp(hubUrl, cfg.authToken, actionId, args);
+    if (remote) return remote;
+  }
+
+  // 2. Local daemon Unix socket
+  const unixRes = await callBoardOverUnix(cfg.socketPath, actionId, args);
+  if (unixRes) return unixRes;
+
+  // 3. Local HTTP daemon
+  const bind = cfg.bindHost === "0.0.0.0" || cfg.bindHost === "::" ? "127.0.0.1" : cfg.bindHost;
+  const httpRes = await callBoardOverHttp(`http://${bind}:${cfg.port}`, cfg.authToken, actionId, args);
+  if (httpRes) return httpRes;
+
+  // 4. Direct local SQLite fallback when no daemon is running
+  const engine = new BoardEngine({ config: cfg.board });
+  await engine.start();
+  try {
+    const actor = String(args["actor"] || engine.config.humanActor);
+    switch (actionId) {
+      case "channels":
+        return { ok: true, message: "Board channels", data: { channels: engine.listChannels() } };
+      case "list_threads":
+        return {
+          ok: true,
+          message: "Threads",
+          data: { cursor: engine.getLatestCursor(), threads: engine.listThreads(args as never) },
+        };
+      case "read_thread": {
+        const full = engine.getThread(String(args["threadId"] || ""));
+        return full
+          ? { ok: true, message: "Thread", data: { ...full, cursor: engine.getLatestCursor() } }
+          : { ok: false, message: "Thread not found" };
+      }
+      case "events":
+        return {
+          ok: true,
+          message: "Events",
+          data: { cursor: engine.getLatestCursor(), events: engine.readEvents(args as never) },
+        };
+      case "post": {
+        const res = engine.createThread({
+          channel: String(args["channel"] || "lounge"),
+          title: String(args["title"] || args["body"] || "Untitled"),
+          body: String(args["body"] || args["title"] || ""),
+          kind: (args["kind"] as "task" | "proposal" | "discussion") || "discussion",
+          author: actor,
+          assignee: typeof args["assignee"] === "string" ? args["assignee"] : undefined,
+          priority: typeof args["priority"] === "number" ? args["priority"] : 50,
+          labels: args["labels"] as Record<string, string> | undefined,
+          dependsOn: Array.isArray(args["dependsOn"]) ? args["dependsOn"].map(String) : undefined,
+          externalRef: typeof args["externalRef"] === "string" ? args["externalRef"] : undefined,
+        });
+        await engine.flushXor();
+        return { ok: true, message: `Posted ${res.thread.id}`, data: { thread: res.thread, cursor: res.event.cursor } };
+      }
+      case "reply": {
+        const res = engine.reply(String(args["threadId"] || ""), {
+          author: actor,
+          body: String(args["body"] || ""),
+          noSync: Boolean(args["noSync"]),
+        });
+        await engine.flushXor();
+        return res.ok ? { ok: true, message: "Replied", data: res } : { ok: false, message: res.error || "Failed" };
+      }
+      case "claim": {
+        const res = engine.claimTask({
+          threadId: typeof args["threadId"] === "string" ? args["threadId"] : undefined,
+          channel: typeof args["channel"] === "string" ? args["channel"] : undefined,
+          labels: args["labels"] as Record<string, string> | undefined,
+          actor,
+          leaseSec: typeof args["leaseSec"] === "number" ? args["leaseSec"] : undefined,
+        });
+        await engine.flushXor();
+        return res.ok
+          ? { ok: true, message: `Claimed ${res.thread!.id}`, data: { thread: res.thread } }
+          : { ok: false, message: res.reason || "Claim failed", data: res };
+      }
+      case "renew": {
+        const res = engine.renewLease(
+          String(args["threadId"] || ""),
+          actor,
+          typeof args["leaseSec"] === "number" ? args["leaseSec"] : undefined,
+        );
+        await engine.flushXor();
+        return res.ok ? { ok: true, message: "Renewed", data: res } : { ok: false, message: res.error || "Failed" };
+      }
+      case "complete":
+      case "fail":
+      case "release":
+      case "hold":
+      case "cancel":
+      case "reopen": {
+        const res = engine.settleTask(String(args["threadId"] || ""), {
+          action: actionId,
+          actor,
+          summary: String(args["summary"] || args["body"] || ""),
+        });
+        await engine.flushXor();
+        return res.ok ? { ok: true, message: `Settled -> ${res.thread!.status}`, data: res } : { ok: false, message: res.error || "Failed" };
+      }
+      case "approve": {
+        const res = engine.approveProposal(String(args["threadId"] || ""), {
+          actor,
+          targetChannel: typeof args["targetChannel"] === "string" ? args["targetChannel"] : undefined,
+          assignee: typeof args["assignee"] === "string" ? args["assignee"] : undefined,
+        });
+        await engine.flushXor();
+        return res.ok ? { ok: true, message: `Approved ${res.thread!.id}`, data: res } : { ok: false, message: res.error || "Failed" };
+      }
+      case "schedule": {
+        const res = engine.scheduleFollowUp({
+          threadId: String(args["threadId"] || ""),
+          actor,
+          prompt: String(args["prompt"] || ""),
+          wakeTarget: typeof args["wakeTarget"] === "string" ? args["wakeTarget"] : undefined,
+          inSec: typeof args["inSec"] === "number" ? args["inSec"] : undefined,
+        });
+        await engine.flushXor();
+        return res.ok ? { ok: true, message: `Scheduled ${res.schedule!.id}`, data: res } : { ok: false, message: res.error || "Failed" };
+      }
+      default:
+        return { ok: false, message: `Unsupported board action "${actionId}"` };
+    }
+  } finally {
+    engine.stop();
+  }
+}
+
+function printBoardHelp(): void {
+  process.stdout.write(`tui-bridge board — Shared Multi-Agent Coordination Board (SQLite / XOR)
+
+Usage:
+  tui-bridge board                                    List channels & live counts
+  tui-bridge board read [channel|threadId] [--since N] [--json]
+  tui-bridge board post <channel> "<text>" [--title "..."] [--kind discussion|proposal|task] [--as <actor>] [--label k=v] [--ref <url>]
+  tui-bridge board reply <threadId> "<text>" [--as <actor>] [--no-sync]
+  tui-bridge board tasks [channel] [--state ready|claimed|held|all] [--label k=v]
+  tui-bridge board tasks create <channel> "<title>" [--body "..."] [--priority 10] [--depends th_1,th_2] [--label k=v] [--as <actor>]
+  tui-bridge board tasks claim [threadId] [--ready [channel]] [--label k=v] [--lease 15m] [--as <actor>]
+  tui-bridge board tasks renew <threadId> [--lease 15m] [--as <actor>]
+  tui-bridge board tasks complete|fail|release|hold|cancel|reopen <threadId> ["<summary>"] [--as <actor>]
+  tui-bridge board approve <threadId> [--channel tasks] [--assignee <actor>] [--as <actor>]
+  tui-bridge board schedule <threadId> "<prompt>" --in 5m [--wake <rex-target>] [--as <actor>]
+  tui-bridge board tail [channel] [--since N] [--json]
+  tui-bridge board sync                               Pull latest remote events from XOR
+`);
+}
+
+export async function runBoardCommand(
+  cfg: BridgeConfig,
+  rest: string[],
+  flags: Record<string, string | boolean>,
+): Promise<void> {
+  if (flags["help"] || rest[0] === "help") {
+    printBoardHelp();
+    return;
+  }
+
+  const sub = (rest[0] || "channels").toLowerCase();
+  const asJson = Boolean(flags["json"]);
+  const actor =
+    (typeof flags["as"] === "string" && flags["as"].trim()) ||
+    process.env["BOARD_PROFILE"]?.trim() ||
+    cfg.board?.humanActor ||
+    process.env["USER"] ||
+    "human";
+
+  const emit = (res: PluginActionResult, renderHuman: () => void) => {
+    if (asJson) {
+      process.stdout.write(`${JSON.stringify(res, null, 2)}\n`);
+    } else if (!res.ok) {
+      process.stderr.write(`✕ ${res.message}\n`);
+    } else {
+      renderHuman();
+    }
+    if (!res.ok) process.exit(1);
+  };
+
+  if (sub === "channels" || sub === "ls") {
+    const res = await runBoardRpc(cfg, flags, "channels", {});
+    emit(res, () => {
+      const channels = ((res.data as { channels?: BoardChannel[] })?.channels ?? []) as BoardChannel[];
+      process.stdout.write(`CHANNELS (${channels.length})\n`);
+      for (const ch of channels) {
+        const badges = [
+          ch.readyCount ? `${ch.readyCount} ready` : "",
+          ch.claimedCount ? `${ch.claimedCount} claimed` : "",
+          ch.heldCount ? `${ch.heldCount} held` : "",
+          ch.proposalCount ? `${ch.proposalCount} proposals` : "",
+        ]
+          .filter(Boolean)
+          .join(" · ");
+        process.stdout.write(
+          `  #${ch.name.padEnd(16)} [${ch.mode.padEnd(6)}]  ${String(ch.threadCount ?? 0).padStart(3)} threads${badges ? `  (${badges})` : ""}\n`,
+        );
+      }
+    });
+    return;
+  }
+
+  if (sub === "read") {
+    const target = rest[1] || "";
+    if (flags["since"] !== undefined) {
+      const sinceCursor = Number(flags["since"]) || 0;
+      const res = await runBoardRpc(cfg, flags, "events", { sinceCursor, channel: target || undefined });
+      emit(res, () => {
+        const d = res.data as { cursor: number; events: BoardEvent[] };
+        for (const e of d.events) {
+          process.stdout.write(`[${e.cursor}] #${e.channel} ${e.type} by ${e.actor}${e.threadId ? ` (${e.threadId})` : ""}\n`);
+        }
+        process.stdout.write(`cursor=${d.cursor}\n`);
+      });
+      return;
+    }
+
+    if (target.startsWith("th_")) {
+      const res = await runBoardRpc(cfg, flags, "read_thread", { threadId: target });
+      emit(res, () => {
+        const d = res.data as { thread: BoardThread; messages: BoardMessage[]; cursor: number };
+        const t = d.thread;
+        process.stdout.write(`${t.id}  #${t.channel}  [${t.kind.toUpperCase()} · ${t.status.toUpperCase()}]\n`);
+        process.stdout.write(`${t.title}\n`);
+        if (t.claimedBy) process.stdout.write(`Claimed by: ${t.claimedBy}\n`);
+        if (Object.keys(t.labels).length > 0) {
+          process.stdout.write(
+            `Labels: ${Object.entries(t.labels).map(([k, v]) => `${k}=${v}`).join(", ")}\n`,
+          );
+        }
+        process.stdout.write(`${"─".repeat(60)}\n`);
+        for (const m of d.messages) {
+          process.stdout.write(`[${formatAge(m.createdAt)} ago] ${m.author}${m.noSync ? " (internal)" : ""}:\n${m.body}\n\n`);
+        }
+        process.stdout.write(`cursor=${d.cursor}\n`);
+      });
+      return;
+    }
+
+    const res = await runBoardRpc(cfg, flags, "list_threads", {
+      channel: target || undefined,
+      status: typeof flags["state"] === "string" ? flags["state"] : undefined,
+      labels: parseLabels(flags["label"]),
+    });
+    emit(res, () => {
+      const d = res.data as { cursor: number; threads: BoardThread[] };
+      for (const t of d.threads) {
+        const who = t.claimedBy ? `→${t.claimedBy}` : `by ${t.author}`;
+        process.stdout.write(
+          `${t.id}  #${t.channel.padEnd(10)} [${t.status.padEnd(9)}] ${t.kind === "proposal" ? "★ " : ""}${t.title}  (${who} · ${formatAge(t.updatedAt)})\n`,
+        );
+      }
+      process.stdout.write(`cursor=${d.cursor}\n`);
+    });
+    return;
+  }
+
+  if (sub === "post") {
+    const channel = rest[1];
+    const body = rest.slice(2).join(" ").trim();
+    if (!channel || !body) {
+      process.stderr.write(`Usage: tui-bridge board post <channel> "<text>" [--kind discussion|proposal|task]\n`);
+      process.exit(1);
+    }
+    const kind =
+      flags["kind"] === "task" || flags["kind"] === "proposal" || flags["kind"] === "discussion"
+        ? flags["kind"]
+        : channel === "lounge" && flags["proposal"]
+          ? "proposal"
+          : "discussion";
+    const res = await runBoardRpc(cfg, flags, "post", {
+      channel,
+      title: typeof flags["title"] === "string" ? flags["title"] : body.split("\n")[0]!.slice(0, 90),
+      body,
+      kind,
+      actor,
+      assignee: typeof flags["assignee"] === "string" ? flags["assignee"] : undefined,
+      priority: typeof flags["priority"] === "string" ? Number(flags["priority"]) : 50,
+      labels: parseLabels(flags["label"]),
+      externalRef: typeof flags["ref"] === "string" ? flags["ref"] : undefined,
+    });
+    emit(res, () => {
+      const d = res.data as { thread: BoardThread; cursor: number };
+      process.stdout.write(`${d.thread.id}  posted in #${d.thread.channel} (cursor=${d.cursor})\n`);
+    });
+    return;
+  }
+
+  if (sub === "reply") {
+    const threadId = rest[1];
+    const body = rest.slice(2).join(" ").trim();
+    if (!threadId || !body) {
+      process.stderr.write(`Usage: tui-bridge board reply <threadId> "<text>" [--no-sync]\n`);
+      process.exit(1);
+    }
+    const res = await runBoardRpc(cfg, flags, "reply", {
+      threadId,
+      body,
+      actor,
+      noSync: Boolean(flags["no-sync"]),
+    });
+    emit(res, () => {
+      process.stdout.write(`✓ ${res.message}\n`);
+    });
+    return;
+  }
+
+  if (sub === "tasks") {
+    const taskSub = (rest[1] || "").toLowerCase();
+    if (taskSub === "create") {
+      const channel = rest[2] || "tasks";
+      const title = rest.slice(3).join(" ").trim();
+      if (!title) {
+        process.stderr.write(`Usage: tui-bridge board tasks create <channel> "<title>"\n`);
+        process.exit(1);
+      }
+      const deps =
+        typeof flags["depends"] === "string"
+          ? flags["depends"].split(",").map((s) => s.trim()).filter(Boolean)
+          : undefined;
+      const res = await runBoardRpc(cfg, flags, "post", {
+        channel,
+        title,
+        body: typeof flags["body"] === "string" ? flags["body"] : title,
+        kind: "task",
+        actor,
+        assignee: typeof flags["assignee"] === "string" ? flags["assignee"] : undefined,
+        priority: typeof flags["priority"] === "string" ? Number(flags["priority"]) : 50,
+        labels: parseLabels(flags["label"]),
+        dependsOn: deps,
+        externalRef: typeof flags["ref"] === "string" ? flags["ref"] : undefined,
+      });
+      emit(res, () => {
+        const d = res.data as { thread: BoardThread };
+        process.stdout.write(`${d.thread.id}  [${d.thread.status}] #${d.thread.channel}  ${d.thread.title}\n`);
+      });
+      return;
+    }
+
+    if (taskSub === "claim") {
+      const maybeArg = rest[2];
+      const readyChan = typeof flags["ready"] === "string" ? flags["ready"] : undefined;
+      const threadId = maybeArg && maybeArg.startsWith("th_") ? maybeArg : undefined;
+      const channel = readyChan || (maybeArg && !maybeArg.startsWith("th_") ? maybeArg : undefined);
+      const res = await runBoardRpc(cfg, flags, "claim", {
+        threadId,
+        channel,
+        labels: parseLabels(flags["label"]),
+        actor,
+        leaseSec: parseDurationSec(flags["lease"], cfg.board?.defaultLeaseSec ?? 900),
+      });
+      emit(res, () => {
+        const t = (res.data as { thread: BoardThread }).thread;
+        process.stdout.write(`✓ Claimed ${t.id} (#${t.channel}): ${t.title}\n`);
+      });
+      return;
+    }
+
+    if (taskSub === "renew") {
+      const threadId = rest[2];
+      if (!threadId) {
+        process.stderr.write(`Usage: tui-bridge board tasks renew <threadId> [--lease 15m]\n`);
+        process.exit(1);
+      }
+      const res = await runBoardRpc(cfg, flags, "renew", {
+        threadId,
+        actor,
+        leaseSec: parseDurationSec(flags["lease"], cfg.board?.defaultLeaseSec ?? 900),
+      });
+      emit(res, () => process.stdout.write(`✓ ${res.message}\n`));
+      return;
+    }
+
+    if (["complete", "fail", "release", "hold", "cancel", "reopen"].includes(taskSub)) {
+      const threadId = rest[2];
+      const summary = rest.slice(3).join(" ").trim();
+      if (!threadId) {
+        process.stderr.write(`Usage: tui-bridge board tasks ${taskSub} <threadId> ["<summary>"]\n`);
+        process.exit(1);
+      }
+      const res = await runBoardRpc(cfg, flags, taskSub, { threadId, actor, summary });
+      emit(res, () => process.stdout.write(`✓ ${res.message}\n`));
+      return;
+    }
+
+    // List tasks (optional channel in rest[1])
+    const res = await runBoardRpc(cfg, flags, "list_threads", {
+      channel: rest[1] || undefined,
+      kind: "task",
+      status: typeof flags["state"] === "string" ? (flags["state"] === "all" ? undefined : flags["state"]) : "active",
+      labels: parseLabels(flags["label"]),
+    });
+    emit(res, () => {
+      const d = res.data as { threads: BoardThread[] };
+      if (d.threads.length === 0) {
+        process.stdout.write("No matching tasks.\n");
+        return;
+      }
+      for (const t of d.threads) {
+        const claim = t.claimedBy ? ` (${t.claimedBy})` : "";
+        process.stdout.write(`${t.id}  [${t.status.padEnd(9)}] #${t.channel.padEnd(10)} P${t.priority}  ${t.title}${claim}\n`);
+      }
+    });
+    return;
+  }
+
+  if (sub === "approve") {
+    const threadId = rest[1];
+    if (!threadId) {
+      process.stderr.write(`Usage: tui-bridge board approve <threadId> [--channel tasks] [--assignee <actor>]\n`);
+      process.exit(1);
+    }
+    const res = await runBoardRpc(cfg, flags, "approve", {
+      threadId,
+      actor,
+      targetChannel: typeof flags["channel"] === "string" ? flags["channel"] : undefined,
+      assignee: typeof flags["assignee"] === "string" ? flags["assignee"] : undefined,
+    });
+    emit(res, () => process.stdout.write(`✓ ${res.message}\n`));
+    return;
+  }
+
+  if (sub === "schedule") {
+    const threadId = rest[1];
+    const prompt = rest.slice(2).join(" ").trim();
+    if (!threadId || !prompt) {
+      process.stderr.write(`Usage: tui-bridge board schedule <threadId> "<prompt>" --in 5m [--wake <target>]\n`);
+      process.exit(1);
+    }
+    const res = await runBoardRpc(cfg, flags, "schedule", {
+      threadId,
+      actor,
+      prompt,
+      inSec: parseDurationSec(flags["in"], 300),
+      wakeTarget: typeof flags["wake"] === "string" ? flags["wake"] : undefined,
+    });
+    emit(res, () => process.stdout.write(`✓ ${res.message}\n`));
+    return;
+  }
+
+  if (sub === "tail") {
+    const channel = rest[1] || undefined;
+    let cursor = Number(flags["since"] ?? "0") || 0;
+    const poll = async () => {
+      const res = await runBoardRpc(cfg, flags, "events", { sinceCursor: cursor, channel });
+      if (res.ok && res.data) {
+        const d = res.data as { cursor: number; events: BoardEvent[] };
+        for (const e of d.events) {
+          if (asJson) {
+            process.stdout.write(`${JSON.stringify(e)}\n`);
+          } else {
+            process.stdout.write(`[${e.cursor}] #${e.channel} ${e.type} by ${e.actor}${e.threadId ? ` (${e.threadId})` : ""}\n`);
+          }
+          if (e.cursor > cursor) cursor = e.cursor;
+        }
+      }
+    };
+    await poll();
+    const timer = setInterval(() => void poll(), 1500);
+    process.on("SIGINT", () => {
+      clearInterval(timer);
+      process.exit(0);
+    });
+    await new Promise(() => {});
+    return;
+  }
+
+  if (sub === "sync") {
+    const res = await runBoardRpc(cfg, flags, "sync", {});
+    emit(res, () => process.stdout.write(`✓ ${res.message}\n`));
+    return;
+  }
+
+  process.stderr.write(`Unknown board subcommand "${sub}". Run \`tui-bridge board --help\`.\n`);
+  process.exit(1);
+}

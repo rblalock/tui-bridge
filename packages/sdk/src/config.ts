@@ -4,6 +4,7 @@ import { homedir, hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import { parseToml, type TomlValue } from "./toml.ts";
 import type {
+  BoardBackendKind,
   BridgeConfig,
   CustomThemeConfig,
   PluginPlacementConfig,
@@ -119,7 +120,7 @@ export function loadConfig(explicitPath?: string): BridgeConfig {
     usage: "usage-aggregator",
   };
 
-  const reservedTopLevel = new Set(["daemon", "mcp", "plugins", "ui", "tabs", "theme", "themes"]);
+  const reservedTopLevel = new Set(["daemon", "mcp", "plugins", "ui", "tabs", "theme", "themes", "board"]);
 
   const extractPlacement = (pluginId: string, tbl: Record<string, unknown>) => {
     const p: PluginPlacementConfig = { ...(placement[pluginId] || {}) };
@@ -274,6 +275,31 @@ export function loadConfig(explicitPath?: string): BridgeConfig {
     ...asStringArray(pluginsSection["user_dirs"] ?? pluginsSection["userDirs"]),
   ];
 
+  const boardSection = asRecord(primary["board"]);
+  const xorSection = asRecord(pluginConfigs["xor"]);
+  const rawBoardBackend = asString(
+    process.env["TUI_BRIDGE_BOARD_BACKEND"] || boardSection["backend"],
+    "auto",
+  ).toLowerCase();
+  const boardBackend: BoardBackendKind =
+    rawBoardBackend === "sqlite" || rawBoardBackend === "xor" ? rawBoardBackend : "auto";
+  const boardXorApiKey = asString(
+    process.env["XOR_BOARD_KEY"] ||
+      boardSection["xor_api_key"] ||
+      boardSection["api_key"] ||
+      xorSection["api_key"] ||
+      xorSection["token"] ||
+      process.env["XOR_KEY"],
+    "",
+  ).trim();
+  const boardXorBaseUrl = asString(
+    boardSection["xor_base_url"] ||
+      boardSection["base_url"] ||
+      xorSection["base_url"] ||
+      process.env["XOR_BASE_URL"],
+    "https://systemofreason.com",
+  ).trim();
+
   return {
     machineName,
     role,
@@ -317,6 +343,27 @@ export function loadConfig(explicitPath?: string): BridgeConfig {
       tabs,
       placement,
       themes,
+    },
+    board: {
+      enabled: boardSection["enabled"] !== false,
+      backend: boardBackend,
+      dbPath: asString(boardSection["db_path"] ?? boardSection["dbPath"]).trim() || undefined,
+      xorBaseUrl: boardXorBaseUrl,
+      xorApiKey: boardXorApiKey || undefined,
+      xorProject: asString(boardSection["xor_project"] ?? boardSection["xorProject"], "board").trim() || "board",
+      xorDb: asString(boardSection["xor_db"] ?? boardSection["xorDb"], "default").trim() || "default",
+      syncIntervalMs: Math.max(
+        5_000,
+        asNumber(boardSection["sync_interval_ms"] ?? boardSection["syncIntervalMs"], 20_000),
+      ),
+      defaultLeaseSec: Math.max(
+        30,
+        asNumber(boardSection["default_lease_sec"] ?? boardSection["defaultLeaseSec"], 900),
+      ),
+      humanActor: asString(
+        boardSection["human_actor"] ?? boardSection["humanActor"] ?? process.env["USER"],
+        "human",
+      ).trim(),
     },
   };
 }

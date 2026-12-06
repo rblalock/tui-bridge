@@ -22,6 +22,7 @@ import {
   type WorkLane,
 } from "@tui-bridge/sdk";
 import type { LoadedPlugin } from "./loader.ts";
+import { BoardEngine, type SettleAction } from "./board.ts";
 
 const STATUS_RANK: Record<string, number> = {
   blocked: 0,
@@ -62,6 +63,7 @@ export class BridgeStore {
   readonly config: BridgeConfig;
   readonly machineId: string;
   readonly hostname: string;
+  readonly board?: BoardEngine;
   private readonly pluginStates = new Map<string, PluginState>();
   private readonly remoteNodes = new Map<string, { snapshot: NodeSnapshot; online: boolean; lastSeenMs: number }>();
   private readonly prevAgentStatuses = new Map<string, string>();
@@ -94,6 +96,37 @@ export class BridgeStore {
         lastRunMs: 0,
         durationMs: 0,
         result: null,
+      });
+    }
+
+    if (config.role !== "spoke" && config.board?.enabled !== false) {
+      this.board = new BoardEngine({
+        config: config.board,
+        onChange: (ev) => {
+          if (ev) {
+            this.pushEvent(
+              this.hostname,
+              ev.type === "task.held" || ev.type === "task.failed" ? "high" : "normal",
+              `board.${ev.type}`,
+              `[#${ev.channel}] ${ev.type} by ${ev.actor}`,
+            );
+          }
+          this.emitChange();
+        },
+        onScheduleFired: (sch, ch) => {
+          this.pushEvent(
+            this.hostname,
+            "high",
+            "board.schedule.fired",
+            `[#${sch.channel}] Follow-up due: ${sch.prompt.slice(0, 80)}`,
+          );
+          if (ch?.autoDispatch && sch.wakeTarget) {
+            void this.runAction("agents-rex", "send", {
+              target: sch.wakeTarget,
+              text: `[Board #${sch.channel} ${sch.threadId}] Scheduled follow-up: ${sch.prompt}`,
+            });
+          }
+        },
       });
     }
   }
@@ -155,6 +188,9 @@ export class BridgeStore {
 
   async start(): Promise<void> {
     const initJobs: Promise<void>[] = [];
+    if (this.board) {
+      initJobs.push(this.board.start());
+    }
     for (const [id, st] of this.pluginStates) {
       if (!st.enabled) continue;
       // Spoke nodes skip account-scoped plugins if connected to a hub? No—run them if configured locally,
@@ -166,6 +202,7 @@ export class BridgeStore {
   }
 
   stop(): void {
+    this.board?.stop();
     for (const st of this.pluginStates.values()) {
       if (st.timer) {
         clearInterval(st.timer);
@@ -477,6 +514,10 @@ export class BridgeStore {
       }
     }
 
+    if (this.board) {
+      attention.push(...this.board.getAttentionItems(this.hostname));
+    }
+
     const mergedUsage = mergeUsageSnapshots(local.usage, remoteUsages);
 
     agents.sort(
@@ -510,6 +551,7 @@ export class BridgeStore {
       attention,
       events: [...this.events],
       plugins: local.plugins,
+      board: this.board?.getSnapshot(),
     };
   }
 
@@ -531,6 +573,10 @@ export class BridgeStore {
       return this.remoteDispatcher(targetHost, pluginId, actionId, args);
     }
 
+    if (pluginId === "board") {
+      return this.runBoardAction(actionId, args);
+    }
+
     const st = this.pluginStates.get(pluginId);
     if (!st) return { ok: false, message: `Unknown plugin "${pluginId}"` };
     const action = st.loaded.manifest.actions?.[actionId];
@@ -545,6 +591,233 @@ export class BridgeStore {
         }
       }
       return result;
+    } catch (err) {
+      return { ok: false, message: err instanceof Error ? err.message : String(err) };
+    }
+  }
+
+  private async runBoardAction(actionId: string, args: Record<string, unknown>): Promise<PluginActionResult> {
+    if (!this.board) {
+      return { ok: false, message: "Coordination Board is disabled on this node" };
+    }
+    const actor = String(args["actor"] || this.board.config.humanActor || "human");
+    const str = (k: string, fb = "") => (typeof args[k] === "string" ? String(args[k]) : fb);
+    const rec = (k: string) =>
+      args[k] && typeof args[k] === "object" && !Array.isArray(args[k])
+        ? (args[k] as Record<string, string>)
+        : undefined;
+
+    try {
+      switch (actionId) {
+        case "channels": {
+          return { ok: true, message: "Board channels", data: { channels: this.board.listChannels() } };
+        }
+        case "ensure_channel": {
+          const ch = this.board.ensureChannel(str("channel", "general"), {
+            description: typeof args["description"] === "string" ? args["description"] : undefined,
+            mode:
+              args["mode"] === "queue" || args["mode"] === "lounge" || args["mode"] === "log"
+                ? args["mode"]
+                : undefined,
+            autoDispatch: typeof args["autoDispatch"] === "boolean" ? args["autoDispatch"] : undefined,
+            actor,
+          });
+          return { ok: true, message: `Channel #${ch.name} ready`, data: { channel: ch } };
+        }
+        case "list_threads": {
+          const threads = this.board.listThreads({
+            channel: str("channel") || undefined,
+            kind:
+              args["kind"] === "task" || args["kind"] === "proposal" || args["kind"] === "discussion"
+                ? args["kind"]
+                : undefined,
+            status: typeof args["status"] === "string" ? (args["status"] as never) : undefined,
+            label: rec("labels"),
+            limit: typeof args["limit"] === "number" ? args["limit"] : 50,
+          });
+          return {
+            ok: true,
+            message: `${threads.length} threads`,
+            data: { cursor: this.board.getLatestCursor(), threads },
+          };
+        }
+        case "read_thread": {
+          const threadId = str("threadId");
+          const full = this.board.getThread(threadId);
+          if (!full) return { ok: false, message: `Thread ${threadId} not found` };
+          const { thread, messages } = full;
+          const formattedBody = messages
+            .map((m) => {
+              const ts = new Date(m.createdAt).toLocaleTimeString("en-US", { hour: "2-digit", minute: "2-digit" });
+              return `[${ts}] ${m.author}${m.noSync ? " (internal)" : ""}:\n${m.body}`;
+            })
+            .join("\n\n────────────────────────────────────────\n\n");
+          const leaseTxt =
+            thread.status === "claimed" && thread.leaseUntilMs
+              ? ` · lease ${Math.max(0, Math.round((thread.leaseUntilMs - Date.now()) / 60_000))}m`
+              : "";
+          return {
+            ok: true,
+            message: `Loaded thread ${thread.id}`,
+            data: {
+              thread,
+              messages,
+              cursor: this.board.getLatestCursor(),
+              subtitle: `#${thread.channel} · ${thread.kind} · ${thread.status.toUpperCase()}${thread.claimedBy ? ` by ${thread.claimedBy}` : ""}${leaseTxt}`,
+              body: formattedBody || "(No messages yet)",
+              copyText: formattedBody,
+              url: thread.externalRef,
+            },
+          };
+        }
+        case "events": {
+          const sinceCursor = typeof args["sinceCursor"] === "number" ? args["sinceCursor"] : 0;
+          const events = this.board.readEvents({
+            sinceCursor,
+            channel: str("channel") || undefined,
+            limit: typeof args["limit"] === "number" ? args["limit"] : 50,
+          });
+          return {
+            ok: true,
+            message: `${events.length} events`,
+            data: { cursor: this.board.getLatestCursor(), events },
+          };
+        }
+        case "post": {
+          const channel = str("channel", "lounge");
+          const title = str("title") || str("body").split("\n")[0]?.slice(0, 80) || "Untitled";
+          const body = str("body") || title;
+          const kind =
+            args["kind"] === "task" || args["kind"] === "proposal" || args["kind"] === "discussion"
+              ? args["kind"]
+              : "discussion";
+          const created = this.board.createThread({
+            channel,
+            title,
+            body,
+            kind,
+            author: actor,
+            assignee: str("assignee"),
+            priority: typeof args["priority"] === "number" ? args["priority"] : 50,
+            labels: rec("labels"),
+            dependsOn: Array.isArray(args["dependsOn"]) ? args["dependsOn"].map(String) : undefined,
+            externalRef: str("externalRef"),
+          });
+          return {
+            ok: true,
+            message: `Posted ${created.thread.kind} ${created.thread.id} in #${created.thread.channel}`,
+            data: { thread: created.thread, message: created.message, cursor: created.event.cursor },
+          };
+        }
+        case "reply": {
+          const res = this.board.reply(str("threadId"), {
+            author: actor,
+            body: str("body"),
+            noSync: Boolean(args["noSync"]),
+          });
+          if (!res.ok) return { ok: false, message: res.error || "Reply failed" };
+          return {
+            ok: true,
+            message: `Replied to ${str("threadId")}`,
+            data: { message: res.message, cursor: res.event?.cursor },
+          };
+        }
+        case "claim": {
+          const res = this.board.claimTask({
+            threadId: str("threadId") || undefined,
+            channel: str("channel") || undefined,
+            labels: rec("labels"),
+            actor,
+            leaseSec: typeof args["leaseSec"] === "number" ? args["leaseSec"] : undefined,
+          });
+          if (!res.ok) {
+            return {
+              ok: false,
+              message:
+                res.reason === "task_claimed"
+                  ? `Already claimed by ${res.claimedBy}`
+                  : res.reason === "nothing_ready"
+                    ? "No ready tasks match filter"
+                    : `Claim failed (${res.reason})`,
+              data: { reason: res.reason, claimedBy: res.claimedBy },
+            };
+          }
+          return {
+            ok: true,
+            message: `Claimed ${res.thread!.id} (${res.thread!.title})`,
+            data: { thread: res.thread },
+          };
+        }
+        case "renew": {
+          const res = this.board.renewLease(
+            str("threadId"),
+            actor,
+            typeof args["leaseSec"] === "number" ? args["leaseSec"] : undefined,
+          );
+          return res.ok
+            ? { ok: true, message: `Lease renewed for ${str("threadId")}`, data: { leaseUntilMs: res.leaseUntilMs } }
+            : { ok: false, message: res.error || "Renew failed" };
+        }
+        case "complete":
+        case "fail":
+        case "release":
+        case "hold":
+        case "cancel":
+        case "reopen": {
+          const res = this.board.settleTask(str("threadId"), {
+            action: actionId as SettleAction,
+            actor,
+            summary: str("summary") || str("reason") || str("body"),
+          });
+          return res.ok
+            ? { ok: true, message: `Task ${str("threadId")} → ${res.thread!.status}`, data: { thread: res.thread } }
+            : { ok: false, message: res.error || "Settle failed" };
+        }
+        case "approve": {
+          const res = this.board.approveProposal(str("threadId"), {
+            actor,
+            targetChannel: str("targetChannel") || undefined,
+            assignee: typeof args["assignee"] === "string" ? args["assignee"] : undefined,
+            priority: typeof args["priority"] === "number" ? args["priority"] : undefined,
+          });
+          return res.ok
+            ? { ok: true, message: `Approved proposal ${str("threadId")} → ready task`, data: { thread: res.thread } }
+            : { ok: false, message: res.error || "Approve failed" };
+        }
+        case "labels": {
+          const res = this.board.updateLabels(str("threadId"), {
+            set: rec("set"),
+            unset: Array.isArray(args["unset"]) ? args["unset"].map(String) : undefined,
+            actor,
+          });
+          return res.ok
+            ? { ok: true, message: `Updated labels on ${str("threadId")}`, data: { labels: res.labels } }
+            : { ok: false, message: res.error || "Labels update failed" };
+        }
+        case "schedule": {
+          const res = this.board.scheduleFollowUp({
+            threadId: str("threadId"),
+            actor,
+            prompt: str("prompt"),
+            wakeTarget: str("wakeTarget"),
+            inSec: typeof args["inSec"] === "number" ? args["inSec"] : undefined,
+            runAtMs: typeof args["runAtMs"] === "number" ? args["runAtMs"] : undefined,
+          });
+          return res.ok
+            ? { ok: true, message: `Scheduled follow-up ${res.schedule!.id}`, data: { schedule: res.schedule } }
+            : { ok: false, message: res.error || "Schedule failed" };
+        }
+        case "sync": {
+          const res = await this.board.syncFromXor();
+          return {
+            ok: !res.error,
+            message: res.error ? `XOR sync error: ${res.error}` : `Synced ${res.merged} remote thread(s) from XOR`,
+            data: res,
+          };
+        }
+        default:
+          return { ok: false, message: `Unknown board action "${actionId}"` };
+      }
     } catch (err) {
       return { ok: false, message: err instanceof Error ? err.message : String(err) };
     }

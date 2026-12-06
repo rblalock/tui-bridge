@@ -99,7 +99,7 @@ flowchart LR
   end
 
   subgraph Hub["Always-On Hub (dev-box · 127.0.0.1:7742)"]
-    D["tui-bridge daemon\nScheduler · Unified State Store\nMulti-Host Usage Merge · Action Router"]
+    D["tui-bridge daemon\nScheduler · Unified State Store\nCoordination Board (SQLite / XOR)\nMulti-Host Usage Merge · Action Router"]
   end
 
   subgraph Surfaces["Live Control Planes"]

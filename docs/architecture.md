@@ -89,7 +89,8 @@ Every frame in `packages/tui/src/app.ts` executes in **two clean passes**, drive
 ### Responsive Breakpoints (`layout.ts`) & Custom Tabs (`tabs.ts`)
 - **4 Tiers:** `compact` (`<80` cols) → 1 col · `standard` (`80–129`) → 2 cols · `wide` (`130–199`) → 3 cols · `ultrawide` (`200+`) → 4+ cols.
 - **Tab Resolution (`resolveTabs` & `collectTabWidgets` in `tabs.ts`):**
-  - Default tabs: `CMD`, `WORK`, `DESK`, `PLUGINS`.
+  - Default tabs: `CMD`, `BOARD` (auto-inserted when `[board]` is enabled), `WORK`, `DESK`, `PLUGINS`.
+  - **Shared Coordination Board (`packages/daemon/src/board.ts`):** Built-in 5-table SQLite engine (`board_channels`, `board_threads`, `board_messages`, `board_events`, `board_schedules`) supporting atomic task claim leases, DAG dependency unblocking, `#lounge` agent proposals, scheduled follow-ups, MCP tools (`board_*`) + SSE resource push (`tui-bridge://board/events`), and `tui-bridge board` CLI. Runs locally on Node 24+ `node:sqlite` or syncs bidirectionally with XOR SQLite (`board/default`) via adaptive cursor polling so cloud/mobile agents and local Rex/T3 agents share one board.
   - Multi-host `DESK` groups host sections into scrollable **vertical host lanes** (1 column per machine in canonical order, with content-aware card heights and `[/]` / `h`/`l` / trackpad / footer `◀ ▶` horizontal scrolling).
   - Optional `[[tabs]]` in `config.toml` can add custom pages, override/hide defaults, or replace the tab bar (`replace_default_tabs = true`).
   - Per-plugin `tab = "<id>"`, `priority`, and `hidden` overrides inside `[<plugin-id>]` (or `[plugins.placement.<id>]`) move/reorder widgets across any tab and auto-create undeclared custom tabs. `CustomWidget.defaultTab` (e.g. `weather`, `xor`, `vercel`, `posthog`) also auto-creates tabs on connected spokes without duplicating config.

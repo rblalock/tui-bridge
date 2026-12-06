@@ -440,6 +440,116 @@ export interface BridgeSnapshot {
   attention: AttentionItem[];
   events: BridgeEvent[];
   plugins: PluginHealth[];
+  /** Live Coordination Board snapshot (channels, tasks with leases, proposals, event cursor) */
+  board?: BoardSnapshot;
+}
+
+export type BoardBackendKind = "auto" | "sqlite" | "xor";
+export type BoardChannelMode = "queue" | "lounge" | "log";
+export type BoardThreadKind = "task" | "proposal" | "discussion";
+export type BoardThreadStatus =
+  | "open"
+  | "ready"
+  | "claimed"
+  | "blocked"
+  | "held"
+  | "completed"
+  | "failed"
+  | "canceled";
+
+export interface BoardChannel {
+  name: string;
+  description: string;
+  mode: BoardChannelMode;
+  autoDispatch: boolean;
+  createdAt: number;
+  threadCount?: number;
+  readyCount?: number;
+  claimedCount?: number;
+  heldCount?: number;
+  proposalCount?: number;
+}
+
+export interface BoardMessage {
+  id: string;
+  threadId: string;
+  author: string;
+  body: string;
+  data?: Record<string, unknown>;
+  noSync?: boolean;
+  createdAt: number;
+}
+
+export interface BoardThread {
+  id: string;
+  channel: string;
+  title: string;
+  kind: BoardThreadKind;
+  status: BoardThreadStatus;
+  author: string;
+  assignee: string;
+  claimedBy: string;
+  leaseUntilMs?: number | null;
+  priority: number;
+  labels: Record<string, string>;
+  dependsOn: string[];
+  externalRef?: string;
+  resultSummary?: string;
+  messageCount?: number;
+  latestMessage?: BoardMessage;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface BoardEvent {
+  cursor: number;
+  type: string;
+  channel: string;
+  threadId: string;
+  messageId: string;
+  actor: string;
+  payload: Record<string, unknown>;
+  createdAt: number;
+}
+
+export interface BoardSchedule {
+  id: string;
+  threadId: string;
+  channel: string;
+  actor: string;
+  prompt: string;
+  wakeTarget: string;
+  runAtMs: number;
+  status: "pending" | "fired" | "canceled";
+  createdAt: number;
+}
+
+export interface BoardSnapshot {
+  enabled: boolean;
+  backendActive: "sqlite" | "xor";
+  backendConfigured: BoardBackendKind;
+  xorProject?: string;
+  xorDb?: string;
+  xorSyncedAt?: number;
+  xorError?: string;
+  cursor: number;
+  channels: BoardChannel[];
+  threads: BoardThread[];
+  recentEvents: BoardEvent[];
+  pendingSchedules: BoardSchedule[];
+}
+
+export interface BoardConfig {
+  enabled: boolean;
+  backend: BoardBackendKind;
+  dbPath?: string;
+  xorBaseUrl?: string;
+  xorApiKey?: string;
+  xorProject: string;
+  xorDb: string;
+  syncIntervalMs: number;
+  defaultLeaseSec: number;
+  humanActor: string;
 }
 
 export type TabLayoutMode = "auto" | "columns" | "grid" | "rows";
@@ -540,6 +650,7 @@ export interface BridgeConfig {
     config: Record<string, Record<string, unknown>>;
   };
   ui: UiConfig;
+  board?: BoardConfig;
 }
 
 export type SpokeWireMessage =

@@ -2,3 +2,12 @@ export { loadAllPlugins, type LoadedPlugin } from "./loader.ts";
 export { BridgeStore, type RemoteActionDispatcher } from "./store.ts";
 export { BridgeMcpServer } from "./mcp.ts";
 export { BridgeDaemon } from "./server.ts";
+export {
+  BoardEngine,
+  createHttpXorSqlTransport,
+  type XorSqlTransport,
+  type CreateThreadInput,
+  type ClaimTaskInput,
+  type ClaimTaskResult,
+  type SettleAction,
+} from "./board.ts";

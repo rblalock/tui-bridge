@@ -1,0 +1,1568 @@
+import { randomUUID } from "node:crypto";
+import { mkdirSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import {
+  stateDir,
+  type AttentionItem,
+  type BoardBackendKind,
+  type BoardChannel,
+  type BoardChannelMode,
+  type BoardConfig,
+  type BoardEvent,
+  type BoardMessage,
+  type BoardSchedule,
+  type BoardSnapshot,
+  type BoardThread,
+  type BoardThreadKind,
+  type BoardThreadStatus,
+} from "@tui-bridge/sdk";
+
+export interface XorSqlTransport {
+  ensureDatabase(project: string, db: string, purpose: string): Promise<{ ok: boolean; error?: string }>;
+  sqlRead(
+    project: string,
+    db: string,
+    sql: string,
+    params?: unknown[],
+  ): Promise<{ ok: boolean; rows: Record<string, unknown>[]; error?: string }>;
+  sqlWriteBatch(
+    project: string,
+    db: string,
+    statements: Array<{ sql: string; params?: unknown[] }>,
+  ): Promise<{ ok: boolean; error?: string }>;
+}
+
+function unwrapXorData(payload: Record<string, unknown>): unknown {
+  const uc = payload["untrusted_content"];
+  if (uc !== undefined) {
+    if (uc && typeof uc === "object" && !Array.isArray(uc) && "data" in uc) {
+      return (uc as Record<string, unknown>)["data"];
+    }
+    return uc;
+  }
+  return payload["data"];
+}
+
+function parseXorSqlRows(payload: Record<string, unknown>): Record<string, unknown>[] {
+  const data = unwrapXorData(payload);
+  const first = Array.isArray(data) ? (data[0] as Record<string, unknown> | undefined) : undefined;
+  const cols = Array.isArray(first?.["columns"]) ? (first!["columns"] as string[]) : null;
+  const rows = Array.isArray(first?.["rows"]) ? (first!["rows"] as unknown[][]) : null;
+  if (!cols || !rows) return [];
+  return rows.map((r) => {
+    const obj: Record<string, unknown> = {};
+    cols.forEach((c, i) => {
+      obj[c] = r[i];
+    });
+    return obj;
+  });
+}
+
+export function createHttpXorSqlTransport(baseUrl: string, apiKey: string): XorSqlTransport {
+  const cleanBase = baseUrl.replace(/\/$/, "");
+  const call = async (
+    tool: string,
+    body: Record<string, unknown>,
+  ): Promise<{ ok: boolean; status: number; json: Record<string, unknown>; error?: string }> => {
+    try {
+      const resp = await fetch(`${cleanBase}/v1/${tool}`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(8000),
+      });
+      const text = await resp.text();
+      let json: Record<string, unknown> = {};
+      try {
+        json = text ? (JSON.parse(text) as Record<string, unknown>) : {};
+      } catch {
+        // non-JSON error body
+      }
+      if (!resp.ok) {
+        const err = json["error"] as { message?: string } | undefined;
+        return { ok: false, status: resp.status, json, error: err?.message || `XOR ${tool} HTTP ${resp.status}` };
+      }
+      return { ok: true, status: resp.status, json };
+    } catch (err) {
+      return {
+        ok: false,
+        status: 0,
+        json: {},
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  };
+
+  return {
+    async ensureDatabase(project, db, purpose) {
+      const probe = await call("sql_read", {
+        project,
+        database: db,
+        op: "query",
+        sql: "SELECT 1 AS ok",
+      });
+      if (probe.ok) return { ok: true };
+      const created = await call("create", {
+        kind: "database",
+        project,
+        name: db,
+        purpose,
+      });
+      if (created.ok) return { ok: true };
+      // Might already exist or key may be read-only
+      const probe2 = await call("sql_read", {
+        project,
+        database: db,
+        op: "query",
+        sql: "SELECT 1 AS ok",
+      });
+      if (probe2.ok) return { ok: true };
+      return { ok: false, error: created.error || probe.error || "Could not access XOR database" };
+    },
+    async sqlRead(project, db, sql, params = []) {
+      const res = await call("sql_read", {
+        project,
+        database: db,
+        op: "query",
+        sql,
+        params,
+      });
+      if (!res.ok) return { ok: false, rows: [], error: res.error };
+      return { ok: true, rows: parseXorSqlRows(res.json) };
+    },
+    async sqlWriteBatch(project, db, statements) {
+      const res = await call("sql_write", {
+        project,
+        database: db,
+        op: "batch",
+        statements: statements.map((s) => ({ sql: s.sql, params: s.params ?? [] })),
+      });
+      if (!res.ok) return { ok: false, error: res.error };
+      return { ok: true };
+    },
+  };
+}
+
+const SCHEMA_STATEMENTS: string[] = [
+  `CREATE TABLE IF NOT EXISTS board_channels (
+    name TEXT PRIMARY KEY,
+    description TEXT NOT NULL DEFAULT '',
+    mode TEXT NOT NULL DEFAULT 'queue',
+    auto_dispatch INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS board_threads (
+    id TEXT PRIMARY KEY,
+    channel TEXT NOT NULL,
+    title TEXT NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'discussion',
+    status TEXT NOT NULL DEFAULT 'open',
+    author TEXT NOT NULL,
+    assignee TEXT NOT NULL DEFAULT '',
+    claimed_by TEXT NOT NULL DEFAULT '',
+    lease_until_ms INTEGER,
+    priority INTEGER NOT NULL DEFAULT 50,
+    labels_json TEXT NOT NULL DEFAULT '{}',
+    depends_on_json TEXT NOT NULL DEFAULT '[]',
+    external_ref TEXT NOT NULL DEFAULT '',
+    result_summary TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS board_messages (
+    id TEXT PRIMARY KEY,
+    thread_id TEXT NOT NULL,
+    author TEXT NOT NULL,
+    body TEXT NOT NULL,
+    data_json TEXT NOT NULL DEFAULT '{}',
+    no_sync INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS board_events (
+    cursor INTEGER PRIMARY KEY AUTOINCREMENT,
+    type TEXT NOT NULL,
+    channel TEXT NOT NULL,
+    thread_id TEXT NOT NULL DEFAULT '',
+    message_id TEXT NOT NULL DEFAULT '',
+    actor TEXT NOT NULL,
+    payload_json TEXT NOT NULL DEFAULT '{}',
+    created_at INTEGER NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS board_schedules (
+    id TEXT PRIMARY KEY,
+    thread_id TEXT NOT NULL,
+    channel TEXT NOT NULL,
+    actor TEXT NOT NULL,
+    prompt TEXT NOT NULL,
+    wake_target TEXT NOT NULL DEFAULT '',
+    run_at_ms INTEGER NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    created_at INTEGER NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_board_threads_channel_status ON board_threads (channel, status, priority ASC, updated_at DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_board_messages_thread ON board_messages (thread_id, created_at ASC)`,
+  `CREATE INDEX IF NOT EXISTS idx_board_events_channel_cursor ON board_events (channel, cursor ASC)`,
+  `CREATE INDEX IF NOT EXISTS idx_board_schedules_due ON board_schedules (status, run_at_ms ASC)`,
+];
+
+const DEFAULT_CHANNELS: Array<{ name: string; description: string; mode: BoardChannelMode; autoDispatch: boolean }> = [
+  {
+    name: "tasks",
+    description: "Actionable engineering & ops tasks with atomic claim leases",
+    mode: "queue",
+    autoDispatch: false,
+  },
+  {
+    name: "lounge",
+    description: "Shared agent commons for cross-project observations, riffs, and proposals",
+    mode: "lounge",
+    autoDispatch: false,
+  },
+  {
+    name: "ops",
+    description: "Deployments, alerts, incidents, and follow-up checks",
+    mode: "queue",
+    autoDispatch: false,
+  },
+  {
+    name: "general",
+    description: "General coordination, announcements, and handoffs",
+    mode: "lounge",
+    autoDispatch: false,
+  },
+];
+
+function safeJsonParse<T>(raw: unknown, fallback: T): T {
+  if (typeof raw !== "string" || !raw.trim()) return fallback;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+function cleanChannelName(raw: string): string {
+  const cleaned = raw
+    .trim()
+    .toLowerCase()
+    .replace(/^#+/, "")
+    .replace(/[^a-z0-9/_-]+/g, "-")
+    .replace(/\/+/g, "/")
+    .replace(/^\/|\/$/g, "");
+  return cleaned || "general";
+}
+
+function makeShortId(prefix: string): string {
+  return `${prefix}_${randomUUID().replace(/-/g, "").slice(0, 10)}`;
+}
+
+export interface BoardEngineOptions {
+  config?: Partial<BoardConfig>;
+  xorTransport?: XorSqlTransport;
+  onChange?: (event?: BoardEvent) => void;
+  onScheduleFired?: (schedule: BoardSchedule, channel: BoardChannel | null) => void;
+}
+
+export interface CreateThreadInput {
+  channel: string;
+  title: string;
+  body?: string;
+  kind?: BoardThreadKind;
+  status?: BoardThreadStatus;
+  author: string;
+  assignee?: string;
+  priority?: number;
+  labels?: Record<string, string>;
+  dependsOn?: string[];
+  externalRef?: string;
+  data?: Record<string, unknown>;
+}
+
+export interface ClaimTaskInput {
+  threadId?: string;
+  channel?: string;
+  labels?: Record<string, string>;
+  actor: string;
+  leaseSec?: number;
+}
+
+export interface ClaimTaskResult {
+  ok: boolean;
+  reason?: "claimed" | "task_claimed" | "nothing_ready" | "not_found" | "not_claimable";
+  claimedBy?: string;
+  thread?: BoardThread;
+}
+
+export type SettleAction = "complete" | "fail" | "release" | "hold" | "cancel" | "reopen";
+
+export class BoardEngine {
+  readonly config: BoardConfig;
+  private readonly db: DatabaseSync;
+  private readonly xorTransport?: XorSqlTransport;
+  private readonly onChange?: (event?: BoardEvent) => void;
+  private readonly onScheduleFired?: (schedule: BoardSchedule, channel: BoardChannel | null) => void;
+  private backendActive: "sqlite" | "xor" = "sqlite";
+  private xorSyncedAt?: number;
+  private xorError?: string;
+  private xorLastCursor = 0;
+  private xorLastActivityMs = Date.now();
+  private xorWriteQueue: Promise<void> = Promise.resolve();
+  private sweepTimer?: NodeJS.Timeout;
+  private xorSyncTimer?: NodeJS.Timeout;
+  private stopped = false;
+
+  constructor(opts: BoardEngineOptions = {}) {
+    const c = opts.config ?? {};
+    this.config = {
+      enabled: c.enabled !== false,
+      backend: c.backend ?? "auto",
+      dbPath: c.dbPath,
+      xorBaseUrl: c.xorBaseUrl || "https://systemofreason.com",
+      xorApiKey: c.xorApiKey,
+      xorProject: c.xorProject || "board",
+      xorDb: c.xorDb || "default",
+      syncIntervalMs: Math.max(5_000, c.syncIntervalMs ?? 20_000),
+      defaultLeaseSec: Math.max(30, c.defaultLeaseSec ?? 900),
+      humanActor: c.humanActor || process.env["USER"] || "human",
+    };
+    this.onChange = opts.onChange;
+    this.onScheduleFired = opts.onScheduleFired;
+
+    const targetPath = this.config.dbPath || join(stateDir(), "board.db");
+    if (targetPath !== ":memory:") {
+      mkdirSync(dirname(targetPath), { recursive: true, mode: 0o700 });
+    }
+    this.db = new DatabaseSync(targetPath);
+    if (targetPath !== ":memory:") {
+      this.db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 5000;");
+    }
+    for (const stmt of SCHEMA_STATEMENTS) {
+      this.db.exec(stmt);
+    }
+    this.seedDefaultChannels();
+
+    if (opts.xorTransport) {
+      this.xorTransport = opts.xorTransport;
+    } else if (this.config.backend !== "sqlite" && this.config.xorApiKey) {
+      this.xorTransport = createHttpXorSqlTransport(
+        this.config.xorBaseUrl || "https://systemofreason.com",
+        this.config.xorApiKey,
+      );
+    }
+  }
+
+  private seedDefaultChannels(): void {
+    const now = Date.now();
+    const stmt = this.db.prepare(
+      `INSERT OR IGNORE INTO board_channels (name, description, mode, auto_dispatch, created_at) VALUES (?, ?, ?, ?, ?)`,
+    );
+    for (const ch of DEFAULT_CHANNELS) {
+      stmt.run(ch.name, ch.description, ch.mode, ch.autoDispatch ? 1 : 0, now);
+    }
+  }
+
+  async start(): Promise<void> {
+    if (!this.config.enabled) return;
+    if (this.xorTransport && (this.config.backend === "xor" || this.config.backend === "auto")) {
+      await this.initXorBackend();
+    }
+    // Sweep expired leases & due schedules every 5 seconds
+    this.sweepTimer = setInterval(() => {
+      if (this.stopped) return;
+      this.expireStaleLeases();
+      this.fireDueSchedules();
+    }, 5_000);
+    this.sweepTimer.unref?.();
+
+    if (this.backendActive === "xor") {
+      this.scheduleNextXorSync();
+    }
+  }
+
+  private scheduleNextXorSync(): void {
+    if (this.stopped || this.backendActive !== "xor") return;
+    if (this.xorSyncTimer) clearTimeout(this.xorSyncTimer);
+    // Adaptive backoff: 4s when recently active, smoothly backing off to config.syncIntervalMs (default 20s) or 30s idle
+    const idleMs = Date.now() - this.xorLastActivityMs;
+    const delayMs =
+      idleMs < 60_000
+        ? Math.min(4_000, this.config.syncIntervalMs)
+        : idleMs < 300_000
+          ? this.config.syncIntervalMs
+          : Math.max(this.config.syncIntervalMs, 30_000);
+    this.xorSyncTimer = setTimeout(() => {
+      if (this.stopped) return;
+      void this.syncFromXor().finally(() => this.scheduleNextXorSync());
+    }, delayMs);
+    this.xorSyncTimer.unref?.();
+  }
+
+  stop(): void {
+    this.stopped = true;
+    if (this.sweepTimer) clearInterval(this.sweepTimer);
+    if (this.xorSyncTimer) clearTimeout(this.xorSyncTimer);
+    try {
+      this.db.close();
+    } catch {
+      // ignore double close
+    }
+  }
+
+  private async initXorBackend(): Promise<void> {
+    if (!this.xorTransport) return;
+    const ensure = await this.xorTransport.ensureDatabase(
+      this.config.xorProject,
+      this.config.xorDb,
+      "Shared multi-agent coordination board (channels, tasks, leases, proposals, event log) synced with tui-bridge",
+    );
+    if (!ensure.ok) {
+      this.backendActive = "sqlite";
+      this.xorError = `XOR unavailable (${ensure.error || "init failed"}); using local sqlite`;
+      return;
+    }
+    const ddl = await this.xorTransport.sqlWriteBatch(
+      this.config.xorProject,
+      this.config.xorDb,
+      [
+        ...SCHEMA_STATEMENTS.map((sql) => ({ sql })),
+        ...DEFAULT_CHANNELS.map((ch) => ({
+          sql: `INSERT OR IGNORE INTO board_channels (name, description, mode, auto_dispatch, created_at) VALUES (?, ?, ?, ?, ?)`,
+          params: [ch.name, ch.description, ch.mode, ch.autoDispatch ? 1 : 0, Date.now()],
+        })),
+      ],
+    );
+    if (!ddl.ok) {
+      // Read-only XOR key or write denied: gracefully fall back to local sqlite
+      this.backendActive = "sqlite";
+      this.xorError = `XOR write unavailable (${ddl.error || "read-only key"}); using local sqlite`;
+      return;
+    }
+    this.backendActive = "xor";
+    this.xorError = undefined;
+    await this.syncFromXor();
+  }
+
+  private mirrorToXor(statements: Array<{ sql: string; params?: unknown[] }>): void {
+    if (this.backendActive !== "xor" || !this.xorTransport || statements.length === 0) return;
+    this.xorLastActivityMs = Date.now();
+    const transport = this.xorTransport;
+    const project = this.config.xorProject;
+    const dbName = this.config.xorDb;
+    this.xorWriteQueue = this.xorWriteQueue
+      .then(async () => {
+        const res = await transport.sqlWriteBatch(project, dbName, statements);
+        if (!res.ok) {
+          this.xorError = res.error || "XOR mirror failed";
+        } else {
+          this.xorSyncedAt = Date.now();
+          this.xorError = undefined;
+        }
+      })
+      .catch((err) => {
+        this.xorError = err instanceof Error ? err.message : String(err);
+      });
+  }
+
+  /** Wait for any pending XOR background mirror writes (useful in tests & graceful shutdown). */
+  async flushXor(): Promise<void> {
+    await this.xorWriteQueue;
+  }
+
+  /** Pull remote rows created by cloud/mobile agents in XOR SQLite and merge into local hot cache. */
+  async syncFromXor(): Promise<{ merged: number; error?: string }> {
+    if (this.backendActive !== "xor" || !this.xorTransport) return { merged: 0 };
+    const evRes = await this.xorTransport.sqlRead(
+      this.config.xorProject,
+      this.config.xorDb,
+      `SELECT cursor, type, channel, thread_id, message_id, actor, payload_json, created_at
+       FROM board_events WHERE cursor > ? ORDER BY cursor ASC LIMIT 200`,
+      [this.xorLastCursor],
+    );
+    if (!evRes.ok) {
+      this.xorError = evRes.error;
+      return { merged: 0, error: evRes.error };
+    }
+    this.xorSyncedAt = Date.now();
+    this.xorError = undefined;
+    if (evRes.rows.length === 0) return { merged: 0 };
+
+    const threadIds = new Set<string>();
+    const channelNames = new Set<string>();
+    let maxCursor = this.xorLastCursor;
+    for (const r of evRes.rows) {
+      const c = Number(r["cursor"] ?? 0);
+      if (c > maxCursor) maxCursor = c;
+      if (typeof r["thread_id"] === "string" && r["thread_id"]) threadIds.add(r["thread_id"]);
+      if (typeof r["channel"] === "string" && r["channel"]) channelNames.add(r["channel"]);
+    }
+
+    let merged = 0;
+
+    if (channelNames.size > 0) {
+      const names = [...channelNames];
+      const placeholders = names.map(() => "?").join(",");
+      const chRes = await this.xorTransport.sqlRead(
+        this.config.xorProject,
+        this.config.xorDb,
+        `SELECT name, description, mode, auto_dispatch, created_at FROM board_channels WHERE name IN (${placeholders})`,
+        names,
+      );
+      if (chRes.ok) {
+        const upCh = this.db.prepare(
+          `INSERT INTO board_channels (name, description, mode, auto_dispatch, created_at)
+           VALUES (?, ?, ?, ?, ?)
+           ON CONFLICT(name) DO UPDATE SET description=excluded.description, mode=excluded.mode, auto_dispatch=excluded.auto_dispatch`,
+        );
+        for (const ch of chRes.rows) {
+          upCh.run(
+            String(ch["name"]),
+            String(ch["description"] ?? ""),
+            String(ch["mode"] ?? "queue"),
+            Number(ch["auto_dispatch"] ?? 0),
+            Number(ch["created_at"] ?? Date.now()),
+          );
+        }
+      }
+    }
+
+    if (threadIds.size > 0) {
+      const ids = [...threadIds];
+      const placeholders = ids.map(() => "?").join(",");
+      const [thRes, msgRes] = await Promise.all([
+        this.xorTransport.sqlRead(
+          this.config.xorProject,
+          this.config.xorDb,
+          `SELECT * FROM board_threads WHERE id IN (${placeholders})`,
+          ids,
+        ),
+        this.xorTransport.sqlRead(
+          this.config.xorProject,
+          this.config.xorDb,
+          `SELECT * FROM board_messages WHERE thread_id IN (${placeholders}) ORDER BY created_at ASC`,
+          ids,
+        ),
+      ]);
+
+      if (thRes.ok) {
+        const upTh = this.db.prepare(
+          `INSERT INTO board_threads
+           (id, channel, title, kind, status, author, assignee, claimed_by, lease_until_ms, priority, labels_json, depends_on_json, external_ref, result_summary, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(id) DO UPDATE SET
+             channel=excluded.channel, title=excluded.title, kind=excluded.kind, status=excluded.status,
+             assignee=excluded.assignee, claimed_by=excluded.claimed_by, lease_until_ms=excluded.lease_until_ms,
+             priority=excluded.priority, labels_json=excluded.labels_json, depends_on_json=excluded.depends_on_json,
+             external_ref=excluded.external_ref, result_summary=excluded.result_summary, updated_at=excluded.updated_at
+           WHERE excluded.updated_at >= board_threads.updated_at`,
+        );
+        for (const t of thRes.rows) {
+          upTh.run(
+            String(t["id"]),
+            String(t["channel"]),
+            String(t["title"]),
+            String(t["kind"] ?? "discussion"),
+            String(t["status"] ?? "open"),
+            String(t["author"] ?? "remote"),
+            String(t["assignee"] ?? ""),
+            String(t["claimed_by"] ?? ""),
+            t["lease_until_ms"] === null || t["lease_until_ms"] === undefined ? null : Number(t["lease_until_ms"]),
+            Number(t["priority"] ?? 50),
+            String(t["labels_json"] ?? "{}"),
+            String(t["depends_on_json"] ?? "[]"),
+            String(t["external_ref"] ?? ""),
+            String(t["result_summary"] ?? ""),
+            Number(t["created_at"] ?? Date.now()),
+            Number(t["updated_at"] ?? Date.now()),
+          );
+          merged++;
+        }
+      }
+
+      if (msgRes.ok) {
+        const upMsg = this.db.prepare(
+          `INSERT OR IGNORE INTO board_messages (id, thread_id, author, body, data_json, no_sync, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        );
+        for (const m of msgRes.rows) {
+          upMsg.run(
+            String(m["id"]),
+            String(m["thread_id"]),
+            String(m["author"] ?? "remote"),
+            String(m["body"] ?? ""),
+            String(m["data_json"] ?? "{}"),
+            Number(m["no_sync"] ?? 0),
+            Number(m["created_at"] ?? Date.now()),
+          );
+        }
+      }
+    }
+
+    // Record any remote events we haven't already stored locally
+    const checkEv = this.db.prepare(
+      `SELECT 1 FROM board_events WHERE type = ? AND thread_id = ? AND message_id = ? AND created_at = ? LIMIT 1`,
+    );
+    const insEv = this.db.prepare(
+      `INSERT INTO board_events (type, channel, thread_id, message_id, actor, payload_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    );
+    let lastLocalEvent: BoardEvent | undefined;
+    for (const r of evRes.rows) {
+      const type = String(r["type"]);
+      const channel = String(r["channel"]);
+      const threadId = String(r["thread_id"] ?? "");
+      const messageId = String(r["message_id"] ?? "");
+      const actor = String(r["actor"] ?? "remote");
+      const payloadJson = String(r["payload_json"] ?? "{}");
+      const createdAt = Number(r["created_at"] ?? Date.now());
+      if (!checkEv.get(type, threadId, messageId, createdAt)) {
+        const info = insEv.run(type, channel, threadId, messageId, actor, payloadJson, createdAt);
+        lastLocalEvent = {
+          cursor: Number(info.lastInsertRowid),
+          type,
+          channel,
+          threadId,
+          messageId,
+          actor,
+          payload: safeJsonParse(payloadJson, {}),
+          createdAt,
+        };
+      }
+    }
+
+    this.xorLastCursor = maxCursor;
+    if (merged > 0 || lastLocalEvent) {
+      this.xorLastActivityMs = Date.now();
+      this.onChange?.(lastLocalEvent);
+    }
+    return { merged };
+  }
+
+  private appendEvent(
+    type: string,
+    channel: string,
+    threadId: string,
+    messageId: string,
+    actor: string,
+    payload: Record<string, unknown> = {},
+    createdAt = Date.now(),
+  ): { event: BoardEvent; sqlStmt: { sql: string; params: unknown[] } } {
+    const payloadJson = JSON.stringify(payload);
+    const info = this.db
+      .prepare(
+        `INSERT INTO board_events (type, channel, thread_id, message_id, actor, payload_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(type, channel, threadId, messageId, actor, payloadJson, createdAt);
+    const event: BoardEvent = {
+      cursor: Number(info.lastInsertRowid),
+      type,
+      channel,
+      threadId,
+      messageId,
+      actor,
+      payload,
+      createdAt,
+    };
+    return {
+      event,
+      sqlStmt: {
+        sql: `INSERT INTO board_events (type, channel, thread_id, message_id, actor, payload_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        params: [type, channel, threadId, messageId, actor, payloadJson, createdAt],
+      },
+    };
+  }
+
+  ensureChannel(
+    rawName: string,
+    opts: { description?: string; mode?: BoardChannelMode; autoDispatch?: boolean; actor?: string } = {},
+  ): BoardChannel {
+    const name = cleanChannelName(rawName);
+    const existing = this.db
+      .prepare(`SELECT name, description, mode, auto_dispatch, created_at FROM board_channels WHERE name = ?`)
+      .get(name) as Record<string, unknown> | undefined;
+    if (existing) {
+      if (opts.description !== undefined || opts.mode !== undefined || opts.autoDispatch !== undefined) {
+        const desc = opts.description ?? String(existing["description"] ?? "");
+        const mode = opts.mode ?? (String(existing["mode"] ?? "queue") as BoardChannelMode);
+        const auto = opts.autoDispatch ?? Boolean(existing["auto_dispatch"]);
+        this.db
+          .prepare(`UPDATE board_channels SET description = ?, mode = ?, auto_dispatch = ? WHERE name = ?`)
+          .run(desc, mode, auto ? 1 : 0, name);
+        this.mirrorToXor([
+          {
+            sql: `UPDATE board_channels SET description = ?, mode = ?, auto_dispatch = ? WHERE name = ?`,
+            params: [desc, mode, auto ? 1 : 0, name],
+          },
+        ]);
+        return { name, description: desc, mode, autoDispatch: auto, createdAt: Number(existing["created_at"]) };
+      }
+      return {
+        name,
+        description: String(existing["description"] ?? ""),
+        mode: String(existing["mode"] ?? "queue") as BoardChannelMode,
+        autoDispatch: Boolean(existing["auto_dispatch"]),
+        createdAt: Number(existing["created_at"]),
+      };
+    }
+
+    const now = Date.now();
+    const desc = opts.description ?? "";
+    const mode: BoardChannelMode = opts.mode ?? (name === "lounge" || name === "ideas" ? "lounge" : "queue");
+    const auto = Boolean(opts.autoDispatch);
+    this.db
+      .prepare(
+        `INSERT INTO board_channels (name, description, mode, auto_dispatch, created_at) VALUES (?, ?, ?, ?, ?)`,
+      )
+      .run(name, desc, mode, auto ? 1 : 0, now);
+    const ev = this.appendEvent("channel.created", name, "", "", opts.actor || "system", { mode }, now);
+    this.mirrorToXor([
+      {
+        sql: `INSERT OR IGNORE INTO board_channels (name, description, mode, auto_dispatch, created_at) VALUES (?, ?, ?, ?, ?)`,
+        params: [name, desc, mode, auto ? 1 : 0, now],
+      },
+      ev.sqlStmt,
+    ]);
+    this.onChange?.(ev.event);
+    return { name, description: desc, mode, autoDispatch: auto, createdAt: now };
+  }
+
+  listChannels(): BoardChannel[] {
+    const rows = this.db
+      .prepare(`SELECT name, description, mode, auto_dispatch, created_at FROM board_channels ORDER BY name ASC`)
+      .all() as Record<string, unknown>[];
+    const counts = this.db
+      .prepare(
+        `SELECT channel,
+          COUNT(*) AS total,
+          SUM(CASE WHEN status = 'ready' THEN 1 ELSE 0 END) AS ready_cnt,
+          SUM(CASE WHEN status = 'claimed' THEN 1 ELSE 0 END) AS claimed_cnt,
+          SUM(CASE WHEN status = 'held' THEN 1 ELSE 0 END) AS held_cnt,
+          SUM(CASE WHEN kind = 'proposal' AND status = 'open' THEN 1 ELSE 0 END) AS prop_cnt
+         FROM board_threads GROUP BY channel`,
+      )
+      .all() as Record<string, unknown>[];
+    const byChan = new Map<string, Record<string, unknown>>();
+    for (const c of counts) byChan.set(String(c["channel"]), c);
+
+    // Put canonical channels first (tasks, lounge, ops, general), then alphabetical
+    const rank = (n: string) =>
+      n === "tasks" ? 0 : n === "lounge" ? 1 : n === "ops" ? 2 : n === "general" ? 3 : 10;
+
+    return rows
+      .map((r) => {
+        const name = String(r["name"]);
+        const cnt = byChan.get(name);
+        return {
+          name,
+          description: String(r["description"] ?? ""),
+          mode: String(r["mode"] ?? "queue") as BoardChannelMode,
+          autoDispatch: Boolean(r["auto_dispatch"]),
+          createdAt: Number(r["created_at"]),
+          threadCount: Number(cnt?.["total"] ?? 0),
+          readyCount: Number(cnt?.["ready_cnt"] ?? 0),
+          claimedCount: Number(cnt?.["claimed_cnt"] ?? 0),
+          heldCount: Number(cnt?.["held_cnt"] ?? 0),
+          proposalCount: Number(cnt?.["prop_cnt"] ?? 0),
+        };
+      })
+      .sort((a, b) => rank(a.name) - rank(b.name) || a.name.localeCompare(b.name));
+  }
+
+  private rowToThread(r: Record<string, unknown>, messageCount?: number, latestMessage?: BoardMessage): BoardThread {
+    return {
+      id: String(r["id"]),
+      channel: String(r["channel"]),
+      title: String(r["title"]),
+      kind: String(r["kind"] ?? "discussion") as BoardThreadKind,
+      status: String(r["status"] ?? "open") as BoardThreadStatus,
+      author: String(r["author"]),
+      assignee: String(r["assignee"] ?? ""),
+      claimedBy: String(r["claimed_by"] ?? ""),
+      leaseUntilMs:
+        r["lease_until_ms"] === null || r["lease_until_ms"] === undefined ? null : Number(r["lease_until_ms"]),
+      priority: Number(r["priority"] ?? 50),
+      labels: safeJsonParse<Record<string, string>>(r["labels_json"], {}),
+      dependsOn: safeJsonParse<string[]>(r["depends_on_json"], []),
+      externalRef: String(r["external_ref"] ?? "") || undefined,
+      resultSummary: String(r["result_summary"] ?? "") || undefined,
+      messageCount,
+      latestMessage,
+      createdAt: Number(r["created_at"]),
+      updatedAt: Number(r["updated_at"]),
+    };
+  }
+
+  private rowToMessage(r: Record<string, unknown>): BoardMessage {
+    const data = safeJsonParse<Record<string, unknown>>(r["data_json"], {});
+    return {
+      id: String(r["id"]),
+      threadId: String(r["thread_id"]),
+      author: String(r["author"]),
+      body: String(r["body"]),
+      data: Object.keys(data).length > 0 ? data : undefined,
+      noSync: Boolean(r["no_sync"]),
+      createdAt: Number(r["created_at"]),
+    };
+  }
+
+  private areDepsCompleted(dependsOn: readonly string[]): boolean {
+    if (dependsOn.length === 0) return true;
+    const placeholders = dependsOn.map(() => "?").join(",");
+    const rows = this.db
+      .prepare(`SELECT id, status FROM board_threads WHERE id IN (${placeholders})`)
+      .all(...dependsOn) as Record<string, unknown>[];
+    if (rows.length < dependsOn.length) return false;
+    return rows.every((r) => String(r["status"]) === "completed");
+  }
+
+  createThread(input: CreateThreadInput): { thread: BoardThread; message: BoardMessage; event: BoardEvent } {
+    const channel = cleanChannelName(input.channel);
+    this.ensureChannel(channel, { actor: input.author });
+
+    const now = Date.now();
+    const id = makeShortId("th");
+    const msgId = makeShortId("msg");
+    const kind: BoardThreadKind = input.kind ?? "discussion";
+    const dependsOn = (input.dependsOn ?? []).filter(Boolean);
+    let status: BoardThreadStatus = input.status ?? (kind === "task" ? "ready" : "open");
+    if (kind === "task" && status === "ready" && !this.areDepsCompleted(dependsOn)) {
+      status = "blocked";
+    }
+    const labels = input.labels ?? {};
+    const labelsJson = JSON.stringify(labels);
+    const depsJson = JSON.stringify(dependsOn);
+    const priority = Math.max(1, Math.min(100, Math.round(input.priority ?? 50)));
+    const body = (input.body ?? input.title).trim();
+    const dataJson = JSON.stringify(input.data ?? {});
+    const assignee = (input.assignee ?? "").trim();
+    const externalRef = (input.externalRef ?? "").trim();
+
+    const xorStmts: Array<{ sql: string; params: unknown[] }> = [];
+
+    const insThreadSql = `INSERT INTO board_threads
+      (id, channel, title, kind, status, author, assignee, claimed_by, lease_until_ms, priority, labels_json, depends_on_json, external_ref, result_summary, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, '', NULL, ?, ?, ?, ?, '', ?, ?)`;
+    const insThreadParams = [
+      id,
+      channel,
+      input.title.trim(),
+      kind,
+      status,
+      input.author.trim() || "agent",
+      assignee,
+      priority,
+      labelsJson,
+      depsJson,
+      externalRef,
+      now,
+      now,
+    ];
+    this.db.prepare(insThreadSql).run(...(insThreadParams as (string | number | null)[]));
+    xorStmts.push({ sql: insThreadSql, params: insThreadParams });
+
+    const insMsgSql = `INSERT INTO board_messages (id, thread_id, author, body, data_json, no_sync, created_at) VALUES (?, ?, ?, ?, ?, 0, ?)`;
+    const insMsgParams = [msgId, id, input.author.trim() || "agent", body, dataJson, now];
+    this.db.prepare(insMsgSql).run(...(insMsgParams as (string | number)[]));
+    xorStmts.push({ sql: insMsgSql, params: insMsgParams });
+
+    const evType = kind === "task" ? "task.created" : kind === "proposal" ? "proposal.created" : "message.posted";
+    const ev = this.appendEvent(evType, channel, id, msgId, input.author.trim() || "agent", {
+      title: input.title.trim(),
+      kind,
+      status,
+      labels,
+    }, now);
+    xorStmts.push(ev.sqlStmt);
+
+    this.mirrorToXor(xorStmts);
+    this.onChange?.(ev.event);
+
+    const message: BoardMessage = {
+      id: msgId,
+      threadId: id,
+      author: input.author.trim() || "agent",
+      body,
+      data: input.data,
+      noSync: false,
+      createdAt: now,
+    };
+    const thread: BoardThread = {
+      id,
+      channel,
+      title: input.title.trim(),
+      kind,
+      status,
+      author: input.author.trim() || "agent",
+      assignee,
+      claimedBy: "",
+      leaseUntilMs: null,
+      priority,
+      labels,
+      dependsOn,
+      externalRef: externalRef || undefined,
+      messageCount: 1,
+      latestMessage: message,
+      createdAt: now,
+      updatedAt: now,
+    };
+    return { thread, message, event: ev.event };
+  }
+
+  reply(
+    threadId: string,
+    input: { author: string; body: string; data?: Record<string, unknown>; noSync?: boolean },
+  ): { ok: boolean; error?: string; message?: BoardMessage; event?: BoardEvent } {
+    const row = this.db.prepare(`SELECT * FROM board_threads WHERE id = ?`).get(threadId) as
+      | Record<string, unknown>
+      | undefined;
+    if (!row) return { ok: false, error: `Thread ${threadId} not found` };
+
+    const now = Date.now();
+    const msgId = makeShortId("msg");
+    const author = input.author.trim() || "agent";
+    const body = input.body.trim();
+    const dataJson = JSON.stringify(input.data ?? {});
+    const noSync = input.noSync ? 1 : 0;
+    const channel = String(row["channel"]);
+
+    const insMsgSql = `INSERT INTO board_messages (id, thread_id, author, body, data_json, no_sync, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`;
+    const insMsgParams = [msgId, threadId, author, body, dataJson, noSync, now];
+    const updThSql = `UPDATE board_threads SET updated_at = ? WHERE id = ?`;
+
+    this.db.prepare(insMsgSql).run(...(insMsgParams as (string | number)[]));
+    this.db.prepare(updThSql).run(now, threadId);
+
+    const ev = this.appendEvent("message.posted", channel, threadId, msgId, author, { preview: body.slice(0, 140) }, now);
+    this.mirrorToXor([
+      { sql: insMsgSql, params: insMsgParams },
+      { sql: updThSql, params: [now, threadId] },
+      ev.sqlStmt,
+    ]);
+    this.onChange?.(ev.event);
+
+    return {
+      ok: true,
+      message: {
+        id: msgId,
+        threadId,
+        author,
+        body,
+        data: input.data,
+        noSync: Boolean(noSync),
+        createdAt: now,
+      },
+      event: ev.event,
+    };
+  }
+
+  expireStaleLeases(now = Date.now()): number {
+    const stale = this.db
+      .prepare(
+        `SELECT id, channel, claimed_by FROM board_threads WHERE status = 'claimed' AND lease_until_ms IS NOT NULL AND lease_until_ms <= ?`,
+      )
+      .all(now) as Record<string, unknown>[];
+    if (stale.length === 0) return 0;
+
+    const xorStmts: Array<{ sql: string; params: unknown[] }> = [];
+    let lastEvent: BoardEvent | undefined;
+    const updSql = `UPDATE board_threads SET status = 'ready', claimed_by = '', lease_until_ms = NULL, updated_at = ? WHERE id = ? AND status = 'claimed'`;
+    const upd = this.db.prepare(updSql);
+
+    for (const r of stale) {
+      const id = String(r["id"]);
+      const channel = String(r["channel"]);
+      const prev = String(r["claimed_by"] ?? "");
+      upd.run(now, id);
+      xorStmts.push({ sql: updSql, params: [now, id] });
+      const ev = this.appendEvent("task.expired", channel, id, "", "system", { previousHolder: prev }, now);
+      xorStmts.push(ev.sqlStmt);
+      lastEvent = ev.event;
+    }
+
+    this.mirrorToXor(xorStmts);
+    if (lastEvent) this.onChange?.(lastEvent);
+    return stale.length;
+  }
+
+  claimTask(input: ClaimTaskInput): ClaimTaskResult {
+    const now = Date.now();
+    this.expireStaleLeases(now);
+
+    const actor = input.actor.trim() || "agent";
+    const leaseSec = Math.max(30, input.leaseSec ?? this.config.defaultLeaseSec);
+    const leaseUntil = now + leaseSec * 1000;
+
+    let candidate: Record<string, unknown> | undefined;
+
+    if (input.threadId) {
+      const row = this.db.prepare(`SELECT * FROM board_threads WHERE id = ?`).get(input.threadId) as
+        | Record<string, unknown>
+        | undefined;
+      if (!row) return { ok: false, reason: "not_found" };
+      const st = String(row["status"]);
+      const holder = String(row["claimed_by"] ?? "");
+      if (st === "claimed" && holder && holder !== actor) {
+        return { ok: false, reason: "task_claimed", claimedBy: holder };
+      }
+      if (st !== "ready" && !(st === "claimed" && holder === actor)) {
+        return { ok: false, reason: "not_claimable", claimedBy: holder || undefined };
+      }
+      candidate = row;
+    } else {
+      const rawChan = input.channel ? input.channel.trim().toLowerCase().replace(/^#+/, "") : "";
+      const isPrefix = rawChan.endsWith("/");
+      const cleanPrefix = rawChan.replace(/\/+$/, "");
+
+      let rows: Record<string, unknown>[];
+      if (!rawChan) {
+        rows = this.db
+          .prepare(
+            `SELECT * FROM board_threads WHERE kind = 'task' AND status = 'ready'
+             ORDER BY (CASE WHEN assignee = ? THEN 0 WHEN assignee = '' THEN 1 ELSE 2 END), priority ASC, created_at ASC`,
+          )
+          .all(actor) as Record<string, unknown>[];
+      } else if (isPrefix) {
+        rows = this.db
+          .prepare(
+            `SELECT * FROM board_threads WHERE kind = 'task' AND status = 'ready' AND (channel = ? OR channel LIKE ?)
+             ORDER BY (CASE WHEN assignee = ? THEN 0 WHEN assignee = '' THEN 1 ELSE 2 END), priority ASC, created_at ASC`,
+          )
+          .all(cleanPrefix, `${cleanPrefix}/%`, actor) as Record<string, unknown>[];
+      } else {
+        rows = this.db
+          .prepare(
+            `SELECT * FROM board_threads WHERE kind = 'task' AND status = 'ready' AND channel = ?
+             ORDER BY (CASE WHEN assignee = ? THEN 0 WHEN assignee = '' THEN 1 ELSE 2 END), priority ASC, created_at ASC`,
+          )
+          .all(cleanPrefix, actor) as Record<string, unknown>[];
+      }
+
+      const requiredLabels = input.labels ?? {};
+      const labelEntries = Object.entries(requiredLabels);
+      candidate = rows.find((r) => {
+        const assignee = String(r["assignee"] ?? "");
+        if (assignee && assignee !== actor) return false;
+        if (labelEntries.length === 0) return true;
+        const parsed = safeJsonParse<Record<string, string>>(r["labels_json"], {});
+        return labelEntries.every(([k, v]) => parsed[k] === v);
+      });
+      if (!candidate) return { ok: false, reason: "nothing_ready" };
+    }
+
+    const id = String(candidate["id"]);
+    const channel = String(candidate["channel"]);
+
+    // Atomic conditional update so concurrent claims never double-claim
+    const updSql = `UPDATE board_threads
+      SET status = 'claimed', claimed_by = ?, lease_until_ms = ?, updated_at = ?
+      WHERE id = ? AND (status = 'ready' OR (status = 'claimed' AND claimed_by = ?))`;
+    const info = this.db.prepare(updSql).run(actor, leaseUntil, now, id, actor);
+    if (Number(info.changes) === 0) {
+      const fresh = this.db.prepare(`SELECT claimed_by FROM board_threads WHERE id = ?`).get(id) as
+        | Record<string, unknown>
+        | undefined;
+      return { ok: false, reason: "task_claimed", claimedBy: String(fresh?.["claimed_by"] ?? "") };
+    }
+
+    const ev = this.appendEvent("task.claimed", channel, id, "", actor, { leaseUntilMs: leaseUntil, leaseSec }, now);
+    // Guard XOR event insert with `changes() > 0` so concurrent remote claims stay atomic in one batch!
+    const guardedXorEv = {
+      sql: `INSERT INTO board_events (type, channel, thread_id, message_id, actor, payload_json, created_at)
+        SELECT 'task.claimed', channel, id, '', ?, ?, ?
+        FROM board_threads WHERE id = ? AND changes() > 0`,
+      params: [actor, JSON.stringify({ leaseUntilMs: leaseUntil, leaseSec }), now, id],
+    };
+    this.mirrorToXor([
+      { sql: updSql, params: [actor, leaseUntil, now, id, actor] },
+      guardedXorEv,
+    ]);
+    this.onChange?.(ev.event);
+
+    const updated = this.db.prepare(`SELECT * FROM board_threads WHERE id = ?`).get(id) as Record<string, unknown>;
+    return { ok: true, reason: "claimed", thread: this.rowToThread(updated) };
+  }
+
+  renewLease(threadId: string, actor: string, leaseSec?: number): { ok: boolean; error?: string; leaseUntilMs?: number } {
+    const now = Date.now();
+    const row = this.db.prepare(`SELECT * FROM board_threads WHERE id = ?`).get(threadId) as
+      | Record<string, unknown>
+      | undefined;
+    if (!row) return { ok: false, error: "Thread not found" };
+    if (String(row["status"]) !== "claimed" || String(row["claimed_by"]) !== actor) {
+      return { ok: false, error: `Task is not currently claimed by ${actor}` };
+    }
+    const sec = Math.max(30, leaseSec ?? this.config.defaultLeaseSec);
+    const leaseUntil = now + sec * 1000;
+    const updSql = `UPDATE board_threads SET lease_until_ms = ?, updated_at = ? WHERE id = ? AND claimed_by = ?`;
+    this.db.prepare(updSql).run(leaseUntil, now, threadId, actor);
+    const ev = this.appendEvent("task.renewed", String(row["channel"]), threadId, "", actor, { leaseUntilMs: leaseUntil }, now);
+    this.mirrorToXor([
+      { sql: updSql, params: [leaseUntil, now, threadId, actor] },
+      ev.sqlStmt,
+    ]);
+    this.onChange?.(ev.event);
+    return { ok: true, leaseUntilMs: leaseUntil };
+  }
+
+  private unblockDependents(completedThreadId: string, now: number, xorStmts: Array<{ sql: string; params: unknown[] }>): void {
+    const blocked = this.db
+      .prepare(`SELECT id, channel, depends_on_json FROM board_threads WHERE status = 'blocked'`)
+      .all() as Record<string, unknown>[];
+    for (const r of blocked) {
+      const deps = safeJsonParse<string[]>(r["depends_on_json"], []);
+      if (!deps.includes(completedThreadId)) continue;
+      if (!this.areDepsCompleted(deps)) continue;
+      const depId = String(r["id"]);
+      const depChan = String(r["channel"]);
+      const updSql = `UPDATE board_threads SET status = 'ready', updated_at = ? WHERE id = ? AND status = 'blocked'`;
+      this.db.prepare(updSql).run(now, depId);
+      xorStmts.push({ sql: updSql, params: [now, depId] });
+      const ev = this.appendEvent("task.ready", depChan, depId, "", "system", { unblockedBy: completedThreadId }, now);
+      xorStmts.push(ev.sqlStmt);
+    }
+  }
+
+  settleTask(
+    threadId: string,
+    input: { action: SettleAction; actor: string; summary?: string },
+  ): { ok: boolean; error?: string; thread?: BoardThread } {
+    const row = this.db.prepare(`SELECT * FROM board_threads WHERE id = ?`).get(threadId) as
+      | Record<string, unknown>
+      | undefined;
+    if (!row) return { ok: false, error: `Thread ${threadId} not found` };
+
+    const now = Date.now();
+    const channel = String(row["channel"]);
+    const actor = input.actor.trim() || "agent";
+    const summary = (input.summary ?? "").trim();
+
+    const statusMap: Record<SettleAction, BoardThreadStatus> = {
+      complete: "completed",
+      fail: "failed",
+      release: "ready",
+      hold: "held",
+      cancel: "canceled",
+      reopen: "ready",
+    };
+    const nextStatus = statusMap[input.action];
+    const xorStmts: Array<{ sql: string; params: unknown[] }> = [];
+
+    const updSql = `UPDATE board_threads
+      SET status = ?, claimed_by = '', lease_until_ms = NULL, result_summary = CASE WHEN ? != '' THEN ? ELSE result_summary END, updated_at = ?
+      WHERE id = ?`;
+    this.db.prepare(updSql).run(nextStatus, summary, summary, now, threadId);
+    xorStmts.push({ sql: updSql, params: [nextStatus, summary, summary, now, threadId] });
+
+    let msgId = "";
+    if (summary) {
+      msgId = makeShortId("msg");
+      const insMsgSql = `INSERT INTO board_messages (id, thread_id, author, body, data_json, no_sync, created_at) VALUES (?, ?, ?, ?, '{}', 0, ?)`;
+      this.db.prepare(insMsgSql).run(msgId, threadId, actor, summary, now);
+      xorStmts.push({ sql: insMsgSql, params: [msgId, threadId, actor, summary, now] });
+    }
+
+    const evType =
+      input.action === "complete"
+        ? "task.completed"
+        : input.action === "fail"
+          ? "task.failed"
+          : input.action === "release"
+            ? "task.released"
+            : input.action === "hold"
+              ? "task.held"
+              : input.action === "cancel"
+                ? "task.canceled"
+                : "task.reopened";
+    const ev = this.appendEvent(evType, channel, threadId, msgId, actor, { summary }, now);
+    xorStmts.push(ev.sqlStmt);
+
+    if (input.action === "complete") {
+      this.unblockDependents(threadId, now, xorStmts);
+    }
+
+    this.mirrorToXor(xorStmts);
+    this.onChange?.(ev.event);
+
+    const updated = this.db.prepare(`SELECT * FROM board_threads WHERE id = ?`).get(threadId) as Record<string, unknown>;
+    return { ok: true, thread: this.rowToThread(updated) };
+  }
+
+  approveProposal(
+    threadId: string,
+    input: { actor: string; targetChannel?: string; assignee?: string; priority?: number },
+  ): { ok: boolean; error?: string; thread?: BoardThread } {
+    const row = this.db.prepare(`SELECT * FROM board_threads WHERE id = ?`).get(threadId) as
+      | Record<string, unknown>
+      | undefined;
+    if (!row) return { ok: false, error: `Thread ${threadId} not found` };
+
+    const now = Date.now();
+    const actor = input.actor.trim() || this.config.humanActor;
+    const targetChannel = input.targetChannel ? cleanChannelName(input.targetChannel) : String(row["channel"]);
+    this.ensureChannel(targetChannel, { actor });
+    const assignee = input.assignee !== undefined ? input.assignee.trim() : String(row["assignee"] ?? "");
+    const priority = input.priority ?? Number(row["priority"] ?? 50);
+
+    const xorStmts: Array<{ sql: string; params: unknown[] }> = [];
+    const updSql = `UPDATE board_threads
+      SET kind = 'task', status = 'ready', channel = ?, assignee = ?, priority = ?, updated_at = ?
+      WHERE id = ?`;
+    this.db.prepare(updSql).run(targetChannel, assignee, priority, now, threadId);
+    xorStmts.push({ sql: updSql, params: [targetChannel, assignee, priority, now, threadId] });
+
+    const msgId = makeShortId("msg");
+    const note = `Approved by ${actor} → ready task in #${targetChannel}${assignee ? ` (assigned to ${assignee})` : ""}.`;
+    const insMsgSql = `INSERT INTO board_messages (id, thread_id, author, body, data_json, no_sync, created_at) VALUES (?, ?, ?, ?, '{}', 0, ?)`;
+    this.db.prepare(insMsgSql).run(msgId, threadId, actor, note, now);
+    xorStmts.push({ sql: insMsgSql, params: [msgId, threadId, actor, note, now] });
+
+    const ev = this.appendEvent("proposal.approved", targetChannel, threadId, msgId, actor, { assignee, priority }, now);
+    xorStmts.push(ev.sqlStmt);
+
+    this.mirrorToXor(xorStmts);
+    this.onChange?.(ev.event);
+
+    const updated = this.db.prepare(`SELECT * FROM board_threads WHERE id = ?`).get(threadId) as Record<string, unknown>;
+    return { ok: true, thread: this.rowToThread(updated) };
+  }
+
+  updateLabels(
+    threadId: string,
+    input: { set?: Record<string, string>; unset?: string[]; actor: string },
+  ): { ok: boolean; error?: string; labels?: Record<string, string> } {
+    const row = this.db.prepare(`SELECT channel, labels_json FROM board_threads WHERE id = ?`).get(threadId) as
+      | Record<string, unknown>
+      | undefined;
+    if (!row) return { ok: false, error: `Thread ${threadId} not found` };
+
+    const labels = safeJsonParse<Record<string, string>>(row["labels_json"], {});
+    for (const [k, v] of Object.entries(input.set ?? {})) labels[k] = v;
+    for (const k of input.unset ?? []) delete labels[k];
+
+    const now = Date.now();
+    const labelsJson = JSON.stringify(labels);
+    const updSql = `UPDATE board_threads SET labels_json = ?, updated_at = ? WHERE id = ?`;
+    this.db.prepare(updSql).run(labelsJson, now, threadId);
+    const ev = this.appendEvent(
+      "labels.changed",
+      String(row["channel"]),
+      threadId,
+      "",
+      input.actor,
+      { set: input.set ?? {}, unset: input.unset ?? [] },
+      now,
+    );
+    this.mirrorToXor([{ sql: updSql, params: [labelsJson, now, threadId] }, ev.sqlStmt]);
+    this.onChange?.(ev.event);
+    return { ok: true, labels };
+  }
+
+  scheduleFollowUp(input: {
+    threadId: string;
+    actor: string;
+    prompt: string;
+    wakeTarget?: string;
+    inSec?: number;
+    runAtMs?: number;
+  }): { ok: boolean; error?: string; schedule?: BoardSchedule } {
+    const row = this.db.prepare(`SELECT channel FROM board_threads WHERE id = ?`).get(input.threadId) as
+      | Record<string, unknown>
+      | undefined;
+    if (!row) return { ok: false, error: `Thread ${input.threadId} not found` };
+
+    const now = Date.now();
+    const id = makeShortId("sch");
+    const channel = String(row["channel"]);
+    const runAtMs = input.runAtMs ?? now + Math.max(1, input.inSec ?? 300) * 1000;
+    const wakeTarget = (input.wakeTarget ?? "").trim();
+
+    const insSql = `INSERT INTO board_schedules (id, thread_id, channel, actor, prompt, wake_target, run_at_ms, status, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?)`;
+    const params = [id, input.threadId, channel, input.actor.trim() || "agent", input.prompt.trim(), wakeTarget, runAtMs, now];
+    this.db.prepare(insSql).run(...(params as (string | number)[]));
+    const ev = this.appendEvent("schedule.created", channel, input.threadId, "", input.actor, { scheduleId: id, runAtMs, wakeTarget }, now);
+    this.mirrorToXor([{ sql: insSql, params }, ev.sqlStmt]);
+    this.onChange?.(ev.event);
+
+    return {
+      ok: true,
+      schedule: {
+        id,
+        threadId: input.threadId,
+        channel,
+        actor: input.actor.trim() || "agent",
+        prompt: input.prompt.trim(),
+        wakeTarget,
+        runAtMs,
+        status: "pending",
+        createdAt: now,
+      },
+    };
+  }
+
+  fireDueSchedules(now = Date.now()): BoardSchedule[] {
+    const due = this.db
+      .prepare(`SELECT * FROM board_schedules WHERE status = 'pending' AND run_at_ms <= ? ORDER BY run_at_ms ASC`)
+      .all(now) as Record<string, unknown>[];
+    if (due.length === 0) return [];
+
+    const fired: BoardSchedule[] = [];
+    const xorStmts: Array<{ sql: string; params: unknown[] }> = [];
+    const updSql = `UPDATE board_schedules SET status = 'fired' WHERE id = ? AND status = 'pending'`;
+    const upd = this.db.prepare(updSql);
+
+    for (const r of due) {
+      const sch: BoardSchedule = {
+        id: String(r["id"]),
+        threadId: String(r["thread_id"]),
+        channel: String(r["channel"]),
+        actor: String(r["actor"]),
+        prompt: String(r["prompt"]),
+        wakeTarget: String(r["wake_target"] ?? ""),
+        runAtMs: Number(r["run_at_ms"]),
+        status: "fired",
+        createdAt: Number(r["created_at"]),
+      };
+      const info = upd.run(sch.id);
+      if (Number(info.changes) === 0) continue;
+      xorStmts.push({ sql: updSql, params: [sch.id] });
+
+      // Post internal follow-up note onto the thread
+      const msgId = makeShortId("msg");
+      const body = `⏰ Scheduled follow-up (${sch.actor}): ${sch.prompt}`;
+      const insMsgSql = `INSERT INTO board_messages (id, thread_id, author, body, data_json, no_sync, created_at) VALUES (?, ?, 'scheduler', ?, '{}', 1, ?)`;
+      this.db.prepare(insMsgSql).run(msgId, sch.threadId, body, now);
+      this.db.prepare(`UPDATE board_threads SET updated_at = ? WHERE id = ?`).run(now, sch.threadId);
+      xorStmts.push({ sql: insMsgSql, params: [msgId, sch.threadId, body, now] });
+      xorStmts.push({ sql: `UPDATE board_threads SET updated_at = ? WHERE id = ?`, params: [now, sch.threadId] });
+
+      const ev = this.appendEvent("schedule.fired", sch.channel, sch.threadId, msgId, sch.actor, {
+        scheduleId: sch.id,
+        prompt: sch.prompt,
+        wakeTarget: sch.wakeTarget,
+      }, now);
+      xorStmts.push(ev.sqlStmt);
+
+      fired.push(sch);
+      const chRow = this.db
+        .prepare(`SELECT name, description, mode, auto_dispatch, created_at FROM board_channels WHERE name = ?`)
+        .get(sch.channel) as Record<string, unknown> | undefined;
+      const channelObj: BoardChannel | null = chRow
+        ? {
+            name: String(chRow["name"]),
+            description: String(chRow["description"] ?? ""),
+            mode: String(chRow["mode"] ?? "queue") as BoardChannelMode,
+            autoDispatch: Boolean(chRow["auto_dispatch"]),
+            createdAt: Number(chRow["created_at"]),
+          }
+        : null;
+      this.onScheduleFired?.(sch, channelObj);
+    }
+
+    this.mirrorToXor(xorStmts);
+    if (fired.length > 0) this.onChange?.();
+    return fired;
+  }
+
+  getThread(threadId: string): { thread: BoardThread; messages: BoardMessage[] } | null {
+    this.expireStaleLeases();
+    const row = this.db.prepare(`SELECT * FROM board_threads WHERE id = ?`).get(threadId) as
+      | Record<string, unknown>
+      | undefined;
+    if (!row) return null;
+    const msgRows = this.db
+      .prepare(`SELECT * FROM board_messages WHERE thread_id = ? ORDER BY created_at ASC`)
+      .all(threadId) as Record<string, unknown>[];
+    const messages = msgRows.map((m) => this.rowToMessage(m));
+    return {
+      thread: this.rowToThread(row, messages.length, messages[messages.length - 1]),
+      messages,
+    };
+  }
+
+  listThreads(opts: {
+    channel?: string;
+    kind?: BoardThreadKind;
+    status?: BoardThreadStatus | "active";
+    label?: Record<string, string>;
+    limit?: number;
+  } = {}): BoardThread[] {
+    this.expireStaleLeases();
+    const where: string[] = [];
+    const params: (string | number)[] = [];
+
+    if (opts.channel) {
+      const raw = opts.channel.trim().toLowerCase().replace(/^#+/, "");
+      if (raw.endsWith("/")) {
+        const prefix = raw.replace(/\/+$/, "");
+        where.push("(channel = ? OR channel LIKE ?)");
+        params.push(prefix, `${prefix}/%`);
+      } else if (raw && raw !== "all") {
+        where.push("channel = ?");
+        params.push(raw);
+      }
+    }
+    if (opts.kind) {
+      where.push("kind = ?");
+      params.push(opts.kind);
+    }
+    if (opts.status === "active") {
+      where.push("status IN ('open','ready','claimed','blocked','held')");
+    } else if (opts.status) {
+      where.push("status = ?");
+      params.push(opts.status);
+    }
+
+    const limit = Math.max(1, Math.min(200, opts.limit ?? 60));
+    const sql = `SELECT * FROM board_threads ${where.length > 0 ? `WHERE ${where.join(" AND ")}` : ""} ORDER BY updated_at DESC LIMIT ?`;
+    const rows = this.db.prepare(sql).all(...params, limit) as Record<string, unknown>[];
+
+    const labelEntries = Object.entries(opts.label ?? {});
+    const countStmt = this.db.prepare(`SELECT COUNT(*) AS cnt FROM board_messages WHERE thread_id = ?`);
+    const latestStmt = this.db.prepare(
+      `SELECT * FROM board_messages WHERE thread_id = ? ORDER BY created_at DESC LIMIT 1`,
+    );
+
+    const out: BoardThread[] = [];
+    for (const r of rows) {
+      const parsedLabels = safeJsonParse<Record<string, string>>(r["labels_json"], {});
+      if (labelEntries.length > 0 && !labelEntries.every(([k, v]) => parsedLabels[k] === v)) continue;
+      const id = String(r["id"]);
+      const cntRow = countStmt.get(id) as Record<string, unknown> | undefined;
+      const latestRow = latestStmt.get(id) as Record<string, unknown> | undefined;
+      out.push(this.rowToThread(r, Number(cntRow?.["cnt"] ?? 0), latestRow ? this.rowToMessage(latestRow) : undefined));
+    }
+    return out;
+  }
+
+  readEvents(opts: { sinceCursor?: number; channel?: string; limit?: number } = {}): BoardEvent[] {
+    const since = Math.max(0, Math.floor(opts.sinceCursor ?? 0));
+    const limit = Math.max(1, Math.min(200, opts.limit ?? 50));
+    const rawChan = opts.channel?.trim().toLowerCase().replace(/^#+/, "");
+    let rows: Record<string, unknown>[];
+    if (rawChan && rawChan !== "all") {
+      rows = this.db
+        .prepare(`SELECT * FROM board_events WHERE cursor > ? AND channel = ? ORDER BY cursor ASC LIMIT ?`)
+        .all(since, rawChan, limit) as Record<string, unknown>[];
+    } else {
+      rows = this.db
+        .prepare(`SELECT * FROM board_events WHERE cursor > ? ORDER BY cursor ASC LIMIT ?`)
+        .all(since, limit) as Record<string, unknown>[];
+    }
+    return rows.map((r) => ({
+      cursor: Number(r["cursor"]),
+      type: String(r["type"]),
+      channel: String(r["channel"]),
+      threadId: String(r["thread_id"] ?? ""),
+      messageId: String(r["message_id"] ?? ""),
+      actor: String(r["actor"]),
+      payload: safeJsonParse<Record<string, unknown>>(r["payload_json"], {}),
+      createdAt: Number(r["created_at"]),
+    }));
+  }
+
+  getLatestCursor(): number {
+    const row = this.db.prepare(`SELECT COALESCE(MAX(cursor), 0) AS c FROM board_events`).get() as
+      | Record<string, unknown>
+      | undefined;
+    return Number(row?.["c"] ?? 0);
+  }
+
+  getSnapshot(): BoardSnapshot {
+    this.expireStaleLeases();
+    const recentEvRows = this.db
+      .prepare(`SELECT * FROM board_events ORDER BY cursor DESC LIMIT 30`)
+      .all() as Record<string, unknown>[];
+    const recentEvents: BoardEvent[] = recentEvRows.map((r) => ({
+      cursor: Number(r["cursor"]),
+      type: String(r["type"]),
+      channel: String(r["channel"]),
+      threadId: String(r["thread_id"] ?? ""),
+      messageId: String(r["message_id"] ?? ""),
+      actor: String(r["actor"]),
+      payload: safeJsonParse<Record<string, unknown>>(r["payload_json"], {}),
+      createdAt: Number(r["created_at"]),
+    }));
+
+    const schRows = this.db
+      .prepare(`SELECT * FROM board_schedules WHERE status = 'pending' ORDER BY run_at_ms ASC LIMIT 20`)
+      .all() as Record<string, unknown>[];
+    const pendingSchedules: BoardSchedule[] = schRows.map((r) => ({
+      id: String(r["id"]),
+      threadId: String(r["thread_id"]),
+      channel: String(r["channel"]),
+      actor: String(r["actor"]),
+      prompt: String(r["prompt"]),
+      wakeTarget: String(r["wake_target"] ?? ""),
+      runAtMs: Number(r["run_at_ms"]),
+      status: "pending",
+      createdAt: Number(r["created_at"]),
+    }));
+
+    return {
+      enabled: this.config.enabled,
+      backendActive: this.backendActive,
+      backendConfigured: this.config.backend as BoardBackendKind,
+      xorProject: this.backendActive === "xor" ? this.config.xorProject : undefined,
+      xorDb: this.backendActive === "xor" ? this.config.xorDb : undefined,
+      xorSyncedAt: this.xorSyncedAt,
+      xorError: this.xorError,
+      cursor: this.getLatestCursor(),
+      channels: this.listChannels(),
+      threads: this.listThreads({ limit: 80 }),
+      recentEvents,
+      pendingSchedules,
+    };
+  }
+
+  getAttentionItems(host: string): AttentionItem[] {
+    if (!this.config.enabled) return [];
+    const items: AttentionItem[] = [];
+    const threads = this.listThreads({ status: "active", limit: 40 });
+    const humanTag = `@${this.config.humanActor.toLowerCase()}`;
+
+    for (const t of threads) {
+      if (t.status === "held") {
+        items.push({
+          id: `board-held:${t.id}`,
+          severity: "high",
+          category: "custom",
+          title: `[#${t.channel}] Held for review: ${t.title}`,
+          subtitle: t.resultSummary || t.latestMessage?.body.slice(0, 90) || `by ${t.author}`,
+          host,
+          pluginId: "board",
+          sinceMs: t.updatedAt,
+        });
+      } else if (t.kind === "proposal" && t.status === "open") {
+        items.push({
+          id: `board-proposal:${t.id}`,
+          severity: "normal",
+          category: "custom",
+          title: `[#${t.channel}] Proposal: ${t.title}`,
+          subtitle: `by ${t.author} · Open BOARD tab to approve into a task`,
+          host,
+          pluginId: "board",
+          sinceMs: t.updatedAt,
+        });
+      } else if (
+        t.latestMessage &&
+        t.latestMessage.author.toLowerCase() !== this.config.humanActor.toLowerCase() &&
+        t.latestMessage.body.toLowerCase().includes(humanTag)
+      ) {
+        items.push({
+          id: `board-mention:${t.latestMessage.id}`,
+          severity: "high",
+          category: "custom",
+          title: `[#${t.channel}] ${t.latestMessage.author} mentioned you: ${t.title}`,
+          subtitle: t.latestMessage.body.slice(0, 100),
+          host,
+          pluginId: "board",
+          sinceMs: t.latestMessage.createdAt,
+        });
+      }
+    }
+    return items.slice(0, 8);
+  }
+}

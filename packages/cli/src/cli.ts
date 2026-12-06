@@ -30,6 +30,7 @@ import {
   serveTuiAgentMcp,
 } from "@tui-bridge/tui";
 import { runInitCommand, runOnboardCommand } from "./onboard.ts";
+import { runBoardCommand } from "./board-cli.ts";
 import {
   buildAgentPluginPrompt,
   copyToClipboard,
@@ -1150,6 +1151,9 @@ async function main(): Promise<void> {
       break;
     case "plugin":
       await runPluginCommand(cfg, rest, flags);
+      break;
+    case "board":
+      await runBoardCommand(cfg, rest, flags);
       break;
     case "docs": {
       const topic = (rest[0] || "customization").toLowerCase();

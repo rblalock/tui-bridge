@@ -1111,4 +1111,124 @@ foreground = "#171717"
     assert.match(hydratedScreen, /Build Completed in \/vercel\/output/);
     assert.match(hydratedScreen, /2 log lines/);
   });
+
+  it("auto-inserts native BOARD tab and drives proposal approval and inline reply composer", async () => {
+    const base = makeSampleSnapshot();
+    const now = Date.now();
+    const calls: Array<{ id: string; args: Record<string, unknown> }> = [];
+    const snap: BridgeSnapshot = {
+      ...base,
+      board: {
+        enabled: true,
+        backendActive: "xor",
+        backendConfigured: "auto",
+        xorProject: "board",
+        xorDb: "default",
+        cursor: 14,
+        channels: [
+          { name: "tasks", description: "Tasks", mode: "queue", autoDispatch: false, createdAt: now, threadCount: 1, readyCount: 1 },
+          { name: "lounge", description: "Lounge", mode: "lounge", autoDispatch: false, createdAt: now, threadCount: 1, proposalCount: 1 },
+        ],
+        threads: [
+          {
+            id: "th_prop1",
+            channel: "lounge",
+            title: "Audit bundle size regression",
+            kind: "proposal",
+            status: "open",
+            author: "sre-bot",
+            assignee: "",
+            claimedBy: "",
+            priority: 40,
+            labels: { repo: "web" },
+            dependsOn: [],
+            messageCount: 1,
+            latestMessage: {
+              id: "msg_1",
+              threadId: "th_prop1",
+              author: "sre-bot",
+              body: "Noticed JS bundle grew 18% this week — want a CI budget check?",
+              createdAt: now - 120_000,
+            },
+            createdAt: now - 120_000,
+            updatedAt: now - 120_000,
+          },
+          {
+            id: "th_task1",
+            channel: "tasks",
+            title: "Fix edge cache header",
+            kind: "task",
+            status: "claimed",
+            author: "alice",
+            assignee: "",
+            claimedBy: "claude@box",
+            leaseUntilMs: now + 600_000,
+            priority: 10,
+            labels: { kind: "bug" },
+            dependsOn: [],
+            messageCount: 2,
+            createdAt: now - 300_000,
+            updatedAt: now - 60_000,
+          },
+        ],
+        recentEvents: [],
+        pendingSchedules: [],
+      },
+    };
+
+    const state = createInitialUiState("obsidian");
+    let app: ReturnType<typeof createTestApp> | null = null;
+    const { view, keys } = createBridgeView(() => snap, state, {
+      onAction: (act) => {
+        calls.push({ id: act.id, args: act.args ?? {} });
+        if (act.id === "read_thread") {
+          return {
+            ok: true,
+            message: "Loaded",
+            data: {
+              messages: [
+                {
+                  id: "msg_1",
+                  threadId: "th_prop1",
+                  author: "sre-bot",
+                  body: "Noticed JS bundle grew 18% this week — want a CI budget check?",
+                  createdAt: now - 120_000,
+                },
+              ],
+            },
+          };
+        }
+        return { ok: true, message: `Ran ${act.id}` };
+      },
+      onRedraw: () => app?.resize(150, 34),
+    });
+
+    app = createTestApp({ columns: 150, rows: 34, view, keys, mouse: true });
+    app.settle();
+    const header = app.screen()[0]!;
+    assert.match(header, /BOARD \(1\)/);
+
+    // Tab 2 jumps directly to BOARD
+    app.press("2");
+    app.settle();
+    assert.equal(state.tab, "board");
+    const boardScreen = app.screen().join("\n");
+    assert.match(boardScreen, /XOR sync/);
+    assert.match(boardScreen, /Audit bundle size regression/);
+    assert.match(boardScreen, /a Approve→Task/);
+
+    // Press `a` to approve the selected proposal into a ready task
+    app.press("a");
+    app.settle();
+    assert.ok(calls.some((c) => c.id === "approve" && c.args["threadId"] === "th_prop1"));
+
+    // Press `r`, type a reply, press Enter -> sends reply action
+    app.press("r");
+    app.type("Looks great, ship it!");
+    app.press("enter");
+    app.settle();
+    assert.ok(
+      calls.some((c) => c.id === "reply" && c.args["threadId"] === "th_prop1" && c.args["body"] === "Looks great, ship it!"),
+    );
+  });
 });
