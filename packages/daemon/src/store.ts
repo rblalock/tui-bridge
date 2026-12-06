@@ -912,16 +912,36 @@ export class BridgeStore {
         }
       } else if (watcher.targetKind === "webhook") {
         if (/^https?:\/\//i.test(watcher.target)) {
+          const headers: Record<string, string> = { "Content-Type": "application/json" };
+          if (watcher.authToken) {
+            if (watcher.authHeader && watcher.authHeader.toLowerCase() !== "authorization") {
+              headers[watcher.authHeader] = watcher.authToken;
+            } else {
+              headers["Authorization"] = watcher.authToken.startsWith("Bearer ")
+                ? watcher.authToken
+                : `Bearer ${watcher.authToken}`;
+            }
+          }
           void fetch(watcher.target, {
             method: "POST",
-            headers: { "Content-Type": "application/json" },
+            headers,
             body: JSON.stringify({
               watcher: watcher.name,
+              event_type: ev.type,
+              cursor: ev.cursor,
+              thread_id: ev.threadId,
+              channel: ev.channel,
+              title,
+              actor: ev.actor,
+              product: thread?.labels["product"] ?? "",
+              labels: thread?.labels ?? {},
+              prompt: text,
+              snippet: preview,
               event: ev,
               thread,
               text,
             }),
-            signal: AbortSignal.timeout(5000),
+            signal: AbortSignal.timeout(8000),
           }).catch(() => {});
         }
       } else if (watcher.targetKind === "attention") {

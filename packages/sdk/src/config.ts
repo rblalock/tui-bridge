@@ -341,6 +341,11 @@ export function loadConfig(explicitPath?: string): BridgeConfig {
     const chList = asStringArray(rec["channels"]);
     const singleCh = asString(rec["channel"]).trim();
     if (singleCh && !chList.includes(singleCh)) chList.push(singleCh);
+    const ignoreActors = asStringArray(rec["ignore_actors"] ?? rec["ignoreActors"]);
+    const authTokenEnv = asString(rec["auth_token_env"] ?? rec["authTokenEnv"]).trim();
+    const authToken =
+      asString(rec["auth_token"] ?? rec["authToken"]).trim() ||
+      (authTokenEnv ? process.env[authTokenEnv]?.trim() || "" : "");
     boardWatchers.push({
       name: asString(rec["name"], `${targetKind}:${target}`).trim(),
       events: asStringArray(rec["events"]),
@@ -348,8 +353,11 @@ export function loadConfig(explicitPath?: string): BridgeConfig {
       assignee: asString(rec["assignee"]).trim() || undefined,
       labels: Object.keys(labels).length > 0 ? labels : undefined,
       mention: asString(rec["mention"]).trim() || undefined,
+      ignoreActors: ignoreActors.length > 0 ? ignoreActors : undefined,
       targetKind,
       target,
+      authToken: authToken || undefined,
+      authHeader: asString(rec["auth_header"] ?? rec["authHeader"]).trim() || undefined,
       promptTemplate: asString(rec["prompt_template"] ?? rec["promptTemplate"]).trim() || undefined,
       cooldownSec: Math.max(5, asNumber(rec["cooldown_sec"] ?? rec["cooldownSec"], 30)),
     });

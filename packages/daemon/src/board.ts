@@ -1455,6 +1455,7 @@ export class BoardEngine {
 
     const matched: Array<{ watcher: BoardWatcherConfig; thread: BoardThread | null }> = [];
     for (const w of watchers) {
+      if (w.ignoreActors && w.ignoreActors.some((a) => a.toLowerCase() === event.actor.toLowerCase())) continue;
       if (w.events && w.events.length > 0 && !w.events.includes(event.type)) continue;
       if (!matchesChannelPatterns(event.channel, w.channels)) continue;
       if (w.assignee && threadObj?.assignee.toLowerCase() !== w.assignee.toLowerCase()) continue;

@@ -553,8 +553,11 @@ export interface BoardWatcherConfig {
   assignee?: string;
   labels?: Record<string, string>;
   mention?: string;
+  ignoreActors?: string[];
   targetKind: "rex" | "xor_agent" | "webhook" | "attention";
   target: string;
+  authToken?: string;
+  authHeader?: string;
   promptTemplate?: string;
   cooldownSec?: number;
 }

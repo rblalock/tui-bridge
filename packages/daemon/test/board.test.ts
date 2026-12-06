@@ -372,6 +372,7 @@ describe("@tui-bridge/daemon Coordination Board", () => {
             events: ["task.created", "message.posted"],
             channels: ["ops", "dev/"],
             labels: { severity: "p0|p1" },
+            ignoreActors: ["self-bot"],
             targetKind: "attention",
             target: "cmd",
             cooldownSec: 60,
@@ -458,6 +459,16 @@ describe("@tui-bridge/daemon Coordination Board", () => {
       const replyEv = board.reply(tApi.thread.id, { author: "grok", body: "Following up" });
       assert.equal(replyEv.ok, true);
       assert.equal(board.matchWatchers(replyEv.event!).length, 0);
+
+      // ignoreActors prevents self-loops even on brand new threads
+      const selfTask = board.createThread({
+        channel: "ops",
+        title: "Self-posted P0 note",
+        kind: "task",
+        author: "self-bot",
+        labels: { severity: "p0" },
+      });
+      assert.equal(board.matchWatchers(selfTask.event).length, 0);
     } finally {
       store.stop();
     }

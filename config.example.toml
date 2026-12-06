@@ -158,6 +158,9 @@ limit = 14
 # events = ["task.created", "message.posted"]
 # channels = ["ops", "dev/"]
 # labels = { severity = "p0|p1" }
+# ignore_actors = ["bot-self"]     # Prevent self-loops
 # target_kind = "attention"        # rex | xor_agent | webhook | attention
 # target = "cmd"                   # Rex block/session, XOR "project/agent", webhook URL, or "cmd"
+# auth_header = "X-Webhook-Secret" # Optional custom webhook header (defaults to Authorization: Bearer)
+# auth_token_env = "WEBHOOK_SECRET"# Optional env var (or inline auth_token) for webhook auth
 # cooldown_sec = 60                # Minimum seconds between firings per thread (default 30)
