@@ -68,10 +68,28 @@ interface XorFileEntry {
   createdAt?: string | number;
 }
 
+interface XorNoteEntry {
+  id: number;
+  createdAt: string;
+  agent: string;
+  project: string;
+  kind: string;
+  subject: string;
+}
+
+interface XorNotesStats {
+  dbLabel: string;
+  total: number;
+  projects: number;
+  agents: number;
+}
+
 interface ContentCache {
   fetchedAt: number;
   kvEntries: XorKvEntry[];
   recentFiles: XorFileEntry[];
+  recentNotes: XorNoteEntry[];
+  notesStats: XorNotesStats | null;
 }
 
 let contentCache: ContentCache | null = null;
@@ -141,12 +159,39 @@ export function summarizeKvEntry(value: unknown): { preview: string; tag: string
 }
 
 function unwrapUntrusted<T>(payload: Record<string, unknown>): T | undefined {
-  // XOR wraps read data under `untrusted_content` (or directly in `data`)
+  // XOR wraps read data under `untrusted_content: { note, data }` (or directly in `data`)
   const uc = payload["untrusted_content"];
-  if (uc !== undefined) return uc as T;
+  if (uc !== undefined) {
+    if (uc && typeof uc === "object" && !Array.isArray(uc) && "data" in uc) {
+      return (uc as Record<string, unknown>)["data"] as T;
+    }
+    return uc as T;
+  }
   const data = payload["data"];
   if (data !== undefined) return data as T;
   return undefined;
+}
+
+function parseSqlRows(res: Record<string, unknown>): Array<Record<string, unknown>> {
+  const data = unwrapUntrusted<unknown>(res);
+  // `sql_read` returns `[{ columns: [...], rows: [[...], ...] }]`
+  const first = Array.isArray(data) ? (data[0] as Record<string, unknown> | undefined) : undefined;
+  const cols = Array.isArray(first?.["columns"]) ? (first!["columns"] as string[]) : null;
+  const rows = Array.isArray(first?.["rows"]) ? (first!["rows"] as unknown[][]) : null;
+  if (!cols || !rows) return [];
+  return rows.map((r) => {
+    const obj: Record<string, unknown> = {};
+    cols.forEach((c, i) => {
+      obj[c] = r[i];
+    });
+    return obj;
+  });
+}
+
+function parseUsdAmount(raw: string | undefined): number {
+  if (!raw) return 0;
+  const n = Number(raw.replace(/[^0-9.-]/g, ""));
+  return Number.isFinite(n) ? n : 0;
 }
 
 async function xorCall<T = Record<string, unknown>>(
@@ -188,6 +233,8 @@ export function buildXorDashboard(
   host: string,
   includeContents: boolean,
   defaultTab = "xor",
+  recentNotes: readonly XorNoteEntry[] = [],
+  notesStats: XorNotesStats | null = null,
 ): { widgets: CustomWidget[]; attention: AttentionItem[] } {
   const allResources: XorResource[] = [];
   const projects = Object.keys(stuff.resources ?? {}).sort((a, b) =>
@@ -250,10 +297,20 @@ export function buildXorDashboard(
       label: "Storage",
       value: `${stores.length} kv · ${dbs.length} sql · ${fileSpaces.length} files`,
     },
-    {
-      label: "Active",
-      value: `${pages.length}pg · ${schedules.length}cr · ${agents.length}ag · ${inboxes.length}in`,
-    },
+    ...(notesStats
+      ? [
+          {
+            label: "Memory DB",
+            value: `${notesStats.total.toLocaleString("en-US")} notes · ${notesStats.projects} proj · ${notesStats.agents} agents`,
+            tone: "accent" as const,
+          },
+        ]
+      : [
+          {
+            label: "Active",
+            value: `${pages.length}pg · ${schedules.length}cr · ${agents.length}ag · ${inboxes.length}in`,
+          },
+        ]),
   ];
 
   const accountRows: HostRow[] = projects.slice(0, 6).map((proj) => {
@@ -345,10 +402,27 @@ export function buildXorDashboard(
     rows: accountRows,
   };
 
-  // ── CARD 2: RECENTLY LEARNED (KV MEMORY) ───────────────────────────────────
-  const kvRows: HostRow[] = [];
-  if (kvEntries.length > 0) {
-    // Prioritize `memory/*` keys first, then alphabetical
+  // ── CARD 2: RECENTLY LEARNED (SQLITE NOTES + KV) ───────────────────────────
+  const learnedRows: HostRow[] = [];
+  if (recentNotes.length > 0) {
+    for (const n of recentNotes.slice(0, 16)) {
+      const ms = parseTimestampMs(n.createdAt);
+      const kindLower = n.kind.toLowerCase();
+      const tone: HostRow["tone"] =
+        kindLower.includes("decision") || kindLower.includes("preference")
+          ? "accent"
+          : kindLower.includes("lesson") || kindLower.includes("bug") || kindLower.includes("warn")
+            ? "warn"
+            : "normal";
+      learnedRows.push({
+        id: `note:${n.id}`,
+        primary: n.subject,
+        secondary: [n.project, n.kind].filter(Boolean).join(" · "),
+        right: [n.agent, ms ? formatAge(ms) : ""].filter(Boolean).join(" · "),
+        tone,
+      });
+    }
+  } else if (kvEntries.length > 0) {
     const ordered = [...kvEntries].sort((a, b) => {
       const am = a.key.startsWith("memory/") ? 0 : 1;
       const bm = b.key.startsWith("memory/") ? 0 : 1;
@@ -358,7 +432,7 @@ export function buildXorDashboard(
     for (const e of ordered.slice(0, 14)) {
       const { preview, tag } = summarizeKvEntry(e.value);
       const shortKey = e.key.replace(/^memory\//, "");
-      kvRows.push({
+      learnedRows.push({
         id: `kv:${e.project}:${e.store}:${e.key}`,
         primary: shortKey,
         secondary: preview,
@@ -368,7 +442,7 @@ export function buildXorDashboard(
     }
   } else {
     for (const st of stores.slice(0, 8)) {
-      kvRows.push({
+      learnedRows.push({
         id: `store:${st.resourceId}`,
         primary: st.project === "default" ? st.name : `${st.project}/${st.name}`,
         secondary: st.purpose || "Key-value store",
@@ -380,20 +454,22 @@ export function buildXorDashboard(
   const kvWidget: CustomWidget = {
     id: "xor-memory",
     pluginId: "xor",
-    title: "STORED MEMORY (KV)",
+    title: recentNotes.length > 0 ? "RECENTLY LEARNED" : "STORED MEMORY (KV)",
     subtitle:
-      kvEntries.length > 0
-        ? `${kvEntries.length} keys`
-        : includeContents
-          ? `${stores.length} store${stores.length === 1 ? "" : "s"}`
-          : "free-only mode",
+      notesStats
+        ? `${notesStats.total.toLocaleString("en-US")} notes · ${notesStats.dbLabel}`
+        : kvEntries.length > 0
+          ? `${kvEntries.length} keys`
+          : includeContents
+            ? `${stores.length} store${stores.length === 1 ? "" : "s"}`
+            : "free-only mode",
     defaultTab,
     priority: 20,
     keyValues:
-      kvRows.length === 0
-        ? [{ label: "Memory", value: "No KV entries saved yet", tone: "muted" }]
+      learnedRows.length === 0
+        ? [{ label: "Memory", value: "No memories saved yet", tone: "muted" }]
         : undefined,
-    rows: kvRows,
+    rows: learnedRows,
   };
 
   // ── CARD 3: PAGES & RECENT FILES ───────────────────────────────────────────
@@ -419,11 +495,12 @@ export function buildXorDashboard(
     const bm = parseTimestampMs(b.createdAt) ?? 0;
     return bm - am;
   });
-  for (const f of sortedFiles.slice(0, 10)) {
+  for (const f of sortedFiles.slice(0, 14)) {
     const ms = parseTimestampMs(f.createdAt);
+    const label = f.project !== "default" ? `${f.project}/${f.path}` : f.path;
     filePageRows.push({
       id: `file:${f.project}:${f.space}:${f.path}`,
-      primary: f.path,
+      primary: label,
       right: [formatBytes(f.size), ms ? formatAge(ms) : ""].filter(Boolean).join(" · "),
       tone: "normal",
     });
@@ -523,6 +600,20 @@ export function buildXorDashboard(
     });
   }
 
+  // When SQLite notes occupy Card 2, surface KV memory keys in Card 4 alongside automations & DBs
+  if (recentNotes.length > 0 && kvEntries.length > 0) {
+    for (const e of kvEntries.slice(0, 8)) {
+      const { preview, tag } = summarizeKvEntry(e.value);
+      autoRows.push({
+        id: `kv-card4:${e.project}:${e.store}:${e.key}`,
+        primary: `KV  ${e.key.replace(/^memory\//, "")}`,
+        secondary: preview,
+        right: tag || (e.project !== "default" ? e.project : ""),
+        tone: e.key.startsWith("memory/user/") ? "accent" : "normal",
+      });
+    }
+  }
+
   for (const db of dbs.slice(0, 4)) {
     autoRows.push({
       id: `db:${db.resourceId}`,
@@ -536,8 +627,11 @@ export function buildXorDashboard(
   const automationsWidget: CustomWidget = {
     id: "xor-automations",
     pluginId: "xor",
-    title: "AUTOMATIONS & DATA",
-    subtitle: `${agents.length} agt · ${schedules.length} cron · ${dbs.length} sql`,
+    title: agents.length + schedules.length + inboxes.length > 0 ? "AUTOMATIONS & DATA" : "KV & DATABASES",
+    subtitle:
+      agents.length + schedules.length + inboxes.length > 0
+        ? `${agents.length} agt · ${schedules.length} cron · ${dbs.length} sql`
+        : `${kvEntries.length} kv · ${dbs.length} sql`,
     defaultTab,
     priority: 40,
     keyValues:
@@ -593,18 +687,29 @@ export const xorPlugin = definePlugin({
         xorCall<XorMyStuff>(baseUrl, apiKey, "my_stuff", projectFilter ? { project: projectFilter } : {}),
       ]);
 
-      // Tier 2: Gentle 5-min cached reads for KV memory entries & recent files
+      // Tier 2: Gentle 5-min cached reads for KV memory entries, SQLite notes, & recent files
       let kvEntries: XorKvEntry[] = contentCache?.kvEntries ?? [];
       let recentFiles: XorFileEntry[] = contentCache?.recentFiles ?? [];
+      let recentNotes: XorNoteEntry[] = contentCache?.recentNotes ?? [];
+      let notesStats: XorNotesStats | null = contentCache?.notesStats ?? null;
       const cacheStale = !contentCache || Date.now() - contentCache.fetchedAt >= contentPollMs;
 
       if (includeContents && cacheStale) {
         const allRes = Object.values(stuff.resources ?? {}).flat().filter((r) => r.status !== "deleted");
-        const stores = allRes.filter((r) => r.kind === "store").slice(0, 3);
-        const spaces = allRes.filter((r) => r.kind === "files").slice(0, 3);
+        const byActivity = (a: XorResource, b: XorResource) =>
+          parseUsdAmount(b.usageThisMonthUsd) - parseUsdAmount(a.usageThisMonthUsd) ||
+          (parseTimestampMs(b.createdAt) ?? 0) - (parseTimestampMs(a.createdAt) ?? 0);
+
+        const stores = allRes.filter((r) => r.kind === "store").sort(byActivity).slice(0, 4);
+        const spaces = allRes.filter((r) => r.kind === "files").sort(byActivity).slice(0, 6);
+        const dbs = allRes.filter((r) => r.kind === "database").sort(byActivity);
+        const memoryDb =
+          dbs.find((d) => /memory|notes/i.test(`${d.name} ${d.purpose ?? ""}`)) ?? dbs[0];
 
         const nextKv: XorKvEntry[] = [];
         const nextFiles: XorFileEntry[] = [];
+        const nextNotes: XorNoteEntry[] = [];
+        let nextNotesStats: XorNotesStats | null = null;
 
         const jobs: Promise<void>[] = [];
         for (const st of stores) {
@@ -641,7 +746,7 @@ export const xorPlugin = definePlugin({
               op: "recent",
               project: sp.project,
               space: sp.name,
-              limit: 15,
+              limit: 10,
             })
               .then((res) => {
                 const list = unwrapUntrusted<
@@ -666,10 +771,55 @@ export const xorPlugin = definePlugin({
           );
         }
 
+        if (memoryDb) {
+          jobs.push(
+            Promise.all([
+              xorCall<Record<string, unknown>>(baseUrl, apiKey, "sql_read", {
+                op: "query",
+                project: memoryDb.project,
+                database: memoryDb.name,
+                sql: "SELECT count(*) AS total, count(DISTINCT project) AS projects, count(DISTINCT agent) AS agents FROM notes WHERE superseded_by IS NULL",
+              }),
+              xorCall<Record<string, unknown>>(baseUrl, apiKey, "sql_read", {
+                op: "query",
+                project: memoryDb.project,
+                database: memoryDb.name,
+                sql: "SELECT id, created_at, agent, project, kind, subject FROM notes WHERE superseded_by IS NULL ORDER BY id DESC LIMIT 18",
+              }),
+            ])
+              .then(([statsRes, rowsRes]) => {
+                const statRow = parseSqlRows(statsRes)[0];
+                if (statRow && typeof statRow["total"] === "number") {
+                  nextNotesStats = {
+                    dbLabel: `${memoryDb.project}/${memoryDb.name}`,
+                    total: Number(statRow["total"]),
+                    projects: Number(statRow["projects"] ?? 0),
+                    agents: Number(statRow["agents"] ?? 0),
+                  };
+                }
+                for (const r of parseSqlRows(rowsRes)) {
+                  if (typeof r["subject"] === "string") {
+                    nextNotes.push({
+                      id: Number(r["id"] ?? 0),
+                      createdAt: String(r["created_at"] ?? ""),
+                      agent: String(r["agent"] ?? ""),
+                      project: String(r["project"] ?? ""),
+                      kind: String(r["kind"] ?? ""),
+                      subject: r["subject"],
+                    });
+                  }
+                }
+              })
+              .catch(() => {}),
+          );
+        }
+
         await Promise.allSettled(jobs);
         kvEntries = nextKv;
         recentFiles = nextFiles;
-        contentCache = { fetchedAt: Date.now(), kvEntries, recentFiles };
+        recentNotes = nextNotes;
+        notesStats = nextNotesStats;
+        contentCache = { fetchedAt: Date.now(), kvEntries, recentFiles, recentNotes, notesStats };
       }
 
       const defaultTab = typeof cfg["tab"] === "string" && cfg["tab"].trim() ? cfg["tab"].trim().toLowerCase() : "xor";
@@ -682,6 +832,8 @@ export const xorPlugin = definePlugin({
         ctx.host,
         includeContents,
         defaultTab,
+        recentNotes,
+        notesStats,
       );
 
       lastXorOverview = {
@@ -694,6 +846,7 @@ export const xorPlugin = definePlugin({
         projects: Object.keys(stuff.resources ?? {}),
         kvCount: kvEntries.length,
         recentFilesCount: recentFiles.length,
+        notesStats,
       };
 
       return { customWidgets: widgets, attention };
