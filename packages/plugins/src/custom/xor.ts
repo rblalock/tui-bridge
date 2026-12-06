@@ -301,7 +301,7 @@ export function buildXorDashboard(
       ? [
           {
             label: "Memory DB",
-            value: `${notesStats.total.toLocaleString("en-US")} notes · ${notesStats.projects} proj · ${notesStats.agents} agents`,
+            value: `${notesStats.total.toLocaleString("en-US")} notes · ${notesStats.projects}p · ${notesStats.agents}a`,
             tone: "accent" as const,
           },
         ]
@@ -414,9 +414,10 @@ export function buildXorDashboard(
           : kindLower.includes("lesson") || kindLower.includes("bug") || kindLower.includes("warn")
             ? "warn"
             : "normal";
+      const cleanSubject = n.subject.replace(/^\d{4}-\d{2}-\d{2}\s+/, "");
       learnedRows.push({
         id: `note:${n.id}`,
-        primary: n.subject,
+        primary: cleanSubject,
         secondary: [n.project, n.kind].filter(Boolean).join(" · "),
         right: [n.agent, ms ? formatAge(ms) : ""].filter(Boolean).join(" · "),
         tone,
@@ -497,10 +498,13 @@ export function buildXorDashboard(
   });
   for (const f of sortedFiles.slice(0, 14)) {
     const ms = parseTimestampMs(f.createdAt);
-    const label = f.project !== "default" ? `${f.project}/${f.path}` : f.path;
+    const shortProj = f.project.replace(/^(?:repo-[a-z0-9-]+?-|project-)/i, "");
+    const parts = f.path.split("/").filter(Boolean);
+    const fileName = parts[parts.length - 1] ?? f.path;
+    const primary = f.project !== "default" ? `${shortProj}/${fileName}` : f.path;
     filePageRows.push({
       id: `file:${f.project}:${f.space}:${f.path}`,
-      primary: label,
+      primary,
       right: [formatBytes(f.size), ms ? formatAge(ms) : ""].filter(Boolean).join(" · "),
       tone: "normal",
     });
