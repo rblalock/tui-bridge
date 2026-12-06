@@ -12,7 +12,7 @@ Plugins **never draw raw terminal pixels or hardcode pages**. Each plugin return
 
 | Plugin Kind | Emits | Default Tab | Can Move to Other Tabs? |
 | :--- | :--- | :--- | :--- |
-| `agent-source` | `agents[]`, `recentAgents[]`, `bots[]` | `CMD` | Powers `CMD` (`BOARD`, `SPLIT`, `CARDS`, `GRAPH`, `RECENT`) |
+| `agent-source` | `agents[]`, `recentAgents[]`, `bots[]` | `CMD` | Powers `CMD` (`LANES`, `SPLIT`, `CARDS`, `GRAPH`, `RECENT`) |
 | `work-source` | `workLanes[]` | `WORK` | **Yes** — place on `WORK`, `DESK`, or any custom tab (`ops`, `biz`, etc.) |
 | `usage-source` | `usage` | `WORK` | **Yes** — reference as `"usage"` or `"usage-aggregator"` on any tab |
 | `host-source` | `hostSections[]` | `DESK` | **Yes** — place on `DESK`, `WORK`, or any custom tab |
@@ -29,7 +29,7 @@ Configure startup defaults in `~/.config/tui-bridge/config.toml`:
 ```toml
 [ui]
 theme = "obsidian"      # omarchy | obsidian | midnight | daylight | <custom-theme-name>
-cmd_mode = "board"      # board | split | cards | graph | recent
+cmd_mode = "lanes"      # lanes | split | cards | graph | recent
 usage_window = "7d"     # 24h | 7d | 30d | 90d
 default_tab = "cmd"     # cmd | work | desk | plugins | <custom-tab-id>
 show_sub_agents = false # false = SUBS: NESTED, true = SUBS: FLAT
@@ -108,7 +108,7 @@ Layout choices per tab (`layout = "..."`):
 - `auto`: Uses `columns` for `WORK` / lane-centric tabs and `grid` for `DESK` / multi-section tabs.
 
 ### Layout Limitations to Keep in Mind
-- **`CMD` (`agent-source`)** uses specialized multi-agent views (`BOARD`, `SPLIT`, `CARDS`, `GRAPH`, `RECENT`). Keep `id = "cmd"` in your tab bar for live coding agents.
+- **`CMD` (`agent-source`)** uses specialized multi-agent views (`LANES`, `SPLIT`, `CARDS`, `GRAPH`, `RECENT`). Keep `id = "cmd"` in your tab bar for live coding agents.
 - **Empty collapsible lanes** (such as `work-calendar` with 0 events today) automatically collapse into a sleek 1-line top bar when placed on a tab with other active widgets.
 - **Number shortcuts** map `1`–`9` to the first 9 visible tabs; all tabs are also clickable in the header bar and searchable via `/`.
 

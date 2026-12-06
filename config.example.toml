@@ -36,8 +36,8 @@ disabled = []
 [ui]
 # Default theme: omarchy | obsidian | midnight | daylight | <custom-theme-name>
 # theme = "obsidian"
-# Default CMD view: board | split | cards | graph | recent
-# cmd_mode = "board"
+# Default CMD view: lanes | split | cards | graph | recent
+# cmd_mode = "lanes"
 # Default usage window: 24h | 7d | 30d | 90d
 # usage_window = "7d"
 # Initial tab id on launch (cmd | work | desk | plugins | <custom-tab-id>)

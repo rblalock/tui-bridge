@@ -621,9 +621,9 @@ export function createBridgeView(
     const [topBar, mainRect] = split2(rect, "rows", [1, -1], 1);
     const agents = filteredAgents(snap);
 
-    // Clickable BOARD / SPLIT / CARDS / GRAPH / RECENT mode pills with underlined shortcut letters
+    // Clickable LANES / SPLIT / CARDS / GRAPH / RECENT mode pills with underlined shortcut letters
     const modes: Array<{ id: CmdMode; label: string; keyIdx: number }> = [
-      { id: "lanes", label: "BOARD", keyIdx: 0 },
+      { id: "lanes", label: "LANES", keyIdx: 0 },
       { id: "split", label: "SPLIT", keyIdx: 0 },
       { id: "cards", label: "CARDS", keyIdx: 0 },
       { id: "graph", label: "GRAPH", keyIdx: 0 },
@@ -2006,8 +2006,8 @@ export function createBridgeView(
           ["1-4 / click", "Switch tabs (CMD / WORK / DESK / PLUGINS)"],
           ["Click / Enter", "Inspect agent, open PR/task, click [ ] to complete Todoist"],
           ["/ or Ctrl+K", "Global fuzzy search"],
-          ["v", "Cycle CMD view: Board -> Split -> Cards"],
-          ["b / s / c / g / e", "CMD mode: Board / Split / Cards / Graph / Recent"],
+          ["v", "Cycle CMD view: Lanes -> Split -> Cards"],
+          ["l / s / c / g / e", "CMD mode: Lanes / Split / Cards / Graph / Recent"],
           ["w / click", "WORK Usage range: 24H / 7D / 30D / 90D"],
           ["[ / ]", "Focus previous / next Work lane"],
           ["m", "Cycle machine filter"],
@@ -2656,7 +2656,7 @@ export function createBridgeView(
           ? `${tabSpan} · [/] scroll · / search · q quit`
           : `${tabSpan} · v view · / search · ? help · q quit`
         : state.tab === "cmd"
-          ? `${tabSpan}   v board/split/cards   / search   t theme   m host   r sync   ? help   q quit`
+          ? `${tabSpan}   v lanes/split/cards   / search   t theme   m host   r sync   ? help   q quit`
           : state.tab === "board"
             ? `${tabSpan}   [/] chan   j/k thread   PgUp/Dn scroll   r reply   a approve   n task   p post   c chan   x done   q quit`
             : paged
@@ -3056,7 +3056,7 @@ export function createBridgeView(
             const idx = cycle.indexOf(state.cmdMode);
             const next = cycle[(idx + 1) % cycle.length] ?? "lanes";
             actions.setCmdMode(next);
-            setToast(`CMD · ${next === "lanes" ? "BOARD" : next.toUpperCase()}`);
+            setToast(`CMD · ${next.toUpperCase()}`);
             return true;
           }
           return false;

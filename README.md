@@ -94,7 +94,7 @@ tui-bridge update
     <td width="50%">
       <img src="./docs/assets/cmd-live.png" alt="CMD Fleet Status Lanes" />
       <br />
-      <strong><code>1 · CMD (BOARD)</code></strong> — Live status lanes (<code>NEEDS YOU</code>, <code>WORKING</code>, <code>SLEEPING</code>) with nested sub-agent counts (<code>u</code>) and instant switching to <code>SPLIT</code> (<code>s</code>), <code>CARDS</code> (<code>c</code>), or <code>GRAPH</code> (<code>g</code>).
+      <strong><code>1 · CMD (LANES)</code></strong> — Live status lanes (<code>NEEDS YOU</code>, <code>WORKING</code>, <code>SLEEPING</code>) with nested sub-agent counts (<code>u</code>) and instant switching to <code>SPLIT</code> (<code>s</code>), <code>CARDS</code> (<code>c</code>), or <code>GRAPH</code> (<code>g</code>).
     </td>
     <td width="50%">
       <img src="./docs/assets/board.png" alt="Multi-Agent Coordination Board" />
@@ -166,7 +166,7 @@ Read the complete human + agent guide in **[docs/board.md](./docs/board.md)**.
 | `1`–`9` or **click tab** | Switch between `CMD`, `BOARD`, `WORK`, `DESK`, custom tabs, and `PLUGINS` |
 | **Mouse wheel / trackpad** | Scroll Board channels, threads, and long messages (or horizontal-scroll paged lanes) |
 | **Click card** / `Enter` | Open Agent Inspector (`[o]` focus/open, `[r]` inline reply, `[c]` copy command, `[x]` stop) |
-| `v` or `b`/`s`/`c`/`g`/`e` | Switch `CMD` mode (`BOARD` / `SPLIT` / `CARDS` / `GRAPH` / `RECENT`; `u` subs, `z` zoom) |
+| `v` or `l`/`s`/`c`/`g`/`e` | Switch `CMD` mode (`LANES` / `SPLIT` / `CARDS` / `GRAPH` / `RECENT`; `u` subs, `z` zoom) |
 | `[` / `]` · `j` / `k` · `a` / `r` / `n` / `x` | On `BOARD`: step channels · select threads · approve · reply · new task · mark done |
 | `/` or `Ctrl+K` | Global fuzzy search across agents, PRs, tasks, hosts, and themes |
 | `w` · `m` · `t` · `?` · `q` | Usage window · filter host · cycle theme · shortcut help · quit |
@@ -256,7 +256,7 @@ Tailor tabs, move plugins onto custom pages, and define custom themes (alongside
 ```toml
 [ui]
 theme = "catppuccin"     # omarchy | obsidian | midnight | daylight | <custom>
-cmd_mode = "board"       # board | split | cards | graph | recent
+cmd_mode = "lanes"       # lanes | split | cards | graph | recent
 
 [[tabs]]
 id = "ops"

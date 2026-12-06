@@ -78,7 +78,7 @@ Every frame in `packages/tui/src/app.ts` executes in **two clean passes**, drive
 2. **Pass 2 — Typography & `definePrimitive` Controls (`primitives.ts`):**
    - Draws crisp text, 1px box-drawing dividers (`─`), thin left status rails (`▎`), and mounts every interactive control using `tui`'s `definePrimitive`:
      - `BridgeController` (global tab/mode/theme/host/palette/help/refresh state)
-     - `AgentGrid` (`BOARD` weighted status lanes, `SPLIT` tree + live inspector, `CARDS` grid, universal `buildAgentHierarchy` parent ↔ sub-agent nesting)
+     - `AgentGrid` (`LANES` weighted status lanes, `SPLIT` tree + live inspector, `CARDS` grid, universal `buildAgentHierarchy` parent ↔ sub-agent nesting)
      - `AgentGraphPrimitive` (nested topology graph, weighted columns, auto-zoom, paging)
      - `AgentInspectorPrimitive` (modal + inline Reply composer)
      - `WorkLanePrimitive` (Todoist checkboxes, GitHub PR velocity/CI, Calendar, custom work plugins)
