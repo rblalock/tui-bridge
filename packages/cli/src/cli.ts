@@ -307,11 +307,19 @@ async function runUi(cfg: BridgeConfig, flags: Record<string, string | boolean>)
         ) {
           return openExternalUrl(actionUrl, { preferRex: isRunningInRex() });
         }
-        if (client) return client.runAction(act.pluginId, act.id, act.args, act.host);
-        if (embeddedDaemon) {
-          return embeddedDaemon.store.runAction(act.pluginId, act.id, act.args, act.host);
+        const res = client
+          ? await client.runAction(act.pluginId, act.id, act.args, act.host)
+          : embeddedDaemon
+            ? await embeddedDaemon.store.runAction(act.pluginId, act.id, act.args, act.host)
+            : { ok: false, message: "No daemon available" };
+        const returnedUrl =
+          res.ok && res.data && typeof res.data === "object" && typeof (res.data as Record<string, unknown>)["url"] === "string"
+            ? String((res.data as Record<string, unknown>)["url"])
+            : "";
+        if (returnedUrl && !isLoopbackUrl(returnedUrl)) {
+          await openExternalUrl(returnedUrl, { preferRex: isRunningInRex() });
         }
-        return { ok: false, message: "No daemon available" };
+        return res;
       },
       onQuit: () => {
         rexReporter.clear();

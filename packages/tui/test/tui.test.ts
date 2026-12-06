@@ -967,5 +967,47 @@ foreground = "#171717"
     app.click(windyCol, windyRowIdx);
     app.settle();
     assert.deepEqual(openedUrls, ["https://www.windy.com/test"]);
+
+    // Verify clicking a HostRow with `detail` opens the interactive Detail Inspector Modal
+    const detailSnap: BridgeSnapshot = {
+      ...base,
+      customWidgets: [
+        {
+          id: "xor-memory",
+          pluginId: "xor",
+          title: "RECENTLY LEARNED",
+          defaultTab: "xor",
+          priority: 10,
+          rows: [
+            {
+              id: "note-1",
+              primary: "Always test live clicks",
+              right: "Claude · 1h",
+              detail: {
+                title: "Always test live clicks",
+                subtitle: "tui-bridge · lesson · by Claude",
+                body: "Clicking a note row opens the full detail modal with scrolling and copy support.",
+              },
+            },
+          ],
+        },
+      ],
+    };
+    const xState = createInitialUiState("obsidian");
+    xState.tab = "xor";
+    const xView = createBridgeView(() => detailSnap, xState);
+    const xApp = createTestApp({ columns: 120, rows: 30, view: xView.view, keys: xView.keys, mouse: true });
+    xApp.settle();
+    const xLines = xApp.screen();
+    const noteRowIdx = xLines.findIndex((l) => l.includes("Always test live clicks"));
+    assert.ok(noteRowIdx >= 0);
+    xApp.click(xLines[noteRowIdx]!.indexOf("Always test live clicks") + 2, noteRowIdx);
+    xApp.settle();
+    assert.ok(xState.inspectedRow);
+    const modalScreen = xApp.screen().join("\n");
+    assert.match(modalScreen, /full detail modal with scrolling/);
+    xApp.press("escape");
+    xApp.settle();
+    assert.equal(xState.inspectedRow, null);
   });
 });

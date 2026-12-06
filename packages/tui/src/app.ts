@@ -2,6 +2,7 @@ import {
   formatAge,
   type AgentItem,
   type BridgeSnapshot,
+  type HostRow,
   type PluginActionRef,
   type PluginActionResult,
   type UiConfig,
@@ -95,6 +96,8 @@ export interface BridgeUiState {
   paletteIndex: number;
   helpOpen: boolean;
   inspectorAgent: AgentItem | null;
+  inspectedRow: HostRow | null;
+  inspectedRowScroll: number;
   toast: string;
   toastAt: number;
   connected: boolean;
@@ -128,6 +131,8 @@ export function createInitialUiState(
     paletteIndex: 0,
     helpOpen: false,
     inspectorAgent: null,
+    inspectedRow: null,
+    inspectedRowScroll: 0,
     toast: "",
     toastAt: 0,
     connected: true,
@@ -436,6 +441,7 @@ export function createBridgeView(
         (root) => AgentInspectorPrimitive.Modal(root, frame.rect),
       );
     }
+    if (state.inspectedRow) drawRowInspector(frame, pal);
     if (state.paletteOpen) drawCommandPalette(frame, snap, pal);
     if (state.helpOpen) drawHelpDialog(frame, pal);
   }
@@ -892,6 +898,10 @@ export function createBridgeView(
             pal,
             omitHostSuffix: Boolean(entry.inHostLane),
             onRowAction: (act) => actions.runAction(act),
+            onInspectRow: (row) => {
+              state.inspectedRow = row;
+              state.inspectedRowScroll = 0;
+            },
           },
           (root) => DeskSectionPrimitive.Panel(root, entry.rect),
         );
@@ -1786,6 +1796,131 @@ export function createBridgeView(
     }
   }
 
+  function wrapTextLines(raw: string, maxCols: number): string[] {
+    const out: string[] = [];
+    const width = Math.max(12, maxCols);
+    for (const para of raw.split(/\r?\n/)) {
+      if (para.length === 0) {
+        out.push("");
+        continue;
+      }
+      let rest = para;
+      while (rest.length > width) {
+        let cut = rest.lastIndexOf(" ", width);
+        if (cut < Math.floor(width * 0.4)) cut = width;
+        out.push(rest.slice(0, cut).trimEnd());
+        rest = rest.slice(cut).trimStart();
+      }
+      out.push(rest);
+    }
+    return out;
+  }
+
+  function drawRowInspector(frame: Frame, pal: SurfacePalette): void {
+    const row = state.inspectedRow;
+    const detail = row?.detail;
+    if (!row || !detail) return;
+
+    const w = Math.min(96, Math.max(50, frame.rect.columns - 8));
+    const h = Math.min(28, Math.max(12, frame.rect.rows - 4));
+    const box = center(frame.rect, w, h);
+
+    // Click outside dismisses modal; click inside absorbs background
+    clickRegions.push({
+      rect: frame.rect,
+      onClick: () => {
+        state.inspectedRow = null;
+        state.inspectedRowScroll = 0;
+      },
+    });
+    clickRegions.push({ rect: box, onClick: () => {} });
+
+    paint(frame, box, inkOn(pal.text, pal.panel));
+    drawBox(frame.cells, box, {
+      border: "rounded",
+      title: truncate(detail.title, Math.max(10, box.columns - 6)),
+      style: frame.styles.style(inkOn(pal.blue, pal.panel)),
+      titleStyle: frame.styles.style(inkOn(pal.white, pal.panel, { bold: true })),
+    });
+
+    const inner = inset(box, 1);
+    const ix = inner.x + 1;
+    const iw = Math.max(10, inner.columns - 2);
+    let y = inner.y;
+    const footerY = inner.y + inner.rows - 1;
+
+    if (detail.subtitle && y < footerY - 2) {
+      text(frame, ix, y++, truncate(detail.subtitle, iw), inkOn(pal.teal, pal.panel, { bold: true }));
+    }
+
+    if (detail.meta && detail.meta.length > 0 && y < footerY - 2) {
+      const metaLine = detail.meta.map((m) => `${m.label}: ${m.value}`).join("  ·  ");
+      text(frame, ix, y++, truncate(metaLine, iw), inkOn(pal.muted, pal.panel));
+    }
+
+    if (y > inner.y && y < footerY - 1) {
+      text(frame, ix, y++, "─".repeat(iw), inkOn(pal.grid, pal.panel));
+    }
+
+    const bodyRows = Math.max(1, footerY - y - 1);
+    const wrapped = wrapTextLines(detail.body || "(empty)", iw);
+    const maxScroll = Math.max(0, wrapped.length - bodyRows);
+    state.inspectedRowScroll = Math.max(0, Math.min(state.inspectedRowScroll, maxScroll));
+
+    for (let i = 0; i < bodyRows && state.inspectedRowScroll + i < wrapped.length; i++) {
+      const line = wrapped[state.inspectedRowScroll + i]!;
+      text(frame, ix, y + i, truncate(line, iw), inkOn(pal.text, pal.panel));
+    }
+
+    // Bottom action bar inside modal
+    text(frame, ix, footerY - 1, "─".repeat(iw), inkOn(pal.grid, pal.panel));
+    let bx = ix;
+    const addModalBtn = (label: string, fgColor: number, onClick: () => void) => {
+      const pill = ` ${label} `;
+      const bw = widthOf(pill);
+      if (bx + bw > ix + iw) return;
+      text(frame, bx, footerY, pill, inkOn(fgColor, pal.raised, { bold: true }));
+      clickRegions.push({
+        rect: { x: bx, y: footerY, columns: bw, rows: 1 },
+        onClick,
+      });
+      bx += bw + 1;
+    };
+
+    const primaryAction = row.actions?.[0];
+    if (primaryAction || detail.url) {
+      addModalBtn("o Open", pal.teal, () => {
+        if (primaryAction) {
+          actions.runAction(primaryAction);
+        } else if (detail.url) {
+          actions.runAction({
+            id: "open_url",
+            pluginId: "core",
+            label: "Open URL",
+            args: { url: detail.url },
+          });
+        }
+      });
+    }
+    addModalBtn("c Copy", pal.blue, () => {
+      const textToCopy = detail.copyText ?? `${detail.title}\n\n${detail.body}`;
+      frame.copy(textToCopy);
+      setToast(`Copied · ${truncate(detail.title, 36)}`);
+    });
+    addModalBtn("Esc Close", pal.muted, () => {
+      state.inspectedRow = null;
+      state.inspectedRowScroll = 0;
+    });
+
+    if (maxScroll > 0) {
+      const pos = `↑/↓ ${state.inspectedRowScroll + 1}/${maxScroll + 1}`;
+      const px = ix + Math.max(0, iw - widthOf(pos));
+      if (px > bx) {
+        text(frame, px, footerY, pos, inkOn(pal.faint, pal.panel));
+      }
+    }
+  }
+
   function drawHelpDialog(frame: Frame, pal: SurfacePalette): void {
     const w = Math.min(70, Math.max(44, frame.rect.columns - 6));
     const h = Math.min(16, Math.max(12, frame.rect.rows - 4));
@@ -1952,6 +2087,47 @@ export function createBridgeView(
     if (matchesShortcut(key, "ctrl+k")) {
       if (state.paletteOpen) actions.closePalette();
       else actions.openPalette();
+      return true;
+    }
+
+    if (state.inspectedRow) {
+      const row = state.inspectedRow;
+      const detail = row.detail;
+      if (key.name === "escape" || (key.name === "char" && key.text === "q")) {
+        state.inspectedRow = null;
+        state.inspectedRowScroll = 0;
+        return true;
+      }
+      if (key.name === "down" || (key.name === "char" && key.text === "j") || key.mouse?.action === "scroll-down") {
+        state.inspectedRowScroll += 2;
+        return true;
+      }
+      if (key.name === "up" || (key.name === "char" && key.text === "k") || key.mouse?.action === "scroll-up") {
+        state.inspectedRowScroll = Math.max(0, state.inspectedRowScroll - 2);
+        return true;
+      }
+      if (key.name === "pagedown") {
+        state.inspectedRowScroll += 10;
+        return true;
+      }
+      if (key.name === "pageup") {
+        state.inspectedRowScroll = Math.max(0, state.inspectedRowScroll - 10);
+        return true;
+      }
+      if (key.name === "char" && key.text === "c" && detail) {
+        const textToCopy = detail.copyText ?? `${detail.title}\n\n${detail.body}`;
+        frame.copy(textToCopy);
+        setToast(`Copied · ${truncate(detail.title, 36)}`);
+        return true;
+      }
+      if (key.name === "char" && key.text === "o" && detail) {
+        const act = row.actions?.[0];
+        if (act) actions.runAction(act);
+        else if (detail.url) {
+          actions.runAction({ id: "open_url", pluginId: "core", label: "Open URL", args: { url: detail.url } });
+        }
+        return true;
+      }
       return true;
     }
 

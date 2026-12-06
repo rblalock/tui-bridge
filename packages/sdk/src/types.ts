@@ -212,6 +212,15 @@ export interface HostMeter {
   axisLabels?: string[];
 }
 
+export interface HostRowDetail {
+  title: string;
+  subtitle?: string;
+  body: string;
+  meta?: Array<{ label: string; value: string }>;
+  copyText?: string;
+  url?: string;
+}
+
 export interface HostRow {
   id: string;
   primary: string;
@@ -220,6 +229,8 @@ export interface HostRow {
   tone?: WorkItemTone;
   hiddenByDefault?: boolean;
   actions?: PluginActionRef[];
+  /** Optional rich detail payload shown in an interactive modal when the user clicks the row. */
+  detail?: HostRowDetail;
 }
 
 export interface HostSection {

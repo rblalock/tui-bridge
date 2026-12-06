@@ -75,6 +75,9 @@ interface XorNoteEntry {
   project: string;
   kind: string;
   subject: string;
+  body?: string;
+  tags?: string;
+  source?: string;
 }
 
 interface XorNotesStats {
@@ -415,12 +418,25 @@ export function buildXorDashboard(
             ? "warn"
             : "normal";
       const cleanSubject = n.subject.replace(/^\d{4}-\d{2}-\d{2}\s+/, "");
+      const bodyText = (n.body || "").trim() || n.subject;
       learnedRows.push({
         id: `note:${n.id}`,
         primary: cleanSubject,
         secondary: [n.project, n.kind].filter(Boolean).join(" · "),
         right: [n.agent, ms ? formatAge(ms) : ""].filter(Boolean).join(" · "),
         tone,
+        detail: {
+          title: cleanSubject,
+          subtitle: `${n.project} · ${n.kind} · by ${n.agent}`,
+          meta: [
+            ...(n.createdAt ? [{ label: "Saved", value: n.createdAt.replace("T", " ").replace(/Z$/, " UTC") }] : []),
+            ...(n.tags ? [{ label: "Tags", value: n.tags }] : []),
+            ...(n.source ? [{ label: "Source", value: n.source }] : []),
+          ],
+          body: bodyText,
+          copyText: `${n.subject}\n\n${bodyText}`,
+          url: `${baseUrl.replace(/\/$/, "")}/account`,
+        },
       });
     }
   } else if (kvEntries.length > 0) {
@@ -433,12 +449,21 @@ export function buildXorDashboard(
     for (const e of ordered.slice(0, 14)) {
       const { preview, tag } = summarizeKvEntry(e.value);
       const shortKey = e.key.replace(/^memory\//, "");
+      const fullJson =
+        typeof e.value === "string" ? e.value : JSON.stringify(e.value, null, 2);
       learnedRows.push({
         id: `kv:${e.project}:${e.store}:${e.key}`,
         primary: shortKey,
         secondary: preview,
         right: tag || (e.project !== "default" ? e.project : ""),
         tone: e.key.startsWith("memory/user/") ? "accent" : "normal",
+        detail: {
+          title: e.key,
+          subtitle: `KV store · ${e.project}/${e.store}`,
+          body: fullJson,
+          copyText: fullJson,
+          url: `${baseUrl.replace(/\/$/, "")}/account`,
+        },
       });
     }
   } else {
@@ -507,6 +532,25 @@ export function buildXorDashboard(
       primary,
       right: [formatBytes(f.size), ms ? formatAge(ms) : ""].filter(Boolean).join(" · "),
       tone: "normal",
+      actions: [
+        {
+          id: "open_file",
+          pluginId: "xor",
+          label: "Open / Download File",
+          args: { project: f.project, space: f.space, path: f.path },
+        },
+      ],
+      detail: {
+        title: fileName,
+        subtitle: `${f.project}/${f.space}`,
+        meta: [
+          ...(f.size !== undefined ? [{ label: "Size", value: formatBytes(f.size) }] : []),
+          ...(f.contentType ? [{ label: "Type", value: f.contentType }] : []),
+          ...(ms ? [{ label: "Saved", value: `${formatAge(ms)} ago` }] : []),
+        ],
+        body: `Path: ${f.path}\nProject: ${f.project}\nSpace: ${f.space}\n\nPress [o] or click "Open" to generate a temporary download link and open it in your browser.`,
+        copyText: f.path,
+      },
     });
   }
 
@@ -608,12 +652,21 @@ export function buildXorDashboard(
   if (recentNotes.length > 0 && kvEntries.length > 0) {
     for (const e of kvEntries.slice(0, 8)) {
       const { preview, tag } = summarizeKvEntry(e.value);
+      const fullJson =
+        typeof e.value === "string" ? e.value : JSON.stringify(e.value, null, 2);
       autoRows.push({
         id: `kv-card4:${e.project}:${e.store}:${e.key}`,
         primary: `KV  ${e.key.replace(/^memory\//, "")}`,
         secondary: preview,
         right: tag || (e.project !== "default" ? e.project : ""),
         tone: e.key.startsWith("memory/user/") ? "accent" : "normal",
+        detail: {
+          title: e.key,
+          subtitle: `KV store · ${e.project}/${e.store}`,
+          body: fullJson,
+          copyText: fullJson,
+          url: `${baseUrl.replace(/\/$/, "")}/account`,
+        },
       });
     }
   }
@@ -625,6 +678,12 @@ export function buildXorDashboard(
       secondary: db.purpose || "SQLite database",
       right: db.usageThisMonthUsd || "",
       tone: "muted",
+      detail: {
+        title: `SQLite · ${db.project}/${db.name}`,
+        subtitle: db.usageThisMonthUsd ? `Usage this month: ${db.usageThisMonthUsd}` : "SQLite database",
+        body: db.purpose || "Default SQLite database for this project.",
+        url: `${baseUrl.replace(/\/$/, "")}/account`,
+      },
     });
   }
 
@@ -788,7 +847,7 @@ export const xorPlugin = definePlugin({
                 op: "query",
                 project: memoryDb.project,
                 database: memoryDb.name,
-                sql: "SELECT id, created_at, agent, project, kind, subject FROM notes WHERE superseded_by IS NULL ORDER BY id DESC LIMIT 18",
+                sql: "SELECT id, created_at, agent, project, kind, subject, substr(body, 1, 2000) AS body, tags, source FROM notes WHERE superseded_by IS NULL ORDER BY id DESC LIMIT 18",
               }),
             ])
               .then(([statsRes, rowsRes]) => {
@@ -810,6 +869,9 @@ export const xorPlugin = definePlugin({
                       project: String(r["project"] ?? ""),
                       kind: String(r["kind"] ?? ""),
                       subject: r["subject"],
+                      body: typeof r["body"] === "string" ? r["body"] : undefined,
+                      tags: typeof r["tags"] === "string" ? r["tags"] : undefined,
+                      source: typeof r["source"] === "string" ? r["source"] : undefined,
                     });
                   }
                 }
@@ -875,6 +937,39 @@ export const xorPlugin = definePlugin({
       run: async (_ctx, args) => {
         if (typeof args["url"] === "string") return openExternalUrl(args["url"]);
         return { ok: false, message: "Missing URL" };
+      },
+    },
+    open_file: {
+      id: "open_file",
+      description: "Generate a temporary download link for an XOR file and open it",
+      run: async (ctx, args) => {
+        const cfg = getXorConfig(ctx);
+        const apiKey = resolveApiKey(cfg);
+        if (!apiKey) return { ok: false, message: "Missing XOR API key" };
+        const baseUrl = String(cfg["base_url"] || "https://systemofreason.com");
+        const project = String(args["project"] || "default");
+        const space = String(args["space"] || "default");
+        const path = String(args["path"] || "");
+        if (!path) return { ok: false, message: "Missing file path" };
+        try {
+          const res = await xorCall<Record<string, unknown>>(baseUrl, apiKey, "files_read", {
+            op: "download_link",
+            project,
+            space,
+            path,
+          });
+          const data = unwrapUntrusted<Record<string, unknown>>(res) ?? res;
+          const url =
+            (typeof data["url"] === "string" && data["url"]) ||
+            (typeof data["download_url"] === "string" && data["download_url"]) ||
+            (typeof (res["fields"] as Record<string, unknown> | undefined)?.["url"] === "string" &&
+              String((res["fields"] as Record<string, unknown>)["url"])) ||
+            "";
+          if (!url) return { ok: false, message: "Could not obtain download link" };
+          return { ok: true, message: `Opened ${path}`, data: { url } };
+        } catch (err) {
+          return { ok: false, message: err instanceof Error ? err.message : String(err) };
+        }
       },
     },
   },

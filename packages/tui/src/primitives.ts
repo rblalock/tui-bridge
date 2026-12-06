@@ -2294,6 +2294,7 @@ export interface DeskSectionProps extends RootProps {
   pal: SurfacePalette;
   omitHostSuffix?: boolean;
   onRowAction?: (action: PluginActionRef) => void;
+  onInspectRow?: (row: NonNullable<HostSection["rows"]>[number]) => void;
 }
 
 const deskMeterSprings = new Map<string, Spring>();
@@ -2792,11 +2793,16 @@ export const DeskSectionPrimitive = definePrimitive<
         if (!m || m.action !== "press" || m.button !== "left") return false;
         const { rect, props } = part;
         const sec = props.section;
-        if (!props.onRowAction || !sec.rows?.length) return false;
+        if (!sec.rows?.length) return false;
         const layout = layoutDeskSection(rect, sec);
         for (const { row, y } of layout.rows) {
+          if (m.y !== y) continue;
+          if (row.detail && props.onInspectRow) {
+            props.onInspectRow(row);
+            return true;
+          }
           const act = row.actions?.[0];
-          if (m.y === y && act) {
+          if (act && props.onRowAction) {
             props.onRowAction(act);
             return true;
           }
