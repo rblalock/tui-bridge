@@ -1262,5 +1262,33 @@ foreground = "#171717"
     app.settle();
     assert.ok(calls.some((c) => c.id === "ensure_channel" && c.args["channel"] === "dev/api"));
     assert.equal(state.boardFilter, "dev/api");
+
+    // Mouse wheel scrolling on a long Board thread scrolls boardDetailScroll and renders scrollbar
+    state.boardFilter = "all";
+    state.boardSelectedThreadId = "th_prop1";
+    state.boardDetailScroll = 0;
+    const longLines = Array.from({ length: 45 }, (_, i) => `Line ${String(i + 1).padStart(2, "0")}: detailed thread update`).join("\n");
+    state.boardThreadMessages["th_prop1"] = [
+      {
+        id: "msg_long",
+        threadId: "th_prop1",
+        author: "engineer-bot",
+        body: longLines,
+        createdAt: now - 30_000,
+      },
+    ];
+    app.resize(150, 34);
+    app.settle();
+    const beforeScroll = app.screen().join("\n");
+    assert.match(beforeScroll, /Line 01:/);
+    assert.match(beforeScroll, /┃/);
+
+    // Wheel down over Col 3 (detailRect is x ~ 75..149) -> scrolls messages down
+    app.input("\x1b[<65;110;15M");
+    app.settle();
+    assert.ok(state.boardDetailScroll > 0, "mouse wheel down should increment boardDetailScroll");
+    app.input("\x1b[<64;110;15M");
+    app.settle();
+    assert.equal(state.boardDetailScroll, 0, "mouse wheel up should scroll back to top");
   });
 });

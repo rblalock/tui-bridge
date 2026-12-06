@@ -166,6 +166,11 @@ interface ClickRegion {
   onClick: () => void;
 }
 
+interface ScrollRegion {
+  rect: Rect;
+  onScroll: (delta: number) => void;
+}
+
 export function createBridgeView(
   getSnapshot: () => BridgeSnapshot,
   state: BridgeUiState,
@@ -176,6 +181,7 @@ export function createBridgeView(
   const surface = new PixelSurface();
   let liveOmarchyPalette: SurfacePalette | null = loadOmarchyPalette();
   let clickRegions: ClickRegion[] = [];
+  let scrollRegions: ScrollRegion[] = [];
   const customThemeNames = Object.keys(uiConfig?.themes ?? {});
 
   function activeTabs(snap?: BridgeSnapshot): ResolvedTab[] {
@@ -344,6 +350,7 @@ export function createBridgeView(
     const tier = layoutTierOf(frame.rect);
     const [headerRect, bodyRect, footerRect] = split3(frame.rect, "rows", [2, -1, 1]);
     clickRegions = [];
+    scrollRegions = [];
 
     const activeTab = currentTabSpec();
     const isWidgetTab = activeTab.kind === "work" || activeTab.kind === "desk" || activeTab.kind === "custom";
@@ -2162,6 +2169,12 @@ export function createBridgeView(
 
     // ── COL 1: CHANNELS & QUEUE FILTERS ──
     if (chRect) {
+      scrollRegions.push({
+        rect: chRect,
+        onScroll: (delta) => {
+          stepBoardFilter(snap, delta > 0 ? 1 : -1);
+        },
+      });
       const ix = chRect.x + 2;
       const iw = Math.max(8, chRect.columns - 4);
       const maxY = chRect.y + chRect.rows - 1;
@@ -2278,6 +2291,12 @@ export function createBridgeView(
 
     // ── COL 2: THREADS, TASKS & PROPOSALS LIST ──
     {
+      scrollRegions.push({
+        rect: listRect,
+        onScroll: (delta) => {
+          stepBoardThread(snap, delta > 0 ? 1 : -1);
+        },
+      });
       const ix = listRect.x + 2;
       const iw = Math.max(8, listRect.columns - 4);
       const maxY = listRect.y + listRect.rows - 1;
@@ -2392,6 +2411,12 @@ export function createBridgeView(
 
     // ── COL 3: THREAD INSPECTOR, MESSAGES & COMPOSER ──
     if (detailRect) {
+      scrollRegions.push({
+        rect: detailRect,
+        onScroll: (delta) => {
+          state.boardDetailScroll = Math.max(0, state.boardDetailScroll + delta * 3);
+        },
+      });
       const ix = detailRect.x + 2;
       const iw = Math.max(10, detailRect.columns - 4);
       const maxY = detailRect.y + detailRect.rows - 1;
@@ -2457,10 +2482,11 @@ export function createBridgeView(
               .join("  ·  ");
             writeOnPanel(frame, ix, y++, iw, extras, pal.muted, pal.panel);
           }
-          writeOnPanel(frame, ix, y++, iw, "─".repeat(iw), pal.grid, pal.panel);
-
+          const dividerY = y++;
           const composerRows = state.boardComposerMode ? 3 : 0;
           const bodyMaxY = footerY - 1 - composerRows;
+          const availRows = Math.max(1, bodyMaxY - y);
+          const textW = Math.max(8, iw - 2);
           const msgs = state.boardThreadMessages[selected.id] ?? (selected.latestMessage ? [selected.latestMessage] : []);
           const renderedLines: Array<{ text: string; tone: number; bold?: boolean }> = [];
           for (const m of msgs) {
@@ -2470,18 +2496,51 @@ export function createBridgeView(
               tone: m.author === "scheduler" ? pal.amber : pal.blue,
               bold: true,
             });
-            for (const wl of wrapTextLines(m.body, iw)) {
+            for (const wl of wrapTextLines(m.body, textW)) {
               renderedLines.push({ text: wl, tone: pal.text });
             }
             renderedLines.push({ text: "", tone: pal.muted });
           }
 
-          const availRows = Math.max(1, bodyMaxY - y);
           const maxScroll = Math.max(0, renderedLines.length - availRows);
           state.boardDetailScroll = Math.max(0, Math.min(state.boardDetailScroll, maxScroll));
+
+          if (maxScroll > 0) {
+            const scrollLabel = ` ↑/↓ ${state.boardDetailScroll + 1}/${maxScroll + 1} `;
+            const lineW = Math.max(0, iw - widthOf(scrollLabel));
+            writeOnPanel(frame, ix, dividerY, iw, "─".repeat(lineW) + scrollLabel, pal.grid, pal.panel);
+            text(frame, ix + lineW, dividerY, scrollLabel, inkOn(pal.muted, pal.panel));
+          } else {
+            writeOnPanel(frame, ix, dividerY, iw, "─".repeat(iw), pal.grid, pal.panel);
+          }
+
           for (let i = 0; i < availRows && state.boardDetailScroll + i < renderedLines.length; i++) {
             const ln = renderedLines[state.boardDetailScroll + i]!;
-            writeOnPanel(frame, ix, y + i, iw, ln.text, ln.tone, pal.panel, { bold: ln.bold });
+            writeOnPanel(frame, ix, y + i, maxScroll > 0 ? textW : iw, ln.text, ln.tone, pal.panel, { bold: ln.bold });
+          }
+
+          if (maxScroll > 0 && detailRect.columns >= 8) {
+            const barX = detailRect.x + detailRect.columns - 2;
+            const thumb = Math.max(1, Math.round((availRows * availRows) / renderedLines.length));
+            const top = Math.round(((availRows - thumb) * state.boardDetailScroll) / maxScroll);
+            for (let row = 0; row < availRows; row++) {
+              const inThumb = row >= top && row < top + thumb;
+              text(
+                frame,
+                barX,
+                y + row,
+                inThumb ? "┃" : "│",
+                inkOn(inThumb ? pal.teal : pal.grid, pal.panel),
+              );
+              const targetOffset =
+                availRows <= 1 ? 0 : Math.round((row / (availRows - 1)) * maxScroll);
+              clickRegions.push({
+                rect: { x: barX, y: y + row, columns: 1, rows: 1 },
+                onClick: () => {
+                  state.boardDetailScroll = targetOffset;
+                },
+              });
+            }
           }
         }
 
@@ -2677,6 +2736,29 @@ export function createBridgeView(
         actions.selectWorkLane(state.activeWorkLaneIndex + 1);
       }
       return true;
+    }
+
+    // Handle vertical mouse wheel / trackpad scroll on custom ScrollRegions (top-most wins!)
+    if (!state.inspectedRow && (key.mouse?.action === "scroll-down" || key.mouse?.action === "scroll-up")) {
+      const delta = key.mouse.action === "scroll-down" ? 1 : -1;
+      for (let i = scrollRegions.length - 1; i >= 0; i--) {
+        const region = scrollRegions[i]!;
+        const r = region.rect;
+        if (
+          key.mouse.x >= r.x &&
+          key.mouse.x < r.x + r.columns &&
+          key.mouse.y >= r.y &&
+          key.mouse.y < r.y + r.rows
+        ) {
+          region.onScroll(delta);
+          return true;
+        }
+      }
+      if (currentTabSpec().kind === "board") {
+        state.boardDetailScroll = Math.max(0, state.boardDetailScroll + delta * 3);
+        return true;
+      }
+      return false;
     }
 
     // Handle left-click on custom interactive regions (top-most drawn region wins!)
