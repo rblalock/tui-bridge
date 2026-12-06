@@ -62,7 +62,7 @@ flowchart LR
 2. **Normalization:** Every plugin returns a `PluginCollectResult` (`agents`, `recentAgents`, `bots`, `workLanes`, `usage`, `hostSections`, `customWidgets`, `attention`). Nothing writes terminal UI directly.
 3. **Multi-Machine Federation:**
    - **Standalone:** `tui-bridge` connects to a running local daemon over Unix socket, or transparently spawns an in-process embedded daemon if none is running.
-   - **Hub + Spoke (Tailscale):** Spokes initiate outbound WebSockets to `wss://<hub>.<tailnet>.ts.net/ws/spoke`, pushing `NodeSnapshot`s whenever state changes. Sleeping laptops never stall Hub polling and transition cleanly to `offline` on disconnect.
+   - **Hub + Spoke (Tailscale):** Spokes initiate outbound WebSockets to `wss://<hub>.<tailnet>.ts.net/ws/spoke`, pushing `NodeSnapshot`s whenever state changes. Sleeping laptops never stall Hub polling and transition cleanly to `offline` on disconnect. Launching `tui-bridge`, `tui-bridge status`, or `tui-bridge mcp` on a spoke automatically targets `hub_url` so the full fleet appears everywhere (falling back to the local Unix socket if offline; pass `--local` to force local-only).
    - **Usage Merge:** Token & cost totals sum across machines (`byHost` + `topModels`), while account-wide subscription quotas deduplicate instead of double-counting.
    - **Action Routing:** Clicking an action or calling MCP `run_action` with a target `host` routes locally on the Hub or forwards the RPC down the target spoke's WebSocket.
 

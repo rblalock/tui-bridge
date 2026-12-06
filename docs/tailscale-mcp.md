@@ -46,6 +46,8 @@ tui-bridge service install
 
 Spokes push live `NodeSnapshot` updates over outbound WebSockets (`/ws/spoke`) whenever local agents, usage, or host metrics change, reconnect automatically after sleep/wake, and execute targeted actions forwarded from the Hub.
 
+Running `tui-bridge`, `tui-bridge status`, or `tui-bridge mcp` on a spoke automatically connects to its configured `hub_url` so you see the entire fleet from any machine (falling back seamlessly to the local spoke daemon if the Hub is unreachable; pass `--local` to view only the local machine).
+
 ## 3. Connect Remote AI Agents over Tailscale MCP
 
 Point any Streamable HTTP MCP client at `https://<hub-host>.<tailnet>.ts.net/mcp` (`POST` JSON-RPC 2.0 + optional `GET` SSE keepalive stream; supports MCP protocol versions `2025-11-25`, `2025-06-18`, `2025-03-26`, and `2024-11-05`).

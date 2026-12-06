@@ -1,4 +1,9 @@
 import assert from "node:assert/strict";
+import { rmSync } from "node:fs";
+import { createServer as createHttpServer } from "node:http";
+import { createServer as createNetServer } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, it } from "node:test";
 import type { BridgeSnapshot, UiConfig } from "@tui-bridge/sdk";
 import { createTestApp } from "tui";
@@ -9,6 +14,7 @@ import {
   createBridgeView,
   createInitialUiState,
   createRexStatusReporter,
+  DaemonClient,
   formatOsc7501,
   layoutTierOf,
   paletteFromOmarchyToml,
@@ -678,5 +684,101 @@ foreground = "#171717"
 
     const idleSnap = { ...snap, agents: [], attention: [] };
     assert.match(buildFleetOsc7501(idleSnap), /state=idle:app=tui-bridge/);
+  });
+
+  it("DaemonClient connects to Hub by default and falls back to local Unix socket when Hub is offline", async () => {
+    const hubSnap = makeSampleSnapshot();
+    const localSnap: BridgeSnapshot = {
+      ...makeSampleSnapshot(),
+      localHostname: "laptop-spoke",
+      role: "spoke",
+      machines: [
+        {
+          id: "m2",
+          hostname: "laptop-spoke",
+          os: "darwin",
+          arch: "arm64",
+          role: "spoke",
+          online: true,
+          lastSeenMs: Date.now(),
+          agentCount: 0,
+          attentionCount: 0,
+        },
+      ],
+      agents: [],
+    };
+
+    let hubOnline = true;
+    const httpServer = createHttpServer((req, res) => {
+      if (!hubOnline) {
+        res.writeHead(503);
+        res.end("offline");
+        return;
+      }
+      if (req.url === "/api/snapshot") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify(hubSnap));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise<void>((resolve) => httpServer.listen(0, "127.0.0.1", () => resolve()));
+    const addr = httpServer.address();
+    assert.ok(addr && typeof addr === "object");
+    const hubUrl = `http://127.0.0.1:${addr.port}`;
+
+    const sockPath = join(tmpdir(), `tui-bridge-fallback-${Date.now()}-${Math.random().toString(36).slice(2)}.sock`);
+    const unixServer = createNetServer((sock) => {
+      sock.on("data", () => {
+        sock.write(`${JSON.stringify({ type: "snapshot", snapshot: localSnap })}\n`);
+      });
+    });
+    await new Promise<void>((resolve) => unixServer.listen(sockPath, () => resolve()));
+
+    const seenHosts: string[] = [];
+    const seenLabels: string[] = [];
+    const client = new DaemonClient({
+      hubUrl,
+      fallbackSocketPath: sockPath,
+      pollIntervalMs: 80,
+      onSnapshot: (s) => seenHosts.push(s.localHostname),
+      onStatus: (_connected, label) => seenLabels.push(label),
+    });
+
+    const waitFor = async (pred: () => boolean, timeoutMs = 2000) => {
+      const start = Date.now();
+      while (!pred() && Date.now() - start < timeoutMs) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+    };
+
+    try {
+      client.start();
+      await waitFor(() => seenHosts.includes("dev-box"));
+      assert.equal(seenHosts.at(-1), "dev-box");
+      assert.ok(seenLabels.some((l) => l.startsWith("hub 127.0.0.1:")));
+
+      // Hub drops -> client falls back to local spoke Unix socket
+      hubOnline = false;
+      await waitFor(() => seenHosts.includes("laptop-spoke"));
+      assert.equal(seenHosts.at(-1), "laptop-spoke");
+      assert.ok(seenLabels.includes("local (hub offline)"));
+
+      // Hub returns -> client switches back to Hub automatically
+      hubOnline = true;
+      await waitFor(() => seenHosts.at(-1) === "dev-box");
+      assert.equal(seenHosts.at(-1), "dev-box");
+      assert.ok(seenLabels.at(-1)?.startsWith("hub 127.0.0.1:"));
+    } finally {
+      client.stop();
+      unixServer.close();
+      httpServer.close();
+      try {
+        rmSync(sockPath, { force: true });
+      } catch {
+        // ignore
+      }
+    }
   });
 });

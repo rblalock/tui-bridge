@@ -3,8 +3,11 @@ import type { BridgeSnapshot, PluginActionResult } from "@tui-bridge/sdk";
 
 export interface DaemonClientOptions {
   socketPath?: string;
+  /** Optional local daemon Unix socket used automatically whenever `hubUrl` is unreachable. */
+  fallbackSocketPath?: string;
   hubUrl?: string;
   authToken?: string;
+  pollIntervalMs?: number;
   onSnapshot: (snapshot: BridgeSnapshot) => void;
   onStatus?: (connected: boolean, label: string) => void;
 }
@@ -15,6 +18,8 @@ export class DaemonClient {
   private pollTimer?: NodeJS.Timeout;
   private reconnectTimer?: NodeJS.Timeout;
   private closed = false;
+  private hubReachable = false;
+  private fallbackActive = false;
   private readonly pendingActions = new Map<string, (res: PluginActionResult) => void>();
 
   constructor(opts: DaemonClientOptions) {
@@ -25,7 +30,7 @@ export class DaemonClient {
     if (this.opts.hubUrl) {
       this.startHttpPolling();
     } else if (this.opts.socketPath) {
-      this.connectUnix();
+      this.connectUnix(this.opts.socketPath, false);
     }
   }
 
@@ -34,16 +39,35 @@ export class DaemonClient {
     if (this.pollTimer) clearInterval(this.pollTimer);
     if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
     this.socket?.destroy();
+    this.socket = undefined;
   }
 
-  private connectUnix(): void {
-    if (this.closed || !this.opts.socketPath) return;
-    const sock = createConnection(this.opts.socketPath);
+  private disconnectFallbackUnix(): void {
+    if (!this.fallbackActive) return;
+    this.fallbackActive = false;
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = undefined;
+    }
+    this.socket?.destroy();
+    this.socket = undefined;
+  }
+
+  private connectUnix(path: string, asFallback: boolean): void {
+    if (this.closed) return;
+    if (asFallback && this.hubReachable) return;
+    if (this.socket && !this.socket.destroyed) return;
+    this.fallbackActive = asFallback;
+    const sock = createConnection(path);
     this.socket = sock;
     let buf = "";
 
     sock.on("connect", () => {
-      this.opts.onStatus?.(true, "local daemon");
+      if (asFallback && this.hubReachable) {
+        sock.destroy();
+        return;
+      }
+      this.opts.onStatus?.(true, asFallback ? "local (hub offline)" : "local daemon");
       sock.write(`${JSON.stringify({ type: "subscribe" })}\n`);
     });
 
@@ -59,9 +83,17 @@ export class DaemonClient {
     });
 
     const retry = () => {
+      if (this.socket === sock) this.socket = undefined;
       if (this.closed) return;
+      if (asFallback) {
+        if (!this.hubReachable) {
+          this.opts.onStatus?.(false, "hub offline");
+          this.reconnectTimer = setTimeout(() => this.connectUnix(path, true), 3000);
+        }
+        return;
+      }
       this.opts.onStatus?.(false, "reconnecting…");
-      this.reconnectTimer = setTimeout(() => this.connectUnix(), 2000);
+      this.reconnectTimer = setTimeout(() => this.connectUnix(path, false), 2000);
     };
 
     sock.on("close", retry);
@@ -74,6 +106,7 @@ export class DaemonClient {
     try {
       const msg = JSON.parse(line) as Record<string, unknown>;
       if (msg["type"] === "snapshot" && msg["snapshot"]) {
+        if (this.fallbackActive && this.hubReachable) return;
         this.opts.onSnapshot(msg["snapshot"] as BridgeSnapshot);
       } else if (msg["type"] === "action_result" && typeof msg["id"] === "string") {
         const resolver = this.pendingActions.get(msg["id"]);
@@ -94,21 +127,32 @@ export class DaemonClient {
         const headers: Record<string, string> = {};
         if (this.opts.authToken) headers["Authorization"] = `Bearer ${this.opts.authToken}`;
         const url = `${this.opts.hubUrl.replace(/\/$/, "")}/api/snapshot`;
-        const resp = await fetch(url, { headers, signal: AbortSignal.timeout(5000) });
+        const resp = await fetch(url, { headers, signal: AbortSignal.timeout(4000) });
         if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
         const snap = (await resp.json()) as BridgeSnapshot;
+        this.hubReachable = true;
+        this.disconnectFallbackUnix();
         this.opts.onStatus?.(true, `hub ${new URL(url).host}`);
         this.opts.onSnapshot(snap);
       } catch {
-        this.opts.onStatus?.(false, "hub offline");
+        this.hubReachable = false;
+        if (this.opts.fallbackSocketPath) {
+          if (!this.socket || this.socket.destroyed) {
+            this.connectUnix(this.opts.fallbackSocketPath, true);
+          } else {
+            this.opts.onStatus?.(true, "local (hub offline)");
+          }
+        } else {
+          this.opts.onStatus?.(false, "hub offline");
+        }
       }
     };
     void fetchOnce();
-    this.pollTimer = setInterval(() => void fetchOnce(), 3000);
+    this.pollTimer = setInterval(() => void fetchOnce(), this.opts.pollIntervalMs ?? 2500);
   }
 
   async refresh(): Promise<void> {
-    if (this.opts.hubUrl) {
+    if (this.opts.hubUrl && (this.hubReachable || !this.fallbackActive)) {
       const headers: Record<string, string> = {};
       if (this.opts.authToken) headers["Authorization"] = `Bearer ${this.opts.authToken}`;
       try {
@@ -118,12 +162,14 @@ export class DaemonClient {
           signal: AbortSignal.timeout(8000),
         });
         if (resp.ok) {
+          this.hubReachable = true;
+          this.disconnectFallbackUnix();
           this.opts.onSnapshot((await resp.json()) as BridgeSnapshot);
+          return;
         }
       } catch {
-        // ignore
+        // fall through to fallback socket if active
       }
-      return;
     }
     if (this.socket && !this.socket.destroyed) {
       this.socket.write(`${JSON.stringify({ type: "refresh" })}\n`);
@@ -136,7 +182,7 @@ export class DaemonClient {
     args: Record<string, unknown> = {},
     host?: string,
   ): Promise<PluginActionResult> {
-    if (this.opts.hubUrl) {
+    if (this.opts.hubUrl && (this.hubReachable || !this.fallbackActive)) {
       const headers: Record<string, string> = { "Content-Type": "application/json" };
       if (this.opts.authToken) headers["Authorization"] = `Bearer ${this.opts.authToken}`;
       try {

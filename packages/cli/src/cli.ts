@@ -88,6 +88,21 @@ function applyFlagOverrides(cfg: BridgeConfig, flags: Record<string, string | bo
   };
 }
 
+function resolveTargetHub(cfg: BridgeConfig, flags: Record<string, string | boolean>): string {
+  if (flags["local"]) return "";
+  if (typeof flags["hub"] === "string" && flags["hub"].trim()) return flags["hub"].trim();
+  return cfg.hubUrl?.trim() || "";
+}
+
+function isLoopbackUrl(raw: string): boolean {
+  try {
+    const host = new URL(raw).hostname.toLowerCase();
+    return host === "localhost" || host === "127.0.0.1" || host === "::1" || host === "[::1]";
+  } catch {
+    return false;
+  }
+}
+
 function isUnixSocketAlive(path: string): Promise<boolean> {
   if (!existsSync(path)) return Promise.resolve(false);
   return new Promise((resolveDone) => {
@@ -134,6 +149,7 @@ Usage:
 Options:
   --config <path>   Explicit config.toml path
   --hub <url>       Hub URL (e.g. https://dev-box.<tailnet>.ts.net)
+  --local           Force local daemon only on a spoke (skip configured hub_url)
   --role <role>     standalone | hub | spoke
   --port <port>     HTTP/WS/MCP listen port (default: 7742)
   --bind <ip>       HTTP bind address (default: 127.0.0.1)
@@ -144,7 +160,7 @@ Options:
 
 async function runUi(cfg: BridgeConfig, flags: Record<string, string | boolean>): Promise<void> {
   const isDemo = Boolean(flags["demo"]);
-  const remoteHub = typeof flags["hub"] === "string" ? flags["hub"] : "";
+  const remoteHub = resolveTargetHub(cfg, flags);
   const explicitTheme = typeof flags["theme"] === "string" ? flags["theme"].trim() : undefined;
   const state = createInitialUiState(explicitTheme, cfg.ui);
   let snapshot: BridgeSnapshot = isDemo
@@ -183,10 +199,12 @@ async function runUi(cfg: BridgeConfig, flags: Record<string, string | boolean>)
     state.connectionLabel = "demo";
     rexReporter.report(snapshot);
   } else if (remoteHub) {
+    const localAlive = await isUnixSocketAlive(cfg.socketPath);
     state.connectionLabel = `hub`;
     client = new DaemonClient({
       hubUrl: remoteHub,
       authToken: cfg.authToken,
+      fallbackSocketPath: localAlive ? cfg.socketPath : undefined,
       onSnapshot: applySnapshot,
       onStatus: (connected, label) => {
         state.connected = connected;
@@ -245,12 +263,16 @@ async function runUi(cfg: BridgeConfig, flags: Record<string, string | boolean>)
           }
           return { ok: true, message: `Demo: ${act.label}` };
         }
-        // When running inside a Rex terminal pane (`$REX_BLOCK`), route URL opens through `rex open`
-        // directly from this TUI pane so links & localhost ports open on the active Rex client machine!
+        // When running inside a Rex terminal pane (`$REX_BLOCK`), route web URLs and same-host
+        // localhost ports through `rex open` directly from this TUI pane so they open on the
+        // active Rex client machine. Remote localhost ports forward through the Hub to that host.
         const actionUrl = typeof act.args?.["url"] === "string" ? act.args["url"] : "";
+        const canOpenLocallyInRex =
+          !isLoopbackUrl(actionUrl) || !act.host || act.host === cfg.machineName;
         if (
           isRunningInRex() &&
           actionUrl &&
+          canOpenLocallyInRex &&
           (act.id === "open" || act.id === "open_port" || act.id === "open_url")
         ) {
           return openExternalUrl(actionUrl, { preferRex: true });
@@ -360,10 +382,12 @@ function serveRemoteMcpStdio(hubUrl: string, token: string): void {
 }
 
 async function runDomainMcp(cfg: BridgeConfig, flags: Record<string, string | boolean>): Promise<void> {
-  const remoteHub =
-    (typeof flags["hub"] === "string" ? flags["hub"] : "") ||
-    process.env["TUI_BRIDGE_MCP_HUB"] ||
-    "";
+  const remoteHub = flags["local"]
+    ? ""
+    : (typeof flags["hub"] === "string" ? flags["hub"] : "") ||
+      process.env["TUI_BRIDGE_MCP_HUB"] ||
+      cfg.hubUrl ||
+      "";
   if (remoteHub) {
     const token =
       (typeof flags["token"] === "string" ? flags["token"] : "") ||
@@ -380,7 +404,24 @@ async function runDomainMcp(cfg: BridgeConfig, flags: Record<string, string | bo
   daemon.mcp.serveStdio();
 }
 
-async function fetchLiveSnapshot(cfg: BridgeConfig): Promise<BridgeSnapshot | null> {
+async function fetchLiveSnapshot(
+  cfg: BridgeConfig,
+  flags: Record<string, string | boolean> = {},
+): Promise<BridgeSnapshot | null> {
+  const remoteHub = resolveTargetHub(cfg, flags);
+  if (remoteHub) {
+    try {
+      const headers: Record<string, string> = {};
+      if (cfg.authToken) headers["Authorization"] = `Bearer ${cfg.authToken}`;
+      const resp = await fetch(`${remoteHub.replace(/\/$/, "")}/api/snapshot`, {
+        headers,
+        signal: AbortSignal.timeout(3000),
+      });
+      if (resp.ok) return (await resp.json()) as BridgeSnapshot;
+    } catch {
+      // fall through to local daemon if hub is unreachable
+    }
+  }
   if (!(await isUnixSocketAlive(cfg.socketPath))) return null;
   try {
     const headers: Record<string, string> = {};
@@ -396,8 +437,13 @@ async function fetchLiveSnapshot(cfg: BridgeConfig): Promise<BridgeSnapshot | nu
   return null;
 }
 
-async function runStatus(cfg: BridgeConfig, asJson: boolean, isDemo = false): Promise<void> {
-  let snap = isDemo ? createDemoSnapshot() : await fetchLiveSnapshot(cfg);
+async function runStatus(
+  cfg: BridgeConfig,
+  asJson: boolean,
+  isDemo = false,
+  flags: Record<string, string | boolean> = {},
+): Promise<void> {
+  let snap = isDemo ? createDemoSnapshot() : await fetchLiveSnapshot(cfg, flags);
   if (!snap) {
     const daemon = new BridgeDaemon(cfg);
     await daemon.start({ enableHttp: false, enableUnix: false });
@@ -1063,7 +1109,7 @@ async function main(): Promise<void> {
       await runDomainMcp(cfg, flags);
       break;
     case "status":
-      await runStatus(cfg, Boolean(flags["json"]), Boolean(flags["demo"]));
+      await runStatus(cfg, Boolean(flags["json"]), Boolean(flags["demo"]), flags);
       break;
     case "plugin":
       await runPluginCommand(cfg, rest, flags);
