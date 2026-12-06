@@ -78,6 +78,7 @@ export interface BridgeUiCallbacks {
   onRefresh?: () => void;
   onAction?: (action: PluginActionRef) => Promise<PluginActionResult> | PluginActionResult;
   onQuit?: () => void;
+  onRedraw?: () => void;
 }
 
 export interface BridgeUiState {
@@ -200,6 +201,7 @@ export function createBridgeView(
   function setToast(msg: string) {
     state.toast = msg;
     state.toastAt = Date.now();
+    callbacks.onRedraw?.();
   }
 
   function triggerAction(action: PluginActionRef) {
@@ -899,8 +901,27 @@ export function createBridgeView(
             omitHostSuffix: Boolean(entry.inHostLane),
             onRowAction: (act) => actions.runAction(act),
             onInspectRow: (row) => {
-              state.inspectedRow = row;
+              const cloned: HostRow = row.detail
+                ? { ...row, detail: { ...row.detail } }
+                : { ...row };
+              state.inspectedRow = cloned;
               state.inspectedRowScroll = 0;
+              const loadAct = cloned.detail?.loadAction;
+              if (loadAct && callbacks.onAction) {
+                void Promise.resolve(callbacks.onAction(loadAct)).then((res) => {
+                  if (state.inspectedRow !== cloned || !cloned.detail) return;
+                  if (res.ok && res.data && typeof res.data === "object") {
+                    const d = res.data as Record<string, unknown>;
+                    if (typeof d["body"] === "string") cloned.detail.body = d["body"];
+                    if (typeof d["subtitle"] === "string") cloned.detail.subtitle = d["subtitle"];
+                    if (typeof d["copyText"] === "string") cloned.detail.copyText = d["copyText"];
+                    if (typeof d["url"] === "string") cloned.detail.url = d["url"];
+                  } else if (!res.ok) {
+                    cloned.detail.body = `${cloned.detail.body}\n\n✕ ${res.message}`;
+                  }
+                  setToast(res.ok ? `Loaded · ${truncate(cloned.detail.title, 32)}` : `✕ ${res.message}`);
+                });
+              }
             },
           },
           (root) => DeskSectionPrimitive.Panel(root, entry.rect),
@@ -2399,6 +2420,10 @@ export function launchBridgeTui(options: {
     options.state,
     {
       ...options.callbacks,
+      onRedraw: () => {
+        options.callbacks.onRedraw?.();
+        app?.redraw();
+      },
       onQuit: () => {
         stopOmarchyWatch?.();
         options.callbacks.onQuit?.();

@@ -175,6 +175,14 @@ export interface UsageSnapshot {
   sources: UsageSourceStatus[];
 }
 
+export interface WorldMapPoint {
+  lat: number;
+  lon: number;
+  intensity?: number; // 0..1
+  tone?: WorkItemTone;
+  label?: string;
+}
+
 export interface PixelCanvas {
   width: number;
   height: number;
@@ -190,6 +198,11 @@ export interface PixelCanvas {
     windMph?: number;
     label?: string;
     sweepAngleDeg?: number;
+  };
+  /** Optional world-map coastline backdrop with glowing lat/lon points & region arcs (PostHog Geo / Vercel Edge). */
+  worldMap?: {
+    points: WorldMapPoint[];
+    arcs?: Array<{ fromLat: number; fromLon: number; toLat: number; toLon: number; tone?: WorkItemTone }>;
   };
 }
 
@@ -219,6 +232,8 @@ export interface HostRowDetail {
   meta?: Array<{ label: string; value: string }>;
   copyText?: string;
   url?: string;
+  /** Optional on-demand action invoked when the modal opens to load rich content (e.g. build/runtime logs). */
+  loadAction?: PluginActionRef;
 }
 
 export interface HostRow {

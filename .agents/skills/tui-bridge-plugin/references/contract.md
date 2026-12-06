@@ -160,6 +160,7 @@ interface HostRowDetail {
   meta?: Array<{ label: string; value: string }>;
   copyText?: string;              // Copied via `[c]` in modal
   url?: string;                   // Opened via `[o]` in modal
+  loadAction?: PluginActionRef;   // Optional async action fired on open; result.data.{body,subtitle,copyText,url} hydrates modal live
 }
 
 interface HostRow {
@@ -173,6 +174,14 @@ interface HostRow {
   detail?: HostRowDetail;         // Click opens scrollable Detail Inspector modal
 }
 
+interface WorldMapPoint {
+  lat: number;
+  lon: number;
+  intensity?: number;             // 0..1 glow radius & opacity
+  tone?: WorkItemTone;
+  label?: string;
+}
+
 interface PixelCanvas {
   width: number;
   height: number;
@@ -181,6 +190,10 @@ interface PixelCanvas {
   caption?: string;
   legend?: string;
   radarOverlay?: { rings?: number; windDeg?: number; windMph?: number; label?: string; sweepAngleDeg?: number };
+  worldMap?: {
+    points: readonly WorldMapPoint[];
+    arcs?: readonly { fromLat: number; fromLon: number; toLat: number; toLon: number; tone?: WorkItemTone }[];
+  };
 }
 
 interface HostSection {

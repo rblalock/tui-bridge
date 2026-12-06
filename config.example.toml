@@ -107,3 +107,24 @@ limit = 14
 # project = ""                     # Optional project filter (empty = all projects)
 # include_contents = true          # true = 5m cached KV/files reads; false = 100% free account/my_stuff only
 # tab = "xor"                      # Default tab id (optional)
+
+# ── Vercel Deployments, Build/Runtime Logs, Edge Map & Domains ──
+# Auto-detects existing Vercel CLI auth (~/.local/share/com.vercel.cli/auth.json) or VERCEL_TOKEN.
+# Auto-adds a `VERCEL` tab across Hub and all connected spokes.
+# [vercel]
+# token = ""                       # Optional if Vercel CLI is logged in or VERCEL_TOKEN is set
+# team_id = ""                     # Optional team slug/id (auto-detected from Vercel CLI config)
+# projects = []                    # Optional allowlist of project names (empty = all projects)
+# analytics_project = ""           # Optional project name for 7d Web Analytics curve
+# tab = "vercel"                   # Default tab id (optional)
+
+# ── PostHog Analytics, Web Vitals, Live Geo Map, Errors & Feature Flags ──
+# Powered by PostHog's HogQL Query API. Create a Personal API Key (phx_...) with query:read
+# and feature_flag:read scopes, or export POSTHOG_API_KEY in your environment.
+# Auto-adds a `POSTHOG` tab across Hub and all connected spokes.
+# [posthog]
+# api_key = "phx_..."              # Optional if POSTHOG_API_KEY env var is set
+# host = "https://us.posthog.com"  # Use https://eu.posthog.com for EU Cloud or your self-hosted URL
+# project_id = ""                  # Optional (auto-discovers your first PostHog project if omitted)
+# window = "24h"                   # 24h | 7d
+# tab = "posthog"                  # Default tab id (optional)

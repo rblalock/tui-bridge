@@ -15,7 +15,7 @@ flowchart TD
   CLI["@tui-bridge/cli\npackages/cli/\nCLI router · init/onboard · plugin ops · service · rex"]
   TUI["@tui-bridge/tui\npackages/tui/\nPixelSurface · definePrimitive UI · tabs · themes · Rex OSC 7501"]
   DAEMON["@tui-bridge/daemon\npackages/daemon/\nScheduler · BridgeStore · Hub/Spoke WS · MCP 2026"]
-  PLUGINS["@tui-bridge/plugins\npackages/plugins/\n15 built-in collectors (Agents · Work · Usage · Desk)"]
+  PLUGINS["@tui-bridge/plugins\npackages/plugins/\n19 built-in collectors (Agents · Work · Usage · Desk · Custom)"]
   SDK["@tui-bridge/sdk\npackages/sdk/\nTypes · zero-dep TOML · config · verifyPlugin · safeExec"]
 
   CLI --> TUI
@@ -83,7 +83,7 @@ Every frame in `packages/tui/src/app.ts` executes in **two clean passes**, drive
      - `AgentInspectorPrimitive` (modal + inline Reply composer)
      - `WorkLanePrimitive` (Todoist checkboxes, GitHub PR velocity/CI, Calendar, custom work plugins)
      - `UsagePanelPrimitive` (24H/7D/30D/90D morphing curves & quotas)
-     - `DeskSectionPrimitive` (meters, area curves with `axisLabels` & `nowIndex`, `PixelCanvas` half-block graphics/radar, key-values, clickable rows & `HostRow.detail` modal inspector)
+     - `DeskSectionPrimitive` (meters, area curves with `axisLabels` & `nowIndex`, `PixelCanvas` half-block graphics/radar/`worldMap`, key-values, clickable rows & async `HostRow.detail.loadAction` modal inspector)
      - `CommandPalettePrimitive` (global `/` fuzzy search across agents, work, tabs, hosts, themes)
 
 ### Responsive Breakpoints (`layout.ts`) & Custom Tabs (`tabs.ts`)
@@ -92,7 +92,7 @@ Every frame in `packages/tui/src/app.ts` executes in **two clean passes**, drive
   - Default tabs: `CMD`, `WORK`, `DESK`, `PLUGINS`.
   - Multi-host `DESK` groups host sections into scrollable **vertical host lanes** (1 column per machine in canonical order, with content-aware card heights and `[/]` / `h`/`l` / trackpad / footer `◀ ▶` horizontal scrolling).
   - Optional `[[tabs]]` in `config.toml` can add custom pages, override/hide defaults, or replace the tab bar (`replace_default_tabs = true`).
-  - Per-plugin `tab = "<id>"`, `priority`, and `hidden` overrides inside `[<plugin-id>]` (or `[plugins.placement.<id>]`) move/reorder widgets across any tab and auto-create undeclared custom tabs. `CustomWidget.defaultTab` (e.g. `weather`, `xor`) also auto-creates tabs on connected spokes without duplicating config.
+  - Per-plugin `tab = "<id>"`, `priority`, and `hidden` overrides inside `[<plugin-id>]` (or `[plugins.placement.<id>]`) move/reorder widgets across any tab and auto-create undeclared custom tabs. `CustomWidget.defaultTab` (e.g. `weather`, `xor`, `vercel`, `posthog`) also auto-creates tabs on connected spokes without duplicating config.
 
 ---
 

@@ -5,6 +5,8 @@ import { herdrPlugin } from "./agents/herdr.ts";
 import { rexPlugin } from "./agents/rex.ts";
 import { localSessionsPlugin } from "./agents/sessions.ts";
 import { t3Plugin } from "./agents/t3.ts";
+import { posthogPlugin } from "./custom/posthog.ts";
+import { vercelPlugin } from "./custom/vercel.ts";
 import { weatherPlugin } from "./custom/weather.ts";
 import { xorPlugin } from "./custom/xor.ts";
 import { deskDockerPlugin } from "./desk/docker.ts";
@@ -35,6 +37,8 @@ export {
   deskDockerPlugin,
   weatherPlugin,
   xorPlugin,
+  vercelPlugin,
+  posthogPlugin,
 };
 
 export function builtinPlugins(): PluginManifest[] {
@@ -56,5 +60,7 @@ export function builtinPlugins(): PluginManifest[] {
     deskDockerPlugin,
     weatherPlugin,
     xorPlugin,
+    vercelPlugin,
+    posthogPlugin,
   ];
 }

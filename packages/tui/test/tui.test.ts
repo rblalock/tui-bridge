@@ -1010,4 +1010,105 @@ foreground = "#171717"
     xApp.settle();
     assert.equal(xState.inspectedRow, null);
   });
+
+  it("renders PixelCanvas worldMap and hydrates HostRowDetail.loadAction asynchronously", async () => {
+    const base = makeSampleSnapshot();
+    let resolveLogs!: (val: { ok: boolean; message: string; data: Record<string, unknown> }) => void;
+    const logsPromise = new Promise<{ ok: boolean; message: string; data: Record<string, unknown> }>((res) => {
+      resolveLogs = res;
+    });
+
+    const snap: BridgeSnapshot = {
+      ...base,
+      customWidgets: [
+        {
+          id: "vercel-projects",
+          pluginId: "vercel",
+          title: "PROJECTS & EDGE MAP",
+          subtitle: "2 edge regions",
+          defaultTab: "vercel",
+          priority: 10,
+          canvas: {
+            width: 48,
+            height: 20,
+            rgbaBase64: "",
+            caption: "Edge PoPs: iad1, fra1",
+            legend: "2 regions",
+            worldMap: {
+              points: [
+                { lat: 38.9, lon: -77.4, intensity: 1, tone: "accent", label: "iad1" },
+                { lat: 50.0, lon: 8.57, intensity: 0.7, tone: "success", label: "fra1" },
+              ],
+              arcs: [{ fromLat: 38.9, fromLon: -77.4, toLat: 50.0, toLon: 8.57, tone: "accent" }],
+            },
+          },
+          rows: [
+            {
+              id: "dep-1",
+              primary: "acme-web  main",
+              right: "READY · 14s",
+              detail: {
+                title: "acme-web · READY",
+                subtitle: "dpl_1 · production",
+                body: "Loading build logs…",
+                loadAction: {
+                  id: "build_logs",
+                  pluginId: "vercel",
+                  label: "Load Build Logs",
+                  args: { deploymentId: "dpl_1" },
+                },
+              },
+            },
+          ],
+        },
+      ],
+    };
+
+    const state = createInitialUiState("obsidian");
+    state.tab = "vercel";
+    let redrawCount = 0;
+    let app: ReturnType<typeof createTestApp> | null = null;
+    const { view, keys } = createBridgeView(() => snap, state, {
+      onAction: (act) => {
+        assert.equal(act.id, "build_logs");
+        return logsPromise;
+      },
+      onRedraw: () => {
+        redrawCount++;
+        app?.resize(130, 36);
+      },
+    });
+
+    app = createTestApp({ columns: 130, rows: 36, view, keys, mouse: true });
+    app.settle();
+    const lines = app.screen();
+    const screenText = lines.join("\n");
+    assert.match(screenText, /PROJECTS & EDGE MAP/);
+    assert.match(screenText, /Edge PoPs: iad1, fra1/);
+    // WorldMap renders half-block pixel glyphs (▀, ▄, █) inside the canvas area
+    assert.match(screenText, /[▀▄█]/);
+
+    // Click the row -> opens modal immediately with placeholder, then hydrates asynchronously
+    const rowIdx = lines.findIndex((l) => l.includes("acme-web  main"));
+    assert.ok(rowIdx >= 0, "Expected deployment row below worldMap");
+    app.click(lines[rowIdx]!.indexOf("acme-web  main") + 2, rowIdx);
+    app.settle();
+    assert.ok(state.inspectedRow);
+    assert.match(app.screen().join("\n"), /Loading build logs/);
+
+    resolveLogs({
+      ok: true,
+      message: "Loaded 2 build log lines",
+      data: {
+        body: "14:01:02  Installing dependencies\n14:01:14  Build Completed in /vercel/output [12s]",
+        subtitle: "dpl_1 · 2 log lines",
+      },
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    app.settle();
+    assert.ok(redrawCount >= 1, "Expected async loadAction to trigger redraw");
+    const hydratedScreen = app.screen().join("\n");
+    assert.match(hydratedScreen, /Build Completed in \/vercel\/output/);
+    assert.match(hydratedScreen, /2 log lines/);
+  });
 });

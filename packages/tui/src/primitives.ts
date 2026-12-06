@@ -2342,6 +2342,11 @@ function computeDeskCanvasRows(rect: Rect, sec: HostSection, startY: number): nu
     afterCanvas += 1;
   }
   const avail = maxY - startY - afterCanvas;
+  if (sec.canvas.worldMap) {
+    const innerW = Math.max(16, rect.columns - 4);
+    const idealMapRows = Math.max(8, Math.min(14, Math.round(innerW / 4.6)));
+    return Math.max(6, Math.min(avail, idealMapRows));
+  }
   return Math.max(6, Math.min(avail, Math.max(8, rect.rows - 8)));
 }
 
@@ -2424,6 +2429,30 @@ function layoutDeskSection(rect: Rect, sec: HostSection): DeskSectionLayout {
   return { errorY, meters, canvas, kvStartY, kvs, autoDividerY, rows, hiddenFooterY };
 }
 
+// Compact 48x20 equirectangular world-continent bitmap (-180..+180 lon, +75..-55 lat)
+const WORLD_BITMAP_48X20 = [
+  "......#####.......#####....###....#########.....",
+  "....###########....###....###################...",
+  "...############........########################.",
+  "....###########.......########################..",
+  ".....#########........#######################...",
+  "......#######.........######################....",
+  ".......######..........###.################.....",
+  "........####..........#####..############.......",
+  ".........###.........#######..#########.........",
+  "..........##........#########..######..##.......",
+  "...........###......#########....###...###......",
+  "...........#####.....#######......#.....###.....",
+  "............######....#####.............####....",
+  "............######.....####..............#......",
+  ".............#####.....###.............####.....",
+  ".............####......###............######....",
+  ".............###.......................#####....",
+  ".............##.........................###.....",
+  ".............#..................................",
+  "................................................",
+];
+
 function paintSectionCanvasPixels(
   surface: PixelSurface,
   left: number,
@@ -2444,6 +2473,70 @@ function paintSectionCanvasPixels(
   const cx = left + (width - 1) / 2;
   const cy = topPx + (pxH - 1) / 2;
   const radR = Math.min(width / 2 - 1, pxH / 2 - 1);
+
+  // Draw crisp equirectangular world map with glowing lat/lon beacons & optional arcs
+  if (canvas.worldMap) {
+    const landColor = mixColor(canvasBg, pal.muted, 0.28);
+    const gridColor = mixColor(canvasBg, pal.grid, 0.45);
+    const bmH = WORLD_BITMAP_48X20.length;
+    const bmW = WORLD_BITMAP_48X20[0]!.length;
+
+    // Subtle latitude/longitude grid lines
+    for (let x = left; x < left + width; x += 2) {
+      surface.dot(x, Math.round(topPx + pxH * 0.58), gridColor, 0.5); // equator
+    }
+    for (let y = topPx; y < topPx + pxH; y += 2) {
+      surface.dot(Math.round(left + width * 0.5), y, gridColor, 0.5); // prime meridian
+    }
+
+    // Continents
+    for (let py = 0; py < pxH; py++) {
+      const by = Math.min(bmH - 1, Math.floor((py / pxH) * bmH));
+      const rowStr = WORLD_BITMAP_48X20[by]!;
+      for (let px = 0; px < width; px++) {
+        const bx = Math.min(bmW - 1, Math.floor((px / width) * bmW));
+        if (rowStr[bx] === "#") {
+          surface.dot(left + px, topPx + py, landColor, 0.92);
+        }
+      }
+    }
+
+    const project = (lat: number, lon: number): { x: number; y: number } => {
+      const u = Math.max(0, Math.min(1, (lon + 180) / 360));
+      const v = Math.max(0, Math.min(1, (75 - lat) / 130));
+      return {
+        x: left + u * (width - 1),
+        y: topPx + v * (pxH - 1),
+      };
+    };
+
+    // Curved region arcs (inspired by tui-sdk examples/regions.ts)
+    for (const arc of canvas.worldMap.arcs ?? []) {
+      const a = project(arc.fromLat, arc.fromLon);
+      const b = project(arc.toLat, arc.toLon);
+      const midX = (a.x + b.x) / 2;
+      const lift = Math.min(pxH * 0.35, Math.hypot(b.x - a.x, b.y - a.y) * 0.28);
+      const midY = Math.max(topPx, (a.y + b.y) / 2 - lift);
+      const color = toneColorNum(arc.tone ?? "accent", pal);
+      const steps = Math.max(12, Math.round(Math.hypot(b.x - a.x, b.y - a.y) * 1.5));
+      for (let s = 0; s <= steps; s++) {
+        const t = s / steps;
+        const omt = 1 - t;
+        const ax = omt * omt * a.x + 2 * omt * t * midX + t * t * b.x;
+        const ay = omt * omt * a.y + 2 * omt * t * midY + t * t * b.y;
+        surface.dot(Math.round(ax), Math.round(ay), color, 0.55);
+      }
+    }
+
+    // Glowing traffic / PoP beacons
+    for (const pt of canvas.worldMap.points) {
+      const pos = project(pt.lat, pt.lon);
+      const intensity = Math.max(0.2, Math.min(1, pt.intensity ?? 0.65));
+      const color = toneColorNum(pt.tone ?? (intensity > 0.75 ? "warn" : "accent"), pal);
+      surface.glow(pos.x, pos.y, 1.5 + intensity * 2.1, color, 0.5 + intensity * 0.4);
+      surface.dot(Math.round(pos.x), Math.round(pos.y), intensity > 0.7 ? pal.white : color, 1);
+    }
+  }
 
   // Draw subtle concentric range rings + crosshairs behind radar data
   if (canvas.radarOverlay) {
