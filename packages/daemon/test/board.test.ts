@@ -2,7 +2,14 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { DatabaseSync } from "node:sqlite";
 import type { BridgeConfig } from "@tui-bridge/sdk";
-import { BoardEngine, BridgeMcpServer, BridgeStore, type XorSqlTransport } from "../src/index.ts";
+import {
+  BoardEngine,
+  BridgeMcpServer,
+  BridgeStore,
+  matchesChannelPatterns,
+  matchesLabelFilter,
+  type XorSqlTransport,
+} from "../src/index.ts";
 
 function makeInMemoryXorTransport(opts: { readOnly?: boolean } = {}): {
   transport: XorSqlTransport;
@@ -280,8 +287,178 @@ describe("@tui-bridge/daemon Coordination Board", () => {
       const res = mcp.readResource("tui-bridge://board");
       assert.equal(res.ok, true);
       assert.match(res.text, /MCP task/);
+
+      // board_inbox is read-only and works even when readOnlyOnly=true
+      const inboxRes = await mcp.callTool(
+        "board_inbox",
+        { actor: "claude" },
+        { readOnlyOnly: true },
+      );
+      assert.equal(inboxRes.ok, true);
+      const inbox = inboxRes.data as { hasWork: boolean; counts: { assigned: number } };
+      assert.equal(inbox.hasWork, true);
+      assert.equal(inbox.counts.assigned, 1);
+
+      // board_labels enforces readOnlyOnly and optimistic ifMatch
+      const lblDenied = await mcp.callTool(
+        "board_labels",
+        { threadId, set: { state: "review" }, actor: "claude" },
+        { readOnlyOnly: true },
+      );
+      assert.equal(lblDenied.ok, false);
+
+      const lblSet = await mcp.callTool("board_labels", {
+        threadId,
+        set: { state: "open", pr: "101" },
+        actor: "claude",
+      });
+      assert.equal(lblSet.ok, true);
+
+      const lblConflict = await mcp.callTool("board_labels", {
+        threadId,
+        set: { state: "merged" },
+        ifMatch: { state: "review" },
+        actor: "codex",
+      });
+      assert.equal(lblConflict.ok, false);
+      assert.equal((lblConflict.data as { reason?: string }).reason, "label_mismatch");
+
+      const lblOk = await mcp.callTool("board_labels", {
+        threadId,
+        set: { state: "review" },
+        ifMatch: { state: "open|draft", pr: "*" },
+        actor: "claude",
+      });
+      assert.equal(lblOk.ok, true);
+      assert.equal((lblOk.data as { labels?: Record<string, string> }).labels?.["state"], "review");
     } finally {
       mcp.stop();
+      store.stop();
+    }
+  });
+
+  it("supports smart label filters (OR / exists), zero-waste board_inbox, optimistic ifMatch, and zero-token watchers", async () => {
+    // 1. Label & channel match helpers
+    assert.equal(matchesLabelFilter({ state: "draft", pr: "42", repo: "api" }, { state: "open|draft", pr: "*" }), true);
+    assert.equal(matchesLabelFilter({ state: "merged", pr: "42" }, { state: "open|draft" }), false);
+    assert.equal(matchesLabelFilter({ state: "open" }, { pr: "*" }), false);
+    assert.equal(matchesChannelPatterns("dev/api", ["dev/"]), true);
+    assert.equal(matchesChannelPatterns("ops", ["dev/"]), false);
+    assert.equal(matchesChannelPatterns("anything", ["*"]), true);
+
+    const cfg: BridgeConfig = {
+      machineName: "dev-box",
+      role: "standalone",
+      port: 0,
+      bindHost: "127.0.0.1",
+      socketPath: "/tmp/nonexistent-board-watcher-test.sock",
+      hubUrl: "",
+      authToken: "",
+      mcp: { enabled: true, allowActions: [] },
+      plugins: { disabled: [], userDirs: [], config: {} },
+      ui: { tabs: [], placement: {}, themes: {} },
+      board: {
+        enabled: true,
+        backend: "sqlite",
+        dbPath: ":memory:",
+        xorProject: "board",
+        xorDb: "default",
+        syncIntervalMs: 20_000,
+        defaultLeaseSec: 600,
+        humanActor: "alice",
+        watchers: [
+          {
+            name: "ops-alerts",
+            events: ["task.created", "message.posted"],
+            channels: ["ops", "dev/"],
+            labels: { severity: "p0|p1" },
+            targetKind: "attention",
+            target: "cmd",
+            cooldownSec: 60,
+          },
+        ],
+      },
+    };
+    const store = new BridgeStore(cfg, []);
+    await store.start();
+    try {
+      const board = store.board!;
+      // Task in dev/api matching worker's labels & channels
+      const tApi = board.createThread({
+        channel: "dev/api",
+        title: "Fix P1 latency regression",
+        kind: "task",
+        author: "alice",
+        labels: { repo: "api", state: "open", severity: "p1" },
+      });
+      // Task in dev/mobile (should NOT show up in api worker's inbox)
+      board.createThread({
+        channel: "dev/mobile",
+        title: "iOS icon tweak",
+        kind: "task",
+        author: "alice",
+        labels: { repo: "mobile", state: "open" },
+      });
+      // Task directly assigned to worker in another channel (SHOULD show up in assigned!)
+      const tAssigned = board.createThread({
+        channel: "tasks",
+        title: "Audit API keys",
+        kind: "task",
+        author: "alice",
+        assignee: "worker-api",
+      });
+      // Mention in #lounge
+      const lounge = board.createThread({
+        channel: "lounge",
+        title: "Architecture RFC",
+        body: "Hey @worker-api can you check this migration plan?",
+        kind: "discussion",
+        author: "grok",
+      });
+
+      const first = board.getInbox({
+        actor: "worker-api",
+        channels: ["dev/api"],
+        labels: { state: "open|draft" },
+        sinceCursor: 0,
+      });
+      assert.equal(first.hasWork, true);
+      assert.equal(first.counts.assigned, 1);
+      assert.equal(first.assigned[0]?.id, tAssigned.thread.id);
+      assert.equal(first.counts.ready, 1);
+      assert.equal(first.ready[0]?.id, tApi.thread.id);
+      assert.equal(first.counts.mentions, 1);
+      assert.equal(first.mentions[0]?.id, lounge.thread.id);
+
+      // Advancing sinceCursor suppresses already-seen mentions while keeping open assigned/ready work
+      const second = board.getInbox({
+        actor: "worker-api",
+        channels: ["dev/api"],
+        labels: { state: "open|draft" },
+        sinceCursor: first.cursor,
+      });
+      assert.equal(second.counts.mentions, 0);
+      assert.equal(second.counts.assigned, 1);
+      assert.equal(second.counts.ready, 1);
+
+      // Optimistic label update prevents double-handoff race
+      const bad = board.updateLabels(tApi.thread.id, {
+        set: { state: "in_review" },
+        ifMatch: { state: "blocked" },
+        actor: "worker-api",
+      });
+      assert.equal(bad.ok, false);
+      assert.equal(bad.reason, "label_mismatch");
+
+      // Zero-token watcher fired on tApi (dev/ + severity: p1) and surfaced in Attention Queue
+      const snap = store.getBridgeSnapshot();
+      assert.ok(snap.attention.some((a) => a.id.startsWith("board-watcher:ops-alerts:")));
+
+      // Cooldown prevents re-firing for the same thread immediately
+      const replyEv = board.reply(tApi.thread.id, { author: "grok", body: "Following up" });
+      assert.equal(replyEv.ok, true);
+      assert.equal(board.matchWatchers(replyEv.event!).length, 0);
+    } finally {
       store.stop();
     }
   });

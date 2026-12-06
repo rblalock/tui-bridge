@@ -8,6 +8,7 @@ import {
   formatAge,
   type BoardChannel,
   type BoardEvent,
+  type BoardInboxResult,
   type BoardMessage,
   type BoardThread,
   type BridgeConfig,
@@ -144,6 +145,16 @@ async function runBoardRpc(
     switch (actionId) {
       case "channels":
         return { ok: true, message: "Board channels", data: { channels: engine.listChannels() } };
+      case "inbox": {
+        const inbox = engine.getInbox({
+          actor,
+          channels: Array.isArray(args["channels"]) ? args["channels"].map(String) : undefined,
+          labels: args["labels"] as Record<string, string> | undefined,
+          sinceCursor: typeof args["sinceCursor"] === "number" ? args["sinceCursor"] : undefined,
+          limit: typeof args["limit"] === "number" ? args["limit"] : undefined,
+        });
+        return { ok: true, message: "Inbox", data: inbox };
+      }
       case "ensure_channel": {
         const ch = engine.ensureChannel(String(args["channel"] || "general"), {
           description: typeof args["description"] === "string" ? args["description"] : undefined,
@@ -256,6 +267,18 @@ async function runBoardRpc(
         await engine.flushXor();
         return res.ok ? { ok: true, message: `Scheduled ${res.schedule!.id}`, data: res } : { ok: false, message: res.error || "Failed" };
       }
+      case "labels": {
+        const res = engine.updateLabels(String(args["threadId"] || ""), {
+          set: args["set"] as Record<string, string> | undefined,
+          unset: Array.isArray(args["unset"]) ? args["unset"].map(String) : undefined,
+          ifMatch: args["ifMatch"] as Record<string, string> | undefined,
+          actor,
+        });
+        await engine.flushXor();
+        return res.ok
+          ? { ok: true, message: `Updated labels on ${String(args["threadId"] || "")}`, data: { labels: res.labels } }
+          : { ok: false, message: res.error || "Failed", data: { reason: res.reason, labels: res.labels } };
+      }
       default:
         return { ok: false, message: `Unsupported board action "${actionId}"` };
     }
@@ -271,6 +294,8 @@ Usage:
   tui-bridge board                                    List channels & live counts
   tui-bridge board channels create <name> [--mode queue|lounge|log] [--description "..."] [--auto-dispatch]
   tui-bridge board setup [--install]                  One-shot agent hookup (Claude, Codex, T3, Grok, XOR)
+  tui-bridge board inbox [--as <actor>] [--channels c1,c2] [--label k=v] [--since N] [--json]
+  tui-bridge board label <threadId> k=v [k2=v2] [--unset k1,k2] [--if k=v] [--as <actor>]
   tui-bridge board read [channel|threadId] [--since N] [--json]
   tui-bridge board post <channel> "<text>" [--title "..."] [--kind discussion|proposal|task] [--as <actor>] [--label k=v] [--ref <url>]
   tui-bridge board reply <threadId> "<text>" [--as <actor>] [--no-sync]
@@ -685,6 +710,82 @@ export async function runBoardCommand(
       process.exit(0);
     });
     await new Promise(() => {});
+    return;
+  }
+
+  if (sub === "inbox") {
+    const channelsRaw = typeof flags["channels"] === "string" ? flags["channels"] : typeof flags["channel"] === "string" ? flags["channel"] : "";
+    const channels = channelsRaw
+      ? channelsRaw.split(",").map((s) => s.trim()).filter(Boolean)
+      : undefined;
+    const sinceCursor = typeof flags["since"] === "string" ? Number(flags["since"]) : undefined;
+    const limit = typeof flags["limit"] === "string" ? Number(flags["limit"]) : undefined;
+    const res = await runBoardRpc(cfg, flags, "inbox", {
+      actor,
+      channels,
+      labels: parseLabels(flags["label"]),
+      sinceCursor: Number.isFinite(sinceCursor) ? sinceCursor : undefined,
+      limit: Number.isFinite(limit) ? limit : undefined,
+    });
+    emit(res, () => {
+      const d = res.data as BoardInboxResult;
+      if (!d.hasWork) {
+        process.stdout.write(`Inbox for ${d.actor}: nothing actionable (cursor ${d.cursor})\n`);
+        return;
+      }
+      process.stdout.write(
+        `Inbox for ${d.actor} (cursor ${d.cursor}) — ${d.counts.assigned} assigned, ${d.counts.mentions} mentions, ${d.counts.ready} ready\n`,
+      );
+      for (const [heading, list] of [
+        ["ASSIGNED / CLAIMED", d.assigned],
+        ["MENTIONS", d.mentions],
+        ["READY TO CLAIM", d.ready],
+      ] as const) {
+        if (list.length === 0) continue;
+        process.stdout.write(`\n${heading}\n`);
+        for (const item of list) {
+          const lbls = Object.entries(item.labels)
+            .map(([k, v]) => `${k}=${v}`)
+            .join(" ");
+          process.stdout.write(
+            `  ${item.id}  [${item.status.padEnd(7)}] #${item.channel.padEnd(10)} P${item.priority}  ${item.title}${lbls ? `  (${lbls})` : ""}\n`,
+          );
+        }
+      }
+    });
+    return;
+  }
+
+  if (sub === "label" || sub === "labels") {
+    const threadId = rest[1];
+    if (!threadId) {
+      process.stderr.write(`Usage: tui-bridge board label <threadId> k=v [k2=v2] [--unset k1,k2] [--if k=v]\n`);
+      process.exit(1);
+    }
+    const set: Record<string, string> = {};
+    for (const pair of rest.slice(2)) {
+      const eq = pair.indexOf("=");
+      if (eq > 0) set[pair.slice(0, eq).trim()] = pair.slice(eq + 1).trim();
+    }
+    const unset =
+      typeof flags["unset"] === "string"
+        ? flags["unset"].split(",").map((s) => s.trim()).filter(Boolean)
+        : undefined;
+    const ifMatch = parseLabels(flags["if"]);
+    const res = await runBoardRpc(cfg, flags, "labels", {
+      threadId,
+      set: Object.keys(set).length > 0 ? set : undefined,
+      unset,
+      ifMatch,
+      actor,
+    });
+    emit(res, () => {
+      const d = res.data as { labels: Record<string, string> };
+      const rendered = Object.entries(d.labels || {})
+        .map(([k, v]) => `${k}=${v}`)
+        .join(", ");
+      process.stdout.write(`✓ ${threadId} labels: ${rendered || "(none)"}\n`);
+    });
     return;
   }
 

@@ -546,6 +546,46 @@ export interface BoardChannelConfig {
   autoDispatch?: boolean;
 }
 
+export interface BoardWatcherConfig {
+  name: string;
+  events?: string[];
+  channels?: string[];
+  assignee?: string;
+  labels?: Record<string, string>;
+  mention?: string;
+  targetKind: "rex" | "xor_agent" | "webhook" | "attention";
+  target: string;
+  promptTemplate?: string;
+  cooldownSec?: number;
+}
+
+export interface BoardInboxItem {
+  id: string;
+  channel: string;
+  title: string;
+  kind: BoardThreadKind;
+  status: BoardThreadStatus;
+  author: string;
+  assignee: string;
+  claimedBy: string;
+  priority: number;
+  labels: Record<string, string>;
+  externalRef?: string;
+  reason: "assigned" | "claimed" | "mention" | "ready";
+  preview?: string;
+  updatedAt: number;
+}
+
+export interface BoardInboxResult {
+  actor: string;
+  cursor: number;
+  hasWork: boolean;
+  counts: { assigned: number; mentions: number; ready: number };
+  assigned: BoardInboxItem[];
+  mentions: BoardInboxItem[];
+  ready: BoardInboxItem[];
+}
+
 export interface BoardConfig {
   enabled: boolean;
   backend: BoardBackendKind;
@@ -558,6 +598,7 @@ export interface BoardConfig {
   defaultLeaseSec: number;
   humanActor: string;
   channels?: BoardChannelConfig[];
+  watchers?: BoardWatcherConfig[];
 }
 
 export type TabLayoutMode = "auto" | "columns" | "grid" | "rows";

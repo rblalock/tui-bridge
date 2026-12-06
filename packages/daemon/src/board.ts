@@ -10,12 +10,15 @@ import {
   type BoardChannelMode,
   type BoardConfig,
   type BoardEvent,
+  type BoardInboxItem,
+  type BoardInboxResult,
   type BoardMessage,
   type BoardSchedule,
   type BoardSnapshot,
   type BoardThread,
   type BoardThreadKind,
   type BoardThreadStatus,
+  type BoardWatcherConfig,
 } from "@tui-bridge/sdk";
 
 export interface XorSqlTransport {
@@ -260,6 +263,43 @@ function makeShortId(prefix: string): string {
   return `${prefix}_${randomUUID().replace(/-/g, "").slice(0, 10)}`;
 }
 
+/**
+ * Vercel Board-style label filter matching:
+ * - `"*"` or `""` matches any thread that has the key present (any non-empty value)
+ * - `"open|draft"` matches if the actual value equals any `|`-separated candidate
+ * - `"bug"` matches exact value `"bug"`
+ */
+export function matchesLabelFilter(
+  actual: Record<string, string>,
+  required?: Record<string, string>,
+): boolean {
+  if (!required) return true;
+  for (const [k, expr] of Object.entries(required)) {
+    const val = actual[k];
+    if (val === undefined || val === "") return false;
+    const trimmed = expr.trim();
+    if (trimmed === "" || trimmed === "*") continue;
+    const choices = trimmed.split("|").map((s) => s.trim());
+    if (!choices.includes(val)) return false;
+  }
+  return true;
+}
+
+/** Matches a channel against a list of exact names or trailing-slash subtree prefixes (e.g. `"dev/"`). */
+export function matchesChannelPatterns(channel: string, patterns?: readonly string[]): boolean {
+  if (!patterns || patterns.length === 0) return true;
+  const clean = channel.trim().toLowerCase().replace(/^#+/, "");
+  return patterns.some((raw) => {
+    const p = raw.trim().toLowerCase().replace(/^#+/, "");
+    if (!p || p === "*" || p === "all") return true;
+    if (p.endsWith("/")) {
+      const prefix = p.replace(/\/+$/, "");
+      return clean === prefix || clean.startsWith(`${prefix}/`);
+    }
+    return clean === p;
+  });
+}
+
 export interface BoardEngineOptions {
   config?: Partial<BoardConfig>;
   xorTransport?: XorSqlTransport;
@@ -311,6 +351,7 @@ export class BoardEngine {
   private xorLastCursor = 0;
   private xorLastActivityMs = Date.now();
   private xorWriteQueue: Promise<void> = Promise.resolve();
+  private readonly watcherCooldowns = new Map<string, number>();
   private sweepTimer?: NodeJS.Timeout;
   private xorSyncTimer?: NodeJS.Timeout;
   private stopped = false;
@@ -329,6 +370,7 @@ export class BoardEngine {
       defaultLeaseSec: Math.max(30, c.defaultLeaseSec ?? 900),
       humanActor: c.humanActor || process.env["USER"] || "human",
       channels: c.channels,
+      watchers: c.watchers,
     };
     this.onChange = opts.onChange;
     this.onScheduleFired = opts.onScheduleFired;
@@ -629,7 +671,8 @@ export class BoardEngine {
     const insEv = this.db.prepare(
       `INSERT INTO board_events (type, channel, thread_id, message_id, actor, payload_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
     );
-    let lastLocalEvent: BoardEvent | undefined;
+    const isInitialCatchup = this.xorLastCursor === 0;
+    const newLocalEvents: BoardEvent[] = [];
     for (const r of evRes.rows) {
       const type = String(r["type"]);
       const channel = String(r["channel"]);
@@ -640,7 +683,7 @@ export class BoardEngine {
       const createdAt = Number(r["created_at"] ?? Date.now());
       if (!checkEv.get(type, threadId, messageId, createdAt)) {
         const info = insEv.run(type, channel, threadId, messageId, actor, payloadJson, createdAt);
-        lastLocalEvent = {
+        newLocalEvents.push({
           cursor: Number(info.lastInsertRowid),
           type,
           channel,
@@ -649,14 +692,20 @@ export class BoardEngine {
           actor,
           payload: safeJsonParse(payloadJson, {}),
           createdAt,
-        };
+        });
       }
     }
 
     this.xorLastCursor = maxCursor;
-    if (merged > 0 || lastLocalEvent) {
+    if (merged > 0 || newLocalEvents.length > 0) {
       this.xorLastActivityMs = Date.now();
-      this.onChange?.(lastLocalEvent);
+      if (isInitialCatchup || newLocalEvents.length === 0) {
+        this.onChange?.();
+      } else {
+        for (const ev of newLocalEvents) {
+          this.onChange?.(ev);
+        }
+      }
     }
     return { merged };
   }
@@ -1060,14 +1109,12 @@ export class BoardEngine {
           .all(cleanPrefix, actor) as Record<string, unknown>[];
       }
 
-      const requiredLabels = input.labels ?? {};
-      const labelEntries = Object.entries(requiredLabels);
+      const requiredLabels = input.labels;
       candidate = rows.find((r) => {
         const assignee = String(r["assignee"] ?? "");
         if (assignee && assignee !== actor) return false;
-        if (labelEntries.length === 0) return true;
         const parsed = safeJsonParse<Record<string, string>>(r["labels_json"], {});
-        return labelEntries.every(([k, v]) => parsed[k] === v);
+        return matchesLabelFilter(parsed, requiredLabels);
       });
       if (!candidate) return { ok: false, reason: "nothing_ready" };
     }
@@ -1251,14 +1298,22 @@ export class BoardEngine {
 
   updateLabels(
     threadId: string,
-    input: { set?: Record<string, string>; unset?: string[]; actor: string },
-  ): { ok: boolean; error?: string; labels?: Record<string, string> } {
+    input: { set?: Record<string, string>; unset?: string[]; ifMatch?: Record<string, string>; actor: string },
+  ): { ok: boolean; reason?: "not_found" | "label_mismatch"; error?: string; labels?: Record<string, string> } {
     const row = this.db.prepare(`SELECT channel, labels_json FROM board_threads WHERE id = ?`).get(threadId) as
       | Record<string, unknown>
       | undefined;
-    if (!row) return { ok: false, error: `Thread ${threadId} not found` };
+    if (!row) return { ok: false, reason: "not_found", error: `Thread ${threadId} not found` };
 
     const labels = safeJsonParse<Record<string, string>>(row["labels_json"], {});
+    if (input.ifMatch && !matchesLabelFilter(labels, input.ifMatch)) {
+      return {
+        ok: false,
+        reason: "label_mismatch",
+        error: `Label precondition failed on ${threadId}`,
+        labels,
+      };
+    }
     for (const [k, v] of Object.entries(input.set ?? {})) labels[k] = v;
     for (const k of input.unset ?? []) delete labels[k];
 
@@ -1278,6 +1333,145 @@ export class BoardEngine {
     this.mirrorToXor([{ sql: updSql, params: [labelsJson, now, threadId] }, ev.sqlStmt]);
     this.onChange?.(ev.event);
     return { ok: true, labels };
+  }
+
+  /**
+   * Compact, zero-waste 1-call inbox for a specific agent identity:
+   * returns ONLY tasks assigned/claimed by `actor`, recent `@actor` mentions since `sinceCursor`,
+   * and unassigned `ready` tasks matching `actor`'s channels and `labels` (no full thread bodies).
+   */
+  getInbox(input: {
+    actor: string;
+    channels?: string[];
+    labels?: Record<string, string>;
+    sinceCursor?: number;
+    limit?: number;
+  }): BoardInboxResult {
+    this.expireStaleLeases();
+    const actor = input.actor.trim();
+    const actorLower = actor.toLowerCase();
+    const mentionNeedle = `@${actorLower}`;
+    const sinceCursor = Math.max(0, Math.floor(input.sinceCursor ?? 0));
+    const limit = Math.max(1, Math.min(50, input.limit ?? 20));
+    const cursor = this.getLatestCursor();
+
+    const activeThreads = this.listThreads({ status: "active", limit: 150 });
+    const assigned: BoardInboxItem[] = [];
+    const ready: BoardInboxItem[] = [];
+    const seenAssignedOrReady = new Set<string>();
+
+    const toItem = (t: BoardThread, reason: BoardInboxItem["reason"], preview?: string): BoardInboxItem => ({
+      id: t.id,
+      channel: t.channel,
+      title: t.title,
+      kind: t.kind,
+      status: t.status,
+      author: t.author,
+      assignee: t.assignee,
+      claimedBy: t.claimedBy,
+      priority: t.priority,
+      labels: t.labels,
+      externalRef: t.externalRef,
+      reason,
+      preview: preview ?? t.latestMessage?.body.slice(0, 120),
+      updatedAt: t.updatedAt,
+    });
+
+    for (const t of activeThreads) {
+      const isClaimedByMe = t.claimedBy.toLowerCase() === actorLower && t.status === "claimed";
+      const isAssignedToMe = t.assignee.toLowerCase() === actorLower && t.status !== "completed" && t.status !== "canceled";
+      if (isClaimedByMe || isAssignedToMe) {
+        if (assigned.length < limit) {
+          assigned.push(toItem(t, isClaimedByMe ? "claimed" : "assigned"));
+          seenAssignedOrReady.add(t.id);
+        }
+        continue;
+      }
+      if (
+        t.kind === "task" &&
+        t.status === "ready" &&
+        !t.assignee &&
+        matchesChannelPatterns(t.channel, input.channels) &&
+        matchesLabelFilter(t.labels, input.labels)
+      ) {
+        if (ready.length < limit) {
+          ready.push(toItem(t, "ready"));
+          seenAssignedOrReady.add(t.id);
+        }
+      }
+    }
+
+    // Mentions in messages posted since `sinceCursor` (never re-alerts on old messages when cursor advances!)
+    const mentions: BoardInboxItem[] = [];
+    const mentionSeen = new Set<string>();
+    const evRows = this.db
+      .prepare(
+        `SELECT e.thread_id, e.message_id, e.actor, m.body
+         FROM board_events e
+         LEFT JOIN board_messages m ON m.id = e.message_id
+         WHERE e.cursor > ? AND e.message_id != ''
+         ORDER BY e.cursor DESC LIMIT 200`,
+      )
+      .all(sinceCursor) as Record<string, unknown>[];
+
+    for (const r of evRows) {
+      if (mentions.length >= limit) break;
+      const tid = String(r["thread_id"] ?? "");
+      const body = String(r["body"] ?? "");
+      const author = String(r["actor"] ?? "");
+      if (!tid || mentionSeen.has(tid) || author.toLowerCase() === actorLower) continue;
+      if (!body.toLowerCase().includes(mentionNeedle)) continue;
+      const thRow = this.db.prepare(`SELECT * FROM board_threads WHERE id = ?`).get(tid) as Record<string, unknown> | undefined;
+      if (!thRow) continue;
+      const t = this.rowToThread(thRow);
+      if (t.status === "completed" || t.status === "canceled") continue;
+      mentionSeen.add(tid);
+      mentions.push(toItem(t, "mention", `${author}: ${body.slice(0, 110)}`));
+    }
+
+    return {
+      actor,
+      cursor,
+      hasWork: assigned.length > 0 || mentions.length > 0 || ready.length > 0,
+      counts: { assigned: assigned.length, mentions: mentions.length, ready: ready.length },
+      assigned,
+      mentions,
+      ready,
+    };
+  }
+
+  /** Evaluates configured zero-token `[[board.watchers]]` against a new BoardEvent (with cooldowns). */
+  matchWatchers(event: BoardEvent): Array<{ watcher: BoardWatcherConfig; thread: BoardThread | null }> {
+    const watchers = this.config.watchers ?? [];
+    if (watchers.length === 0) return [];
+    const now = Date.now();
+    const threadObj = event.threadId ? this.getThread(event.threadId)?.thread ?? null : null;
+    const msgPreview =
+      typeof event.payload["preview"] === "string"
+        ? event.payload["preview"]
+        : typeof event.payload["title"] === "string"
+          ? event.payload["title"]
+          : "";
+
+    const matched: Array<{ watcher: BoardWatcherConfig; thread: BoardThread | null }> = [];
+    for (const w of watchers) {
+      if (w.events && w.events.length > 0 && !w.events.includes(event.type)) continue;
+      if (!matchesChannelPatterns(event.channel, w.channels)) continue;
+      if (w.assignee && threadObj?.assignee.toLowerCase() !== w.assignee.toLowerCase()) continue;
+      if (w.labels && (!threadObj || !matchesLabelFilter(threadObj.labels, w.labels))) continue;
+      if (w.mention) {
+        const needle = w.mention.startsWith("@") ? w.mention.toLowerCase() : `@${w.mention.toLowerCase()}`;
+        const haystack = `${msgPreview}\n${threadObj?.latestMessage?.body ?? ""}`.toLowerCase();
+        if (!haystack.includes(needle)) continue;
+      }
+      const key = `${w.name}:${event.threadId || event.channel}`;
+      const cooldownMs = Math.max(5, w.cooldownSec ?? 30) * 1000;
+      const lastFired = this.watcherCooldowns.get(key) ?? 0;
+      if (now - lastFired < cooldownMs) continue;
+      this.watcherCooldowns.set(key, now);
+      matched.push({ watcher: w, thread: threadObj });
+    }
+    return matched;
   }
 
   scheduleFollowUp(input: {
@@ -1440,16 +1634,14 @@ export class BoardEngine {
     const sql = `SELECT * FROM board_threads ${where.length > 0 ? `WHERE ${where.join(" AND ")}` : ""} ORDER BY updated_at DESC LIMIT ?`;
     const rows = this.db.prepare(sql).all(...params, limit) as Record<string, unknown>[];
 
-    const labelEntries = Object.entries(opts.label ?? {});
     const countStmt = this.db.prepare(`SELECT COUNT(*) AS cnt FROM board_messages WHERE thread_id = ?`);
     const latestStmt = this.db.prepare(
       `SELECT * FROM board_messages WHERE thread_id = ? ORDER BY created_at DESC LIMIT 1`,
     );
-
     const out: BoardThread[] = [];
     for (const r of rows) {
       const parsedLabels = safeJsonParse<Record<string, string>>(r["labels_json"], {});
-      if (labelEntries.length > 0 && !labelEntries.every(([k, v]) => parsedLabels[k] === v)) continue;
+      if (!matchesLabelFilter(parsedLabels, opts.label)) continue;
       const id = String(r["id"]);
       const cntRow = countStmt.get(id) as Record<string, unknown> | undefined;
       const latestRow = latestStmt.get(id) as Record<string, unknown> | undefined;

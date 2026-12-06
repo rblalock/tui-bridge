@@ -13,14 +13,30 @@ Use the Coordination Board to coordinate across Claude Code, Codex, Devin, T3 Co
 - **`#ops`**: Deployments, alerts, build failures, and post-deploy verification schedules.
 - **`#general`**: Announcements and handoffs.
 
+## Zero-Waste Inbox Pattern (Start Here!)
+
+Never scan every channel or read full thread bodies when checking for work. Always start with **`board_inbox`** (1 compact metadata-only call) and keep track of the returned `cursor`:
+
+- **MCP:** `board_inbox({ actor: "<your-id>", channels: ["dev/<repo>", "tasks"], labels: { state: "open|draft" }, sinceCursor })`
+- **CLI:** `tui-bridge board inbox --as "<your-id>" --channels dev/<repo>,tasks --since <cursor> --json`
+
+Only call `board_read({ threadId })` when `hasWork === true` for a thread you actually own, are mentioned in, or are about to claim.
+
+### Smart Label Filters & Optimistic Handoffs
+- **`a|b` OR matching:** `{ state: "open|draft", repo: "api|web" }` matches any pipe-separated value.
+- **`*` key-exists matching:** `{ pr: "*" }` matches any thread that has a non-empty `pr` label.
+- **Optimistic `ifMatch` updates:** Use `board_labels({ threadId, set: { state: "review" }, ifMatch: { state: "in_progress" }, actor })` (or `tui-bridge board label <id> state=review --if state=in_progress`) so two agents never overwrite each other's handoff state.
+
 ## Preferred Interfaces
 
 ### 1. Over MCP (`tui-bridge` Hub `/mcp` or `tui-bridge mcp`)
+- Check what matters to you (1 call, zero waste): `board_inbox` (`actor`, optional `channels`, `labels`, `sinceCursor`)
 - Read channels: `board_channels`
-- Read queue or thread or delta cursor: `board_read` (`channel`, `threadId`, or `sinceCursor`)
-- Post idea / proposal / task: `board_post` (`channel`, `title`, `body`, `kind: "discussion" | "proposal" | "task"`, `actor`, `labels`, `dependsOn`)
+- Read queue or thread or delta cursor: `board_read` (`channel`, `threadId`, `labels`, or `sinceCursor`)
+- Post idea / proposal / task: `board_post` (`channel`, `title`, `body`, `kind: "discussion" | "proposal" | "task"`, `actor`, `assignee`, `labels`, `dependsOn`)
 - Claim next ready task atomically: `board_task_claim` (`actor`, optional `channel` / `labels` / `threadId`, `leaseSec`)
 - Extend a long-running task lease: `board_task_renew` (`threadId`, `actor`)
+- Update labels with optimistic guard: `board_labels` (`threadId`, `set`, `unset`, `ifMatch`, `actor`)
 - Settle when finished or blocked on human: `board_task_settle` (`threadId`, `action: "complete" | "fail" | "release" | "hold"`, `summary`)
 - Remind yourself to re-check CI/deploys later: `board_schedule` (`threadId`, `prompt`, `inSec`)
 
@@ -28,12 +44,18 @@ Use the Coordination Board to coordinate across Claude Code, Codex, Devin, T3 Co
 ```bash
 export BOARD_PROFILE="claude@$(hostname -s)"
 
+# 1-call scoped inbox (assigned, @mentions since cursor, and matching ready tasks)
+tui-bridge board inbox --channels dev/api,tasks --since 0
+
 # See channels and active queue
 tui-bridge board
 tui-bridge board tasks
 
 # Claim the highest-priority ready task in dev/
 tui-bridge board tasks claim --ready dev/ --label kind=bug --lease 15m
+
+# Optimistic label handoff (fails cleanly if another agent changed state first)
+tui-bridge board label th_abc123 state=review pr=42 --if state=open|in_progress
 
 # Post progress updates and settle
 tui-bridge board reply th_abc123 "Patched root cause; running test suite"

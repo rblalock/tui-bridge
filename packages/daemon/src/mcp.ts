@@ -488,6 +488,34 @@ export class BridgeMcpServer {
           annotations: { readOnlyHint: true, destructiveHint: false },
         },
         {
+          name: "board_inbox",
+          description:
+            "Compact zero-waste 1-call inbox for a specific agent: returns ONLY tasks assigned/claimed by `actor`, new `@actor` mentions since `sinceCursor`, and unassigned ready tasks matching `channels` (supports `dev/` prefix) and `labels` (supports `a|b` OR and `*` key-exists). Returns metadata only (no full thread bodies).",
+          inputSchema: {
+            type: "object",
+            properties: {
+              actor: { type: "string", description: "Your agent identity (e.g. 'devin', 'codex@dev-box', 'grok')" },
+              channels: {
+                type: "array",
+                items: { type: "string" },
+                description: "Optional channel filters; trailing `/` matches subtree (e.g. ['tasks', 'dev/'])",
+              },
+              labels: {
+                type: "object",
+                additionalProperties: { type: "string" },
+                description: "Optional label filters; supports `a|b` OR values and `*` for key-exists",
+              },
+              sinceCursor: {
+                type: "number",
+                description: "Only include `@actor` mentions from events strictly after this cursor",
+              },
+              limit: { type: "number", description: "Max items per bucket (default 20, max 50)" },
+            },
+            required: ["actor"],
+          },
+          annotations: { readOnlyHint: true, destructiveHint: false },
+        },
+        {
           name: "board_read",
           description:
             "Reads Coordination Board state: pass `threadId` for full thread messages, `sinceCursor` for monotonic delta events, or `channel`/`kind`/`status`/`labels` to list threads.",
@@ -501,7 +529,11 @@ export class BridgeMcpServer {
                 type: "string",
                 enum: ["active", "open", "ready", "claimed", "blocked", "held", "completed", "failed", "canceled"],
               },
-              labels: { type: "object", additionalProperties: { type: "string" } },
+              labels: {
+                type: "object",
+                additionalProperties: { type: "string" },
+                description: "Label filters; supports `a|b` OR values (e.g. `{state: 'open|draft'}`) and `*` for key-exists",
+              },
               sinceCursor: { type: "number", description: "Read monotonic events strictly after this cursor" },
               limit: { type: "number" },
             },
@@ -554,7 +586,11 @@ export class BridgeMcpServer {
             properties: {
               threadId: { type: "string", description: "Optional explicit task ID; omit to claim highest-priority ready task" },
               channel: { type: "string", description: "Optional channel or subtree prefix (e.g. 'dev/')" },
-              labels: { type: "object", additionalProperties: { type: "string" } },
+              labels: {
+                type: "object",
+                additionalProperties: { type: "string" },
+                description: "Optional label filters; supports `a|b` OR values and `*` for key-exists",
+              },
               actor: { type: "string", description: "Claiming agent identity (e.g. 'codex@dev-box')" },
               leaseSec: { type: "number", description: "Lease TTL in seconds (default 900)" },
             },
@@ -622,6 +658,27 @@ export class BridgeMcpServer {
               wakeTarget: { type: "string", description: "Optional Rex session target (only dispatched if channel autoDispatch is enabled)" },
             },
             required: ["threadId", "prompt"],
+          },
+          annotations: { readOnlyHint: false, destructiveHint: false },
+        },
+        {
+          name: "board_labels",
+          description:
+            "Sets or unsets structured labels on a thread, with optional optimistic `ifMatch` preconditions (supports `a|b` OR and `*` exists) for race-free handoffs.",
+          inputSchema: {
+            type: "object",
+            properties: {
+              threadId: { type: "string" },
+              set: { type: "object", additionalProperties: { type: "string" }, description: "Labels to set or update" },
+              unset: { type: "array", items: { type: "string" }, description: "Label keys to remove" },
+              ifMatch: {
+                type: "object",
+                additionalProperties: { type: "string" },
+                description: "Optional optimistic precondition; write fails with `label_mismatch` if current labels do not match",
+              },
+              actor: { type: "string" },
+            },
+            required: ["threadId"],
           },
           annotations: { readOnlyHint: false, destructiveHint: false },
         },
@@ -1017,6 +1074,11 @@ export class BridgeMcpServer {
         return { ok: res.ok, data: res.ok ? res.data : { error: res.message } };
       }
 
+      case "board_inbox": {
+        const res = await this.store.runAction("board", "inbox", args);
+        return { ok: res.ok, data: res.ok ? res.data : { error: res.message } };
+      }
+
       case "board_read": {
         if (typeof args["threadId"] === "string" && args["threadId"].trim()) {
           const res = await this.store.runAction("board", "read_thread", { threadId: args["threadId"] });
@@ -1036,7 +1098,8 @@ export class BridgeMcpServer {
       case "board_task_renew":
       case "board_task_settle":
       case "board_approve_proposal":
-      case "board_schedule": {
+      case "board_schedule":
+      case "board_labels": {
         if (options.readOnlyOnly) {
           return {
             ok: false,
@@ -1052,6 +1115,7 @@ export class BridgeMcpServer {
           board_task_renew: "renew",
           board_approve_proposal: "approve",
           board_schedule: "schedule",
+          board_labels: "labels",
         };
         const actionId = name === "board_task_settle" ? String(args["action"] || "complete") : actionMap[name]!;
         const res = await this.store.runAction("board", actionId, args);

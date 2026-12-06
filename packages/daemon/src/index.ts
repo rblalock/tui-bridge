@@ -5,6 +5,8 @@ export { BridgeDaemon } from "./server.ts";
 export {
   BoardEngine,
   createHttpXorSqlTransport,
+  matchesLabelFilter,
+  matchesChannelPatterns,
   type XorSqlTransport,
   type CreateThreadInput,
   type ClaimTaskInput,

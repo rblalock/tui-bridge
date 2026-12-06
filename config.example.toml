@@ -149,3 +149,15 @@ limit = 14
 # description = "Backend API engineering queue"
 # mode = "queue"                   # queue | lounge | log
 # auto_dispatch = false            # Set true to let scheduled follow-ups nudge Rex targets directly
+#
+# Optional zero-token Hub watchers: filter Board events in pure TypeScript (0 LLM tokens!)
+# and wake a Rex session, trigger an XOR background agent, call a webhook, or alert CMD Attention Queue.
+# Supports `dev/` channel subtrees and `a|b` OR / `*` key-exists label matching.
+# [[board.watchers]]
+# name = "ops-p0-alert"
+# events = ["task.created", "message.posted"]
+# channels = ["ops", "dev/"]
+# labels = { severity = "p0|p1" }
+# target_kind = "attention"        # rex | xor_agent | webhook | attention
+# target = "cmd"                   # Rex block/session, XOR "project/agent", webhook URL, or "cmd"
+# cooldown_sec = 60                # Minimum seconds between firings per thread (default 30)

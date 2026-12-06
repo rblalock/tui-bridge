@@ -7,6 +7,7 @@ import type {
   BoardBackendKind,
   BoardChannelConfig,
   BoardChannelMode,
+  BoardWatcherConfig,
   BridgeConfig,
   CustomThemeConfig,
   PluginPlacementConfig,
@@ -320,6 +321,40 @@ export function loadConfig(explicitPath?: string): BridgeConfig {
     });
   }
 
+  const rawBoardWatchers = Array.isArray(boardSection["watchers"]) ? boardSection["watchers"] : [];
+  const boardWatchers: BoardWatcherConfig[] = [];
+  for (const entry of rawBoardWatchers) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+    const rec = entry as Record<string, unknown>;
+    const rawKind = asString(rec["target_kind"] ?? rec["targetKind"]).toLowerCase();
+    const targetKind: BoardWatcherConfig["targetKind"] | null =
+      rawKind === "rex" || rawKind === "xor_agent" || rawKind === "webhook" || rawKind === "attention"
+        ? rawKind
+        : null;
+    const target = asString(rec["target"]).trim();
+    if (!targetKind || !target) continue;
+    const labelsRec = asRecord(rec["labels"]);
+    const labels: Record<string, string> = {};
+    for (const [k, v] of Object.entries(labelsRec)) {
+      if (typeof v === "string") labels[k] = v;
+    }
+    const chList = asStringArray(rec["channels"]);
+    const singleCh = asString(rec["channel"]).trim();
+    if (singleCh && !chList.includes(singleCh)) chList.push(singleCh);
+    boardWatchers.push({
+      name: asString(rec["name"], `${targetKind}:${target}`).trim(),
+      events: asStringArray(rec["events"]),
+      channels: chList.length > 0 ? chList : undefined,
+      assignee: asString(rec["assignee"]).trim() || undefined,
+      labels: Object.keys(labels).length > 0 ? labels : undefined,
+      mention: asString(rec["mention"]).trim() || undefined,
+      targetKind,
+      target,
+      promptTemplate: asString(rec["prompt_template"] ?? rec["promptTemplate"]).trim() || undefined,
+      cooldownSec: Math.max(5, asNumber(rec["cooldown_sec"] ?? rec["cooldownSec"], 30)),
+    });
+  }
+
   return {
     machineName,
     role,
@@ -385,6 +420,7 @@ export function loadConfig(explicitPath?: string): BridgeConfig {
         "human",
       ).trim(),
       channels: boardChannels.length > 0 ? boardChannels : undefined,
+      watchers: boardWatchers.length > 0 ? boardWatchers : undefined,
     },
   };
 }

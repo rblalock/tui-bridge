@@ -6,6 +6,7 @@ import {
   stateDir,
   type AgentItem,
   type AttentionItem,
+  type BoardEvent,
   type BotItem,
   type BridgeConfig,
   type BridgeEvent,
@@ -68,6 +69,7 @@ export class BridgeStore {
   private readonly remoteNodes = new Map<string, { snapshot: NodeSnapshot; online: boolean; lastSeenMs: number }>();
   private readonly prevAgentStatuses = new Map<string, string>();
   private readonly events: BridgeEvent[] = [];
+  private readonly watcherAttention: Array<AttentionItem & { expiresAt: number }> = [];
   private readonly listeners = new Set<(snap: BridgeSnapshot) => void>();
   private hubConnected = false;
   private remoteDispatcher?: RemoteActionDispatcher;
@@ -110,6 +112,7 @@ export class BridgeStore {
               `board.${ev.type}`,
               `[#${ev.channel}] ${ev.type} by ${ev.actor}`,
             );
+            this.dispatchBoardWatchers(ev);
           }
           this.emitChange();
         },
@@ -516,6 +519,16 @@ export class BridgeStore {
 
     if (this.board) {
       attention.push(...this.board.getAttentionItems(this.hostname));
+      const now = Date.now();
+      for (let i = this.watcherAttention.length - 1; i >= 0; i--) {
+        if (this.watcherAttention[i]!.expiresAt <= now) {
+          this.watcherAttention.splice(i, 1);
+        }
+      }
+      for (const item of this.watcherAttention) {
+        const { expiresAt: _exp, ...attn } = item;
+        attention.push(attn);
+      }
     }
 
     const mergedUsage = mergeUsageSnapshots(local.usage, remoteUsages);
@@ -611,6 +624,27 @@ export class BridgeStore {
       switch (actionId) {
         case "channels": {
           return { ok: true, message: "Board channels", data: { channels: this.board.listChannels() } };
+        }
+        case "inbox": {
+          const channels = Array.isArray(args["channels"])
+            ? args["channels"].map(String).filter(Boolean)
+            : typeof args["channel"] === "string" && args["channel"].trim()
+              ? [args["channel"].trim()]
+              : undefined;
+          const inbox = this.board.getInbox({
+            actor,
+            channels,
+            labels: rec("labels"),
+            sinceCursor: typeof args["sinceCursor"] === "number" ? args["sinceCursor"] : undefined,
+            limit: typeof args["limit"] === "number" ? args["limit"] : undefined,
+          });
+          return {
+            ok: true,
+            message: inbox.hasWork
+              ? `Inbox for ${inbox.actor}: ${inbox.counts.assigned} assigned, ${inbox.counts.mentions} mentions, ${inbox.counts.ready} ready`
+              : `Inbox for ${inbox.actor}: nothing actionable`,
+            data: inbox,
+          };
         }
         case "ensure_channel": {
           const ch = this.board.ensureChannel(str("channel", "general"), {
@@ -788,11 +822,16 @@ export class BridgeStore {
           const res = this.board.updateLabels(str("threadId"), {
             set: rec("set"),
             unset: Array.isArray(args["unset"]) ? args["unset"].map(String) : undefined,
+            ifMatch: rec("ifMatch"),
             actor,
           });
           return res.ok
             ? { ok: true, message: `Updated labels on ${str("threadId")}`, data: { labels: res.labels } }
-            : { ok: false, message: res.error || "Labels update failed" };
+            : {
+                ok: false,
+                message: res.error || "Labels update failed",
+                data: { reason: res.reason, labels: res.labels },
+              };
         }
         case "schedule": {
           const res = this.board.scheduleFollowUp({
@@ -820,6 +859,92 @@ export class BridgeStore {
       }
     } catch (err) {
       return { ok: false, message: err instanceof Error ? err.message : String(err) };
+    }
+  }
+
+  private dispatchBoardWatchers(ev: BoardEvent): void {
+    if (!this.board) return;
+    const matches = this.board.matchWatchers(ev);
+    if (matches.length === 0) return;
+
+    for (const { watcher, thread } of matches) {
+      const title = thread?.title || String(ev.payload["title"] ?? ev.type);
+      const preview =
+        typeof ev.payload["preview"] === "string"
+          ? ev.payload["preview"]
+          : thread?.latestMessage?.body.slice(0, 120) || title;
+      const text = watcher.promptTemplate
+        ? watcher.promptTemplate
+            .replaceAll("{channel}", ev.channel)
+            .replaceAll("{threadId}", ev.threadId)
+            .replaceAll("{title}", title)
+            .replaceAll("{actor}", ev.actor)
+            .replaceAll("{type}", ev.type)
+            .replaceAll("{preview}", preview)
+        : `[Board #${ev.channel}${ev.threadId ? ` ${ev.threadId}` : ""}] ${ev.type} by ${ev.actor}: ${title}`;
+
+      this.pushEvent(
+        this.hostname,
+        "normal",
+        "board.watcher.fired",
+        `Watcher "${watcher.name}" → ${watcher.targetKind}:${watcher.target}`,
+        text.slice(0, 140),
+      );
+
+      if (watcher.targetKind === "rex") {
+        void this.runAction("agents-rex", "send", { target: watcher.target, text });
+      } else if (watcher.targetKind === "xor_agent") {
+        const apiKey = this.board.config.xorApiKey || process.env["XOR_API_KEY"] || "";
+        if (apiKey) {
+          const baseUrl = (this.board.config.xorBaseUrl || "https://systemofreason.com").replace(/\/$/, "");
+          const slash = watcher.target.indexOf("/");
+          const project = slash > 0 ? watcher.target.slice(0, slash) : this.board.config.xorProject || "board";
+          const name = slash > 0 ? watcher.target.slice(slash + 1) : watcher.target;
+          void fetch(`${baseUrl}/v1/automations_write`, {
+            method: "POST",
+            headers: {
+              Authorization: `Bearer ${apiKey}`,
+              "Content-Type": "application/json",
+            },
+            body: JSON.stringify({ op: "run_now", project, name }),
+            signal: AbortSignal.timeout(8000),
+          }).catch(() => {});
+        }
+      } else if (watcher.targetKind === "webhook") {
+        if (/^https?:\/\//i.test(watcher.target)) {
+          void fetch(watcher.target, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              watcher: watcher.name,
+              event: ev,
+              thread,
+              text,
+            }),
+            signal: AbortSignal.timeout(5000),
+          }).catch(() => {});
+        }
+      } else if (watcher.targetKind === "attention") {
+        const id = `board-watcher:${watcher.name}:${ev.threadId || ev.cursor}`;
+        const existingIdx = this.watcherAttention.findIndex((x) => x.id === id);
+        const item = {
+          id,
+          severity: "high" as const,
+          category: "custom" as const,
+          title: `[${watcher.name}] ${title}`,
+          subtitle: preview.slice(0, 100),
+          host: this.hostname,
+          pluginId: "board",
+          sinceMs: ev.createdAt,
+          expiresAt: Date.now() + 15 * 60_000,
+        };
+        if (existingIdx >= 0) {
+          this.watcherAttention[existingIdx] = item;
+        } else {
+          this.watcherAttention.unshift(item);
+          if (this.watcherAttention.length > 10) this.watcherAttention.length = 10;
+        }
+      }
     }
   }
 }
