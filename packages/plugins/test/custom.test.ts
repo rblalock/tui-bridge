@@ -3,7 +3,7 @@ import { describe, it } from "node:test";
 import { deflateSync } from "node:zlib";
 import { decodePngRgba, degreesToCompass } from "../src/custom/weather.ts";
 import { buildXorDashboard, summarizeKvEntry } from "../src/custom/xor.ts";
-import { buildVercelDashboard } from "../src/custom/vercel.ts";
+import { buildVercelDashboard, summarizeVercelUsage } from "../src/custom/vercel.ts";
 import { buildPostHogDashboard } from "../src/custom/posthog.ts";
 
 function makeTinyRgbaPng(width: number, height: number, pixels: Uint8Array): Buffer {
@@ -165,8 +165,44 @@ describe("@tui-bridge/plugins Weather & XOR", () => {
     assert.ok(attention.some((a) => a.title.includes("research-bot")));
   });
 
-  it("builds Vercel dashboard cards with worldMap, build curve, loadAction modals, and Attention Queue", () => {
+  it("builds Vercel dashboard cards with worldMap, build curve, 7d edge usage, loadAction modals, and Attention Queue", () => {
     const now = Date.now();
+    const usage = summarizeVercelUsage(
+      [
+        {
+          date: "2026-12-01T00:00:00.000Z",
+          request_hit_count: 6000,
+          request_miss_count: 4000,
+          bandwidth_outgoing_bytes: 500_000_000,
+          function_invocation_successful_count: 3500,
+          function_invocation_error_count: 0,
+          breakdown: {
+            requests: [{ name: "acme-web", percent: 70 }, { name: "acme-api", percent: 30 }],
+            bandwidth: [{ name: "acme-web", percent: 80 }],
+            function_invocations: [{ name: "acme-api", percent: 90 }],
+          },
+        },
+        {
+          date: "2026-12-02T00:00:00.000Z",
+          request_hit_count: 9000,
+          request_miss_count: 6000,
+          bandwidth_outgoing_bytes: 750_000_000,
+          function_invocation_successful_count: 5200,
+          function_invocation_error_count: 30,
+          breakdown: {
+            requests: [{ name: "acme-web", percent: 60 }, { name: "acme-api", percent: 40 }],
+            bandwidth: [{ name: "acme-web", percent: 75 }],
+            function_invocations: [{ name: "acme-api", percent: 85 }],
+          },
+        },
+      ],
+      [{ date: "2026-12-02T00:00:00.000Z", build_completed_count: 14, build_failed_count: 1, build_build_seconds: 900 }],
+    );
+    assert.ok(usage);
+    assert.equal(usage.totalRequests, 25_000);
+    assert.equal(usage.cacheHitPct, 60);
+    assert.equal(usage.topProjects[0]!.name, "acme-web");
+
     const { widgets, attention } = buildVercelDashboard(
       [
         {
@@ -236,21 +272,12 @@ describe("@tui-bridge/plugins Weather & XOR", () => {
         { name: "acme.example.com", verified: true, expiresAt: now + 10 * 86_400_000, renew: true },
         { name: "docs.example.com", verified: true, expiresAt: now + 200 * 86_400_000, renew: true },
       ],
-      {
-        projectName: "acme-web",
-        pageviews: 42_500,
-        visitors: 12_300,
-        dailyCounts: [1200, 1450, 1800, 2100, 1950, 2400, 2600],
-        topCountries: [
-          { code: "US", visits: 7200 },
-          { code: "DE", visits: 2100 },
-        ],
-        topRoutes: [
-          { path: "/", visits: 18_400 },
-          { path: "/docs", visits: 9_200 },
-        ],
-      },
+      null,
       "dev-box",
+      "acme-team",
+      "vercel",
+      usage,
+      [{ id: "ev_1", type: "deployment", created: now - 60_000, text: "You deployed acme-web to production" }],
       "acme-team",
     );
 
@@ -272,10 +299,16 @@ describe("@tui-bridge/plugins Weather & XOR", () => {
     assert.ok(widgets[1]!.canvas!.worldMap!.points.length >= 2);
     const projRow = widgets[1]!.rows?.find((r) => r.id.includes("prj_1"));
     assert.equal(projRow?.detail?.loadAction?.id, "runtime_logs");
-    // Failed production build + expiring domain both surfaced to Attention Queue
-    assert.equal(attention.length, 2);
+    // Card 3: Traffic & Usage curve + top traffic project + activity event (no static domain list!)
+    assert.equal(widgets[2]!.title, "TRAFFIC & USAGE");
+    assert.equal(widgets[2]!.meters?.length, 1);
+    assert.ok(widgets[2]!.rows?.some((r) => r.id === "vtraffic:acme-web"));
+    assert.ok(widgets[2]!.rows?.some((r) => r.id === "vev:ev_1"));
+    // Failed prod build + expiring domain (silent!) + function error spike all surfaced to Attention Queue
+    assert.equal(attention.length, 3);
     assert.ok(attention.some((a) => a.title.includes("acme-web") && a.severity === "high"));
     assert.ok(attention.some((a) => a.title.includes("acme.example.com") && a.severity === "high"));
+    assert.ok(attention.some((a) => a.title.includes("Functions") && a.severity === "high"));
   });
 
   it("builds PostHog dashboard cards with geo worldMap, Web Vitals, errors, and flags", () => {

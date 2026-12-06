@@ -59,6 +59,64 @@ interface VercelDomain {
   renew?: boolean;
 }
 
+interface VercelUsageBreakdownItem {
+  name?: string;
+  title?: string;
+  id?: string;
+  percent?: number;
+}
+
+interface VercelUsageRequestDay {
+  date?: string;
+  request_hit_count?: number;
+  request_miss_count?: number;
+  bandwidth_outgoing_bytes?: number;
+  bandwidth_incoming_bytes?: number;
+  function_invocation_successful_count?: number;
+  function_invocation_error_count?: number;
+  function_invocation_timeout_count?: number;
+  function_invocation_throttle_count?: number;
+  function_execution_successful_gb_hours?: number;
+  breakdown?: {
+    requests?: VercelUsageBreakdownItem[];
+    bandwidth?: VercelUsageBreakdownItem[];
+    function_invocations?: VercelUsageBreakdownItem[];
+  };
+}
+
+interface VercelUsageBuildDay {
+  date?: string;
+  build_completed_count?: number;
+  build_failed_count?: number;
+  build_build_seconds?: number;
+}
+
+export interface VercelUsageSummary {
+  totalRequests: number;
+  cacheHitPct: number;
+  bandwidthBytes: number;
+  functionCalls: number;
+  functionErrors: number;
+  buildsCompleted: number;
+  buildsFailed: number;
+  buildSeconds: number;
+  dailyRequests: number[];
+  axisLabels: string[];
+  topProjects: Array<{
+    name: string;
+    requests: number;
+    bandwidthBytes: number;
+    functionCalls: number;
+  }>;
+}
+
+export interface VercelActivityEvent {
+  id?: string;
+  type: string;
+  created: number;
+  text: string;
+}
+
 interface VercelAnalyticsSummary {
   projectName: string;
   pageviews: number;
@@ -116,10 +174,13 @@ const COUNTRY_COORDS: Record<string, { lat: number; lon: number }> = {
 let lastVercelCache: {
   updatedAt: number;
   teamId?: string;
+  teamSlug?: string;
   projects: VercelProject[];
   deployments: VercelDeployment[];
   domains: VercelDomain[];
   analytics: VercelAnalyticsSummary | null;
+  usage: VercelUsageSummary | null;
+  events: VercelActivityEvent[];
 } | null = null;
 
 function cliAuthPaths(): string[] {
@@ -241,6 +302,125 @@ function formatDurationSec(ms: number | null): string {
   return `${m}m${s > 0 ? `${s}s` : ""}`;
 }
 
+function formatBytesCompact(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+  if (bytes >= 1e9) return `${(bytes / 1e9).toFixed(bytes >= 10e9 ? 1 : 2)} GB`;
+  if (bytes >= 1e6) return `${Math.round(bytes / 1e6)} MB`;
+  if (bytes >= 1e3) return `${Math.round(bytes / 1e3)} KB`;
+  return `${Math.round(bytes)} B`;
+}
+
+function formatBuildTotal(sec: number): string {
+  if (!Number.isFinite(sec) || sec <= 0) return "0m";
+  const mins = Math.round(sec / 60);
+  if (mins < 60) return `${mins}m`;
+  const h = Math.floor(mins / 60);
+  const m = mins % 60;
+  return `${h}h${m > 0 ? `${m}m` : ""}`;
+}
+
+export function summarizeVercelUsage(
+  reqDays: readonly VercelUsageRequestDay[],
+  buildDays: readonly VercelUsageBuildDay[],
+): VercelUsageSummary | null {
+  if (reqDays.length === 0 && buildDays.length === 0) return null;
+
+  let totalHits = 0;
+  let totalMisses = 0;
+  let bandwidthBytes = 0;
+  let functionCalls = 0;
+  let functionErrors = 0;
+  const dailyRequests: number[] = [];
+  const dayLabels: string[] = [];
+
+  const byProject = new Map<string, { requests: number; bandwidthBytes: number; functionCalls: number }>();
+  const addProj = (name: string) => {
+    let cur = byProject.get(name);
+    if (!cur) {
+      cur = { requests: 0, bandwidthBytes: 0, functionCalls: 0 };
+      byProject.set(name, cur);
+    }
+    return cur;
+  };
+
+  for (const d of reqDays) {
+    const hits = Number(d.request_hit_count ?? 0) || 0;
+    const misses = Number(d.request_miss_count ?? 0) || 0;
+    const dayReqs = hits + misses;
+    const dayBw = Number(d.bandwidth_outgoing_bytes ?? 0) || 0;
+    const dayFnOk = Number(d.function_invocation_successful_count ?? 0) || 0;
+    const dayFnErr =
+      (Number(d.function_invocation_error_count ?? 0) || 0) +
+      (Number(d.function_invocation_timeout_count ?? 0) || 0) +
+      (Number(d.function_invocation_throttle_count ?? 0) || 0);
+    const dayFn = dayFnOk + dayFnErr;
+
+    totalHits += hits;
+    totalMisses += misses;
+    bandwidthBytes += dayBw;
+    functionCalls += dayFn;
+    functionErrors += dayFnErr;
+    dailyRequests.push(dayReqs);
+    dayLabels.push(typeof d.date === "string" && d.date.length >= 10 ? d.date.slice(5, 10) : "");
+
+    for (const b of d.breakdown?.requests ?? []) {
+      const name = b.name || b.title;
+      const pct = Number(b.percent ?? 0);
+      if (name && pct > 0) addProj(name).requests += (dayReqs * pct) / 100;
+    }
+    for (const b of d.breakdown?.bandwidth ?? []) {
+      const name = b.name || b.title;
+      const pct = Number(b.percent ?? 0);
+      if (name && pct > 0) addProj(name).bandwidthBytes += (dayBw * pct) / 100;
+    }
+    for (const b of d.breakdown?.function_invocations ?? []) {
+      const name = b.name || b.title;
+      const pct = Number(b.percent ?? 0);
+      if (name && pct > 0) addProj(name).functionCalls += (dayFn * pct) / 100;
+    }
+  }
+
+  let buildsCompleted = 0;
+  let buildsFailed = 0;
+  let buildSeconds = 0;
+  for (const b of buildDays) {
+    buildsCompleted += Number(b.build_completed_count ?? 0) || 0;
+    buildsFailed += Number(b.build_failed_count ?? 0) || 0;
+    buildSeconds += Number(b.build_build_seconds ?? 0) || 0;
+  }
+
+  const totalRequests = totalHits + totalMisses;
+  const cacheHitPct = totalRequests > 0 ? Math.round((totalHits / totalRequests) * 100) : 0;
+
+  const topProjects = [...byProject.entries()]
+    .map(([name, s]) => ({
+      name,
+      requests: Math.round(s.requests),
+      bandwidthBytes: Math.round(s.bandwidthBytes),
+      functionCalls: Math.round(s.functionCalls),
+    }))
+    .sort((a, b) => b.requests - a.requests || b.bandwidthBytes - a.bandwidthBytes);
+
+  const axisLabels =
+    dayLabels.length >= 4
+      ? [dayLabels[0] || "7d", "", dayLabels[Math.floor(dayLabels.length / 2)] || "3d", "today"]
+      : ["7d", "", "", "today"];
+
+  return {
+    totalRequests,
+    cacheHitPct,
+    bandwidthBytes,
+    functionCalls,
+    functionErrors,
+    buildsCompleted,
+    buildsFailed,
+    buildSeconds,
+    dailyRequests,
+    axisLabels,
+    topProjects,
+  };
+}
+
 export function buildVercelDashboard(
   projects: readonly VercelProject[],
   deployments: readonly VercelDeployment[],
@@ -249,6 +429,9 @@ export function buildVercelDashboard(
   host: string,
   teamLabel: string,
   defaultTab = "vercel",
+  usage: VercelUsageSummary | null = null,
+  events: readonly VercelActivityEvent[] = [],
+  teamSlug = "",
 ): { widgets: CustomWidget[]; attention: AttentionItem[] } {
   const attention: AttentionItem[] = [];
 
@@ -485,79 +668,12 @@ export function buildVercelDashboard(
     rows: projectRows,
   };
 
-  // ── CARD 3: WEB ANALYTICS & DOMAINS ────────────────────────────────────────
-  const analyticsDomainRows: HostRow[] = [];
-  const analyticsKvs: NonNullable<CustomWidget["keyValues"]> = [];
-  const analyticsMeters: CustomWidget["meters"] = [];
-
-  if (analytics) {
-    if (analytics.dailyCounts.length >= 2) {
-      const maxV = Math.max(1, ...analytics.dailyCounts);
-      analyticsMeters.push({
-        label: `WEB ANALYTICS · ${analytics.projectName}`,
-        valueText: `${formatCompactNumber(analytics.visitors)} visitors · ${formatCompactNumber(analytics.pageviews)} views`,
-        fraction: 0.7,
-        tone: "accent",
-        hideBar: true,
-        history: analytics.dailyCounts,
-        historyMin: 0,
-        historyMax: maxV * 1.15,
-        nowIndex: analytics.dailyCounts.length - 1,
-        curveRows: 4,
-        axisLabels: ["7d", "5d", "3d", "today"],
-      });
-    } else {
-      analyticsKvs.push({
-        label: `Analytics (${analytics.projectName})`,
-        value: `${formatCompactNumber(analytics.visitors)} visitors · ${formatCompactNumber(analytics.pageviews)} views (7d)`,
-        tone: "accent",
-      });
-    }
-    for (const r of analytics.topRoutes.slice(0, 4)) {
-      analyticsDomainRows.push({
-        id: `vroute:${r.path}`,
-        primary: r.path,
-        right: `${formatCompactNumber(r.visits)} visits`,
-        tone: "accent",
-      });
-    }
-  } else {
-    analyticsKvs.push({
-      label: "Web Analytics",
-      value: "Off (enable in Vercel)",
-      tone: "muted",
-    });
-  }
-
-  if (domains.length > 0) {
-    analyticsKvs.push({ label: "", value: "", layout: "divider" });
-    analyticsKvs.push({ label: "DOMAINS", value: `${domains.length} active`, layout: "heading", tone: "muted" });
-  }
-
+  // ── CARD 3: TRAFFIC, USAGE & ACTIVITY ──────────────────────────────────────
+  // Keep silent domain expiry monitoring in Attention Queue (without taking up Card 3 space!)
   const nowMs = Date.now();
-  for (const dom of domains.slice(0, 18)) {
+  for (const dom of domains) {
     const daysLeft = dom.expiresAt ? Math.round((dom.expiresAt - nowMs) / 86_400_000) : null;
-    const expiringSoon = daysLeft !== null && daysLeft <= 30;
-    const tone: HostRow["tone"] = !dom.verified || expiringSoon ? "warn" : "success";
-    analyticsDomainRows.push({
-      id: `vdom:${dom.name}`,
-      primary: dom.name,
-      right: !dom.verified
-        ? "unverified"
-        : daysLeft !== null
-          ? `${daysLeft}d left`
-          : "verified",
-      tone,
-      actions: [
-        {
-          id: "open_url",
-          pluginId: "vercel",
-          label: `Open ${dom.name}`,
-          args: { url: `https://${dom.name}` },
-        },
-      ],
-    });
-    if (expiringSoon) {
+    if (daysLeft !== null && daysLeft <= 30) {
       attention.push({
         id: `vercel-domain-exp:${dom.name}`,
         severity: "high",
@@ -570,16 +686,178 @@ export function buildVercelDashboard(
     }
   }
 
+  const usageRows: HostRow[] = [];
+  const usageKvs: NonNullable<CustomWidget["keyValues"]> = [];
+  const usageMeters: CustomWidget["meters"] = [];
+
+  if (usage && usage.dailyRequests.length >= 2) {
+    const maxReqs = Math.max(1, ...usage.dailyRequests);
+    usageMeters.push({
+      label: "EDGE REQUESTS (7D)",
+      valueText: `${formatCompactNumber(usage.totalRequests)} · ${usage.cacheHitPct}% cache`,
+      fraction: Math.min(1, (usage.dailyRequests[usage.dailyRequests.length - 1] ?? 0) / maxReqs),
+      tone: usage.functionErrors >= 25 ? "danger" : "accent",
+      hideBar: true,
+      history: usage.dailyRequests,
+      historyMin: 0,
+      historyMax: maxReqs * 1.15,
+      nowIndex: usage.dailyRequests.length - 1,
+      curveRows: 4,
+      axisLabels: usage.axisLabels,
+    });
+  } else if (analytics && analytics.dailyCounts.length >= 2) {
+    const maxV = Math.max(1, ...analytics.dailyCounts);
+    usageMeters.push({
+      label: `WEB ANALYTICS · ${analytics.projectName}`,
+      valueText: `${formatCompactNumber(analytics.visitors)} visitors · ${formatCompactNumber(analytics.pageviews)} views`,
+      fraction: 0.7,
+      tone: "accent",
+      hideBar: true,
+      history: analytics.dailyCounts,
+      historyMin: 0,
+      historyMax: maxV * 1.15,
+      nowIndex: analytics.dailyCounts.length - 1,
+      curveRows: 4,
+      axisLabels: ["7d", "5d", "3d", "today"],
+    });
+  }
+
+  if (usage) {
+    usageKvs.push({
+      label: "Bandwidth",
+      value: `${formatBytesCompact(usage.bandwidthBytes)} out (7d)`,
+      tone: "normal",
+    });
+    usageKvs.push({
+      label: "Functions",
+      value: `${formatCompactNumber(usage.functionCalls)} calls · ${usage.functionErrors} err`,
+      tone: usage.functionErrors > 0 ? "danger" : "success",
+    });
+    if (usage.buildsCompleted > 0 || usage.buildsFailed > 0) {
+      const bldSummary = [
+        `${usage.buildsCompleted} ok`,
+        usage.buildsFailed > 0 ? `${usage.buildsFailed} fail` : "",
+        formatBuildTotal(usage.buildSeconds),
+      ]
+        .filter(Boolean)
+        .join(" · ");
+      usageKvs.push({
+        label: "Builds (7d)",
+        value: bldSummary,
+        tone: usage.buildsFailed > 0 ? "warn" : "normal",
+      });
+    }
+    if (usage.functionErrors >= 25) {
+      attention.push({
+        id: "vercel-fn-errors",
+        severity: "high",
+        category: "custom",
+        title: `Vercel Functions: ${formatCompactNumber(usage.functionErrors)} errors (7d)`,
+        subtitle: teamLabel || "Vercel Usage",
+        host,
+        pluginId: "vercel",
+      });
+    }
+  } else if (analytics) {
+    usageKvs.push({
+      label: `Web Analytics`,
+      value: `${formatCompactNumber(analytics.visitors)} visitors · ${formatCompactNumber(analytics.pageviews)} views`,
+      tone: "accent",
+    });
+  }
+
+  const teamBaseUrl = teamSlug ? `https://vercel.com/${encodeURIComponent(teamSlug)}` : "https://vercel.com/dashboard";
+
+  if (usage && usage.topProjects.length > 0) {
+    usageKvs.push({ label: "", value: "", layout: "divider" });
+    usageKvs.push({ label: "TOP TRAFFIC (7D)", value: "reqs · bw", layout: "heading", tone: "muted" });
+    for (const tp of usage.topProjects.slice(0, 8)) {
+      const sharePct = usage.totalRequests > 0 ? Math.round((tp.requests / usage.totalRequests) * 100) : 0;
+      const projUrl = teamSlug
+        ? `https://vercel.com/${encodeURIComponent(teamSlug)}/${encodeURIComponent(tp.name)}/observability`
+        : teamBaseUrl;
+      usageRows.push({
+        id: `vtraffic:${tp.name}`,
+        primary: tp.name,
+        secondary: tp.functionCalls > 0 ? `${formatCompactNumber(tp.functionCalls)} fn` : undefined,
+        right:
+          tp.requests > 0 && tp.bandwidthBytes > 0
+            ? `${formatCompactNumber(tp.requests)} · ${formatBytesCompact(tp.bandwidthBytes)}`
+            : tp.requests > 0
+              ? `${formatCompactNumber(tp.requests)} reqs`
+              : formatBytesCompact(tp.bandwidthBytes),
+        tone: sharePct >= 25 ? "accent" : "success",
+        detail: {
+          title: `Traffic · ${tp.name}`,
+          subtitle: `7-day Vercel Edge & Function usage (${sharePct}% of team traffic)`,
+          meta: [
+            { label: "Requests", value: tp.requests.toLocaleString("en-US") },
+            { label: "Bandwidth", value: formatBytesCompact(tp.bandwidthBytes) },
+            { label: "Functions", value: tp.functionCalls.toLocaleString("en-US") },
+          ],
+          body: [
+            `Project: ${tp.name}`,
+            `Edge Requests (7d): ~${tp.requests.toLocaleString("en-US")} (${sharePct}% share)`,
+            `Fast Data Transfer (7d): ~${formatBytesCompact(tp.bandwidthBytes)}`,
+            `Serverless Invocations (7d): ~${tp.functionCalls.toLocaleString("en-US")}`,
+            ``,
+            `Press [o] to open Vercel Observability for this project.`,
+          ].join("\n"),
+          url: projUrl,
+        },
+      });
+    }
+  } else if (analytics && analytics.topRoutes.length > 0) {
+    usageKvs.push({ label: "", value: "", layout: "divider" });
+    usageKvs.push({ label: "TOP ROUTES (7D)", value: "visits", layout: "heading", tone: "muted" });
+    for (const r of analytics.topRoutes.slice(0, 6)) {
+      usageRows.push({
+        id: `vroute:${r.path}`,
+        primary: r.path,
+        right: `${formatCompactNumber(r.visits)} visits`,
+        tone: "accent",
+      });
+    }
+  }
+
+  // Append non-deploy team/account activity (env, domain, rollback, config) — falls back to latest events if quiet
+  const nonDeployEvents = events.filter(
+    (e) => e.text && e.type !== "aliases-assigned" && e.type !== "deployment",
+  );
+  const shownEvents = (nonDeployEvents.length > 0 ? nonDeployEvents : events.filter((e) => e.text && e.type !== "aliases-assigned")).slice(0, 5);
+  for (const ev of shownEvents) {
+    const cleanText = ev.text.replace(/^You\s+/i, "").trim();
+    const shortType = ev.type.replace(/-/g, " ");
+    usageRows.push({
+      id: `vev:${ev.id || `${ev.type}:${ev.created}`}`,
+      primary: `▸ ${cleanText}`,
+      right: ev.created ? formatAge(ev.created) : "",
+      tone: ev.type.includes("fail") || ev.type.includes("error") ? "danger" : "muted",
+      detail: {
+        title: `Activity · ${shortType}`,
+        subtitle: ev.created ? new Date(ev.created).toLocaleString("en-US") : teamLabel,
+        meta: [{ label: "Event", value: ev.type }],
+        body: ev.text,
+        copyText: ev.text,
+        url: `${teamBaseUrl}/activity`,
+      },
+    });
+  }
+
   const analyticsWidget: CustomWidget = {
     id: "vercel-analytics",
     pluginId: "vercel",
-    title: "ANALYTICS & DOMAINS",
-    subtitle: analytics ? `${analytics.projectName} · 7d` : `${domains.length} domains`,
+    title: "TRAFFIC & USAGE",
+    subtitle: usage
+      ? `${formatCompactNumber(usage.totalRequests)} reqs · 7d`
+      : analytics
+        ? `${analytics.projectName} · 7d`
+        : teamLabel || "7d",
     defaultTab,
     priority: 30,
-    meters: analyticsMeters.length > 0 ? analyticsMeters : undefined,
-    keyValues: analyticsKvs,
-    rows: analyticsDomainRows,
+    meters: usageMeters.length > 0 ? usageMeters : undefined,
+    keyValues: usageKvs,
+    rows: usageRows,
   };
 
   return {
@@ -699,7 +977,7 @@ export const vercelPlugin = definePlugin({
   version: "0.1.0",
   kind: "custom-widget",
   scope: "account",
-  description: "Live Vercel deployments, build-time curves, build & runtime logs, edge regions map, Web Analytics, and domains",
+  description: "Live Vercel deployments, build & runtime logs, edge regions map, 7d traffic/bandwidth/function usage, and activity feed",
   pollIntervalMs: 60_000,
   detect(ctx) {
     return resolveVercelToken(ctx.config ?? {}) !== null;
@@ -732,19 +1010,28 @@ export const vercelPlugin = definePlugin({
 
     try {
       let teamLabel = "";
+      let teamSlug = "";
       if (!teamId) {
         const userRes = await vercelGet<{ user?: { defaultTeamId?: string; username?: string } }>("/v2/user", auth);
         if (userRes.ok && userRes.data?.user?.defaultTeamId) {
           teamId = userRes.data.user.defaultTeamId;
         }
         teamLabel = userRes.data?.user?.username || "";
+        teamSlug = userRes.data?.user?.username || "";
       }
 
-      const [teamsRes, projRes, depRes, domRes] = await Promise.all([
+      const nowIso = new Date().toISOString();
+      const from7dIso = new Date(Date.now() - 7 * 86_400_000).toISOString();
+      const usageRange = `from=${encodeURIComponent(from7dIso)}&to=${encodeURIComponent(nowIso)}`;
+
+      const [teamsRes, projRes, depRes, domRes, reqUsageRes, bldUsageRes, evRes] = await Promise.all([
         teamId ? vercelGet<{ teams?: Array<{ id: string; slug: string; name: string }> }>("/v2/teams", auth) : Promise.resolve(null),
         vercelGet<{ projects?: VercelProject[] }>("/v9/projects?limit=30", auth, teamId || undefined),
         vercelGet<{ deployments?: VercelDeployment[] }>("/v6/deployments?limit=20", auth, teamId || undefined),
         vercelGet<{ domains?: VercelDomain[] }>("/v5/domains?limit=15", auth, teamId || undefined),
+        vercelGet<{ data?: VercelUsageRequestDay[] }>(`/v2/usage?${usageRange}&type=requests`, auth, teamId || undefined),
+        vercelGet<{ data?: VercelUsageBuildDay[] }>(`/v2/usage?${usageRange}&type=builds`, auth, teamId || undefined),
+        vercelGet<{ events?: VercelActivityEvent[] }>("/v3/events?limit=14", auth, teamId || undefined),
       ]);
 
       if (teamsRes?.ok && teamsRes.data?.teams && teamId) {
@@ -752,6 +1039,7 @@ export const vercelPlugin = definePlugin({
         if (matched) {
           teamId = matched.id;
           teamLabel = matched.name || matched.slug;
+          teamSlug = matched.slug || "";
         }
       }
 
@@ -762,6 +1050,11 @@ export const vercelPlugin = definePlugin({
       let projects = projRes.data?.projects ?? [];
       let deployments = depRes.data?.deployments ?? [];
       const domains = domRes.data?.domains ?? [];
+      const usage = summarizeVercelUsage(
+        reqUsageRes.ok ? (reqUsageRes.data?.data ?? []) : [],
+        bldUsageRes.ok ? (bldUsageRes.data?.data ?? []) : [],
+      );
+      const events = evRes.ok ? (evRes.data?.events ?? []) : [];
 
       if (filterProjects && filterProjects.size > 0) {
         projects = projects.filter((p) => filterProjects.has(p.name.toLowerCase()) || filterProjects.has(p.id.toLowerCase()));
@@ -823,10 +1116,13 @@ export const vercelPlugin = definePlugin({
       lastVercelCache = {
         updatedAt: Date.now(),
         teamId: teamId || undefined,
+        teamSlug: teamSlug || undefined,
         projects,
         deployments,
         domains,
         analytics,
+        usage,
+        events,
       };
 
       const { widgets, attention } = buildVercelDashboard(
@@ -837,6 +1133,9 @@ export const vercelPlugin = definePlugin({
         ctx.host,
         teamLabel,
         defaultTab,
+        usage,
+        events,
+        teamSlug,
       );
       return { customWidgets: widgets, attention };
     } catch (err) {
@@ -943,7 +1242,7 @@ export const vercelPlugin = definePlugin({
     },
     {
       name: "projects",
-      description: "List Vercel projects, frameworks, regions, and domains",
+      description: "List Vercel projects, frameworks, regions, 7d edge usage summary, and domains",
       readOnly: true,
       inputSchema: { type: "object", properties: {} },
       run: async () =>
@@ -956,6 +1255,7 @@ export const vercelPlugin = definePlugin({
                 region: p.serverlessFunctionRegion,
                 webAnalytics: Boolean(p.webAnalytics?.enabled),
               })),
+              usage: lastVercelCache.usage,
               domains: lastVercelCache.domains,
             }
           : { error: "Vercel not yet collected" },

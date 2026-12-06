@@ -205,7 +205,7 @@ Every plugin implements `detect()` and silently skips itself if a tool or creden
 | `desk-docker` | Desk | `machine` | Local Docker daemon (running containers first, exited collapsed) |
 | `weather` | Custom (`WEATHER` tab) | `account` | Free local weather, wind, 24h temp curve, NOAA tides, marine swell &amp; live RainViewer pixel radar (`[weather] spot = "..."`, zero API keys) |
 | `xor` | Custom (`XOR` tab) | `account` | [System of Reason](https://systemofreason.com/docs) running dashboard: account balance, SQLite/KV memories, recent files, pages &amp; automations (`XOR_KEY` or `[xor] api_key`) |
-| `vercel` | Custom (`VERCEL` tab) | `account` | Vercel deployments, build-time curve, on-demand Build &amp; Runtime Log modals, Edge Region world map, 7d Web Analytics &amp; domains (auto-detects Vercel CLI auth or `VERCEL_TOKEN`) |
+| `vercel` | Custom (`VERCEL` tab) | `account` | Vercel deployments, build-time curve, on-demand Build &amp; Runtime Log modals, Edge Region world map, 7d Edge Requests/Bandwidth/Function usage &amp; live activity feed (auto-detects Vercel CLI auth or `VERCEL_TOKEN`) |
 | `posthog` | Custom (`POSTHOG` tab) | `account` | PostHog HogQL traffic &amp; Web Vitals curves, live visitor geo world map, clickable event stream, `$exception` crash alerts &amp; feature flags (`POSTHOG_API_KEY` or `[posthog] api_key`) |
 
 ## Build or Install Plugins in 60 Seconds
