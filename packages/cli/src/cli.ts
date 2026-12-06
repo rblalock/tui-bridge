@@ -317,7 +317,9 @@ async function runUi(cfg: BridgeConfig, flags: Record<string, string | boolean>)
           res.ok && res.data && typeof res.data === "object" && typeof (res.data as Record<string, unknown>)["url"] === "string"
             ? String((res.data as Record<string, unknown>)["url"])
             : "";
-        if (returnedUrl && !isLoopbackUrl(returnedUrl)) {
+        const isExplicitOpenAction =
+          act.id === "open" || act.id === "open_port" || act.id === "open_url";
+        if (returnedUrl && isExplicitOpenAction && !isLoopbackUrl(returnedUrl)) {
           await openExternalUrl(returnedUrl, { preferRex: isRunningInRex() });
         }
         return res;

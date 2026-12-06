@@ -666,7 +666,7 @@ export class BridgeStore {
               subtitle: `#${thread.channel} · ${thread.kind} · ${thread.status.toUpperCase()}${thread.claimedBy ? ` by ${thread.claimedBy}` : ""}${leaseTxt}`,
               body: formattedBody || "(No messages yet)",
               copyText: formattedBody,
-              url: thread.externalRef,
+              externalRef: thread.externalRef,
             },
           };
         }

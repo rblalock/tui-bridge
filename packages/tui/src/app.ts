@@ -2021,7 +2021,7 @@ export function createBridgeView(
 
   function getBoardFilterIds(snap: BridgeSnapshot): string[] {
     const channels = (snap.board?.channels ?? []).map((c) => c.name);
-    return ["all", "proposals", "held", "ready", ...channels];
+    return ["all", "proposals", "held", "claimed", "ready", ...channels];
   }
 
   function stepBoardFilter(snap: BridgeSnapshot, delta: number): boolean {
@@ -2034,7 +2034,7 @@ export function createBridgeView(
     const list = getFilteredBoardThreads(snap);
     state.boardSelectedThreadId = list[0]?.id ?? null;
     if (list[0]) hydrateBoardThread(list[0].id, list[0].updatedAt, true);
-    setToast(`Board · ${["all", "proposals", "held", "ready"].includes(nextId) ? nextId.toUpperCase() : `#${nextId}`}`);
+    setToast(`Board · ${["all", "proposals", "held", "claimed", "ready"].includes(nextId) ? nextId.toUpperCase() : `#${nextId}`}`);
     return true;
   }
 
@@ -2060,6 +2060,8 @@ export function createBridgeView(
       list = all.filter((t) => t.kind === "proposal" && t.status === "open");
     } else if (f === "held") {
       list = all.filter((t) => t.status === "held");
+    } else if (f === "claimed") {
+      list = all.filter((t) => t.status === "claimed");
     } else if (f === "ready") {
       list = all.filter((t) => t.kind === "task" && t.status === "ready");
     } else {
@@ -2170,12 +2172,14 @@ export function createBridgeView(
       const allThreads = board.threads;
       const propCnt = allThreads.filter((t) => t.kind === "proposal" && t.status === "open").length;
       const heldCnt = allThreads.filter((t) => t.status === "held").length;
+      const claimedCnt = allThreads.filter((t) => t.status === "claimed").length;
       const readyCnt = allThreads.filter((t) => t.kind === "task" && t.status === "ready").length;
 
       const filters: Array<{ id: string; label: string; count: number; tone: number }> = [
         { id: "all", label: "● All Activity", count: allThreads.length, tone: pal.text },
         { id: "proposals", label: "★ Proposals", count: propCnt, tone: propCnt > 0 ? pal.amber : pal.muted },
         { id: "held", label: "⚑ Held · You", count: heldCnt, tone: heldCnt > 0 ? pal.red : pal.muted },
+        { id: "claimed", label: "● Claimed", count: claimedCnt, tone: claimedCnt > 0 ? pal.blue : pal.muted },
         { id: "ready", label: "○ Ready Queue", count: readyCnt, tone: readyCnt > 0 ? pal.green : pal.muted },
       ];
 
@@ -2284,7 +2288,9 @@ export function createBridgeView(
             ? "PROPOSALS · NEEDS REVIEW"
             : state.boardFilter === "held"
               ? "HELD · NEEDS YOU"
-              : state.boardFilter === "ready"
+              : state.boardFilter === "claimed"
+                ? "CLAIMED · IN PROGRESS"
+                : state.boardFilter === "ready"
                 ? "READY TASK QUEUE"
                 : `#${state.boardFilter.toUpperCase()}`;
       writeSplitOnPanel(
@@ -2485,6 +2491,7 @@ export function createBridgeView(
             state.boardFilter !== "all" &&
             state.boardFilter !== "proposals" &&
             state.boardFilter !== "held" &&
+            state.boardFilter !== "claimed" &&
             state.boardFilter !== "ready"
               ? state.boardFilter
               : state.boardComposerMode === "new_task"
@@ -2525,6 +2532,16 @@ export function createBridgeView(
             state.boardComposerMode = "reply";
             state.boardComposerText = "";
           });
+          if (selected.externalRef) {
+            addBtn("o Open Ref", pal.blue, () => {
+              actions.runAction({
+                id: "open_url",
+                pluginId: "core",
+                label: "Open Reference",
+                args: { url: selected.externalRef! },
+              });
+            });
+          }
           if (selected.kind === "proposal" && selected.status === "open") {
             addBtn("a Approve→Task", pal.green, () => {
               runBoardUiAction("approve", { threadId: selected.id, targetChannel: "tasks" }, selected.id);
@@ -3016,6 +3033,18 @@ export function createBridgeView(
         case "e":
           return state.tab === "cmd" ? actions.setCmdMode("recent") : false;
         case "o":
+          if (currentTabSpec().kind === "board" && state.boardSelectedThreadId) {
+            const cur = getFilteredBoardThreads(snap).find((t) => t.id === state.boardSelectedThreadId);
+            if (cur?.externalRef) {
+              actions.runAction({
+                id: "open_url",
+                pluginId: "core",
+                label: "Open Reference",
+                args: { url: cur.externalRef },
+              });
+              return true;
+            }
+          }
           if (state.tab === "cmd" && state.cmdMode === "split") {
             const ag = filteredAgents(snap)[state.selectedAgentIndex];
             if (ag) {
