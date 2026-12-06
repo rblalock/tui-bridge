@@ -2292,6 +2292,7 @@ export const AgentGraphPrimitive = definePrimitive<
 export interface DeskSectionProps extends RootProps {
   section: HostSection;
   pal: SurfacePalette;
+  omitHostSuffix?: boolean;
   onRowAction?: (action: PluginActionRef) => void;
 }
 
@@ -2396,7 +2397,7 @@ export const DeskSectionPrimitive = definePrimitive<
           x,
           rect.y + 1,
           w,
-          `${sec.title} · ${sec.host}`,
+          props.omitHostSuffix ? sec.title : `${sec.title} · ${sec.host}`,
           sec.subtitle ?? "",
           pal.white,
           pal.faint,

@@ -445,8 +445,11 @@ export class BridgeStore {
     const customWidgets: CustomWidget[] = [...local.customWidgets];
     const attention: AttentionItem[] = [...local.attention];
 
+    const remoteEntries = [...this.remoteNodes.values()].sort((a, b) =>
+      a.snapshot.machine.hostname.localeCompare(b.snapshot.machine.hostname),
+    );
     const remoteUsages: UsageSnapshot[] = [];
-    for (const entry of this.remoteNodes.values()) {
+    for (const entry of remoteEntries) {
       const r = entry.snapshot;
       machines.push({ ...r.machine, online: entry.online, lastSeenMs: entry.lastSeenMs });
       if (entry.online) {

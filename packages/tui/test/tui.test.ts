@@ -781,4 +781,87 @@ foreground = "#171717"
       }
     }
   });
+
+  it("groups multi-host DESK sections into vertical host lanes and scrolls horizontally across many devices", () => {
+    const base = makeSampleSnapshot();
+    const hostNames = ["hub-main", "alpha-box", "beta-mac", "gamma-mini", "zeta-gpu"];
+    const machines = hostNames.map((h, i) => ({
+      id: `m-${i}`,
+      hostname: h,
+      os: i === 0 ? "linux" : "darwin",
+      arch: "arm64",
+      role: (i === 0 ? "hub" : "spoke") as "hub" | "spoke",
+      online: true,
+      lastSeenMs: Date.now(),
+      agentCount: 0,
+      attentionCount: 0,
+    }));
+    const hostSections = hostNames.flatMap((h) => [
+      {
+        id: `system:${h}`,
+        pluginId: "desk-system",
+        host: h,
+        title: "SYSTEM",
+        subtitle: "LOAD 1.0",
+        priority: 10,
+        meters: [{ label: "CPU", fraction: 0.25, valueText: "25%", tone: "accent" as const }],
+        rows: [{ id: `p1:${h}`, primary: "node", right: "5%" }],
+      },
+      {
+        id: `network:${h}`,
+        pluginId: "desk-network",
+        host: h,
+        title: "NETWORK",
+        priority: 20,
+        keyValues: [
+          { label: "", value: "Ethernet · en0", layout: "hero" as const },
+          { label: "", value: "10.0.0.5", layout: "subline" as const, tone: "muted" as const },
+        ],
+      },
+    ]);
+
+    const multiSnap: BridgeSnapshot = {
+      ...base,
+      localHostname: "hub-main",
+      machines,
+      hostSections,
+    };
+
+    const state = createInitialUiState("obsidian");
+    state.tab = "desk";
+    const { view, keys } = createBridgeView(() => multiSnap, state);
+    // Wide tier (150 cols -> 3 visible host lanes out of 5 hosts)
+    const app = createTestApp({ columns: 150, rows: 32, view, keys, mouse: true });
+    app.settle();
+
+    const s1 = app.screen().join("\n");
+    assert.match(s1, /hub-main/);
+    assert.match(s1, /alpha-box/);
+    assert.match(s1, /beta-mac/);
+    assert.doesNotMatch(s1, /gamma-mini/);
+    assert.match(s1, /1–3\/5 hosts/);
+
+    // Scroll right with `l` -> shows alpha-box, beta-mac, gamma-mini
+    app.press("l");
+    app.settle();
+    const s2 = app.screen().join("\n");
+    assert.match(s2, /alpha-box/);
+    assert.match(s2, /gamma-mini/);
+    assert.match(s2, /2–4\/5 hosts/);
+
+    // Scroll right again with `]` -> shows beta-mac, gamma-mini, zeta-gpu
+    app.press("]");
+    app.settle();
+    const s3 = app.screen().join("\n");
+    assert.match(s3, /zeta-gpu/);
+    assert.match(s3, /3–5\/5 hosts/);
+
+    // Extra right presses stay clamped so a single `h` / `[` scrolls immediately back
+    app.press("]");
+    app.settle();
+    app.press("h");
+    app.settle();
+    const s4 = app.screen().join("\n");
+    assert.match(s4, /2–4\/5 hosts/);
+  });
 });

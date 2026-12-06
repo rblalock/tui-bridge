@@ -1,6 +1,7 @@
 import type {
   BridgeSnapshot,
   HostSection,
+  MachineInfo,
   TabConfig,
   TabLayoutMode,
   UiConfig,
@@ -24,11 +25,21 @@ export type TabWidget =
   | { kind: "usage"; pluginId: string; priority: number }
   | { kind: "section"; pluginId: string; section: HostSection; priority: number };
 
+export interface HostLaneHeader {
+  host: string;
+  rect: Rect;
+  online: boolean;
+  meta: string;
+}
+
 export interface ResolvedTabLayout {
   collapsedLanes: WorkLane[];
   collapsedBar: Rect | null;
-  items: Array<{ widget: TabWidget; rect: Rect; index: number }>;
+  hostHeaders: HostLaneHeader[];
+  items: Array<{ widget: TabWidget; rect: Rect; index: number; inHostLane?: boolean }>;
   totalSlots: number;
+  visibleStart: number;
+  visibleCount: number;
   paged: boolean;
 }
 
@@ -293,6 +304,136 @@ export function collectTabWidgets(
   return { widgets: activeWidgets, collapsedLanes };
 }
 
+function estimateWidgetDesiredRows(widget: TabWidget): number {
+  if (widget.kind !== "section") return 18;
+  const sec = widget.section;
+  let rows = 4; // top padding + title + spacer + bottom padding
+  if (sec.error) rows += 1;
+  for (const m of sec.meters ?? []) {
+    rows += m.history && m.history.length > 2 ? 5 : 3;
+  }
+  rows += (sec.keyValues ?? []).length;
+  const maxEstimatedRows = (sec.keyValues?.length ?? 0) >= 6 ? 4 : 6;
+  const rowCount = Math.min(sec.rows?.length ?? 0, maxEstimatedRows);
+  if (rowCount > 0) {
+    if ((sec.meters?.length ?? 0) > 0 || (sec.keyValues?.length ?? 0) > 0) rows += 1;
+    rows += rowCount;
+  }
+  if (sec.hiddenRowLabel) rows += 1;
+  return Math.max(5, rows);
+}
+
+function isExpandableWidget(widget: TabWidget): boolean {
+  if (widget.kind !== "section") return true;
+  const sec = widget.section;
+  return (sec.rows?.length ?? 0) > 0 || (sec.meters?.length ?? 0) > 0;
+}
+
+/**
+ * Allocates vertical heights to stacked cards inside a single column based on each card's
+ * content needs so compact 2-line cards stay sleek while rich SYSTEM/NETWORK cards breathe.
+ */
+function allocateVerticalCards(
+  colRect: Rect,
+  entries: Array<{ widget: TabWidget; index: number }>,
+  inHostLane: boolean,
+): Array<{ widget: TabWidget; rect: Rect; index: number; inHostLane?: boolean }> {
+  if (entries.length === 0 || colRect.rows <= 0) return [];
+  if (entries.length === 1) {
+    const only = entries[0]!;
+    const desired = estimateWidgetDesiredRows(only.widget);
+    const h = isExpandableWidget(only.widget)
+      ? colRect.rows
+      : Math.min(colRect.rows, Math.max(8, desired + 2));
+    return [
+      {
+        widget: only.widget,
+        rect: { x: colRect.x, y: colRect.y, columns: colRect.columns, rows: h },
+        index: only.index,
+        inHostLane,
+      },
+    ];
+  }
+
+  const gap = colRect.rows >= entries.length * 6 ? 1 : 0;
+  const totalGaps = gap * (entries.length - 1);
+  const availRows = Math.max(entries.length * 3, colRect.rows - totalGaps);
+  const desired = entries.map((e) => estimateWidgetDesiredRows(e.widget));
+  const sumDesired = desired.reduce((a, b) => a + b, 0);
+
+  let heights: number[];
+  if (sumDesired <= availRows) {
+    heights = [...desired];
+    let slack = availRows - sumDesired;
+    // Give extra breathing room only to rich cards (e.g. SYSTEM processes / NETWORK peers),
+    // keeping tiny 1-2 line cards (e.g. Ethernet-only or unavailable Docker) compact.
+    const expandableIdx = entries
+      .map((e, i) => (isExpandableWidget(e.widget) ? i : -1))
+      .filter((i) => i >= 0);
+    if (slack > 0 && expandableIdx.length > 0) {
+      const capPerCard = 5;
+      const given = new Map<number, number>();
+      let progressed = true;
+      while (slack > 0 && progressed) {
+        progressed = false;
+        for (const i of expandableIdx) {
+          if (slack <= 0) break;
+          const already = given.get(i) ?? 0;
+          if (already >= capPerCard) continue;
+          heights[i] = (heights[i] ?? 5) + 1;
+          given.set(i, already + 1);
+          slack -= 1;
+          progressed = true;
+        }
+      }
+    }
+  } else {
+    // Protect compact cards (<= 6 desired rows, e.g. 2-line Network or Docker error) from
+    // losing their last line while taller cards absorb the vertical squeeze proportionally.
+    const rawFloors = desired.map((d) => Math.min(d, 6));
+    const sumFloors = rawFloors.reduce((a, b) => a + b, 0);
+    const floors =
+      sumFloors <= availRows
+        ? rawFloors
+        : desired.map(() => Math.max(3, Math.floor(availRows / entries.length)));
+    const flexPool = Math.max(0, availRows - floors.reduce((a, b) => a + b, 0));
+    const flexWeights = desired.map((d, i) => Math.max(0, d - floors[i]!));
+    const totalFlex = flexWeights.reduce((a, b) => a + b, 0);
+    heights = desired.map((_, i) =>
+      totalFlex > 0
+        ? floors[i]! + Math.floor((flexPool * flexWeights[i]!) / totalFlex)
+        : floors[i]!,
+    );
+    let rem = availRows - heights.reduce((a, b) => a + b, 0);
+    // Distribute rounding remainder to the tallest cards first
+    const byNeed = desired
+      .map((d, i) => ({ d, i }))
+      .sort((a, b) => b.d - a.d);
+    for (let k = 0; rem > 0 && k < byNeed.length; k++) {
+      const idx = byNeed[k]!.i;
+      heights[idx] = (heights[idx] ?? 3) + 1;
+      rem -= 1;
+    }
+  }
+
+  const out: Array<{ widget: TabWidget; rect: Rect; index: number; inHostLane?: boolean }> = [];
+  let curY = colRect.y;
+  const maxY = colRect.y + colRect.rows;
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i]!;
+    const h = Math.min(heights[i]!, Math.max(0, maxY - curY));
+    if (h <= 0) break;
+    out.push({
+      widget: entry.widget,
+      rect: { x: colRect.x, y: curY, columns: colRect.columns, rows: h },
+      index: entry.index,
+      inHostLane,
+    });
+    curY += h + gap;
+  }
+  return out;
+}
+
 /**
  * Computes responsive rectangles for any WORK, DESK, or custom tab without ever crushing columns.
  */
@@ -303,6 +444,7 @@ export function computeUnifiedTabLayout(
   collapsedLanes: readonly WorkLane[],
   tier: LayoutTier,
   activeSlotIndex: number,
+  machines: readonly MachineInfo[] = [],
 ): ResolvedTabLayout {
   let collapsedBar: Rect | null = null;
   let contentRect = rect;
@@ -313,7 +455,16 @@ export function computeUnifiedTabLayout(
   }
 
   if (widgets.length === 0) {
-    return { collapsedLanes: [...collapsedLanes], collapsedBar, items: [], totalSlots: 0, paged: false };
+    return {
+      collapsedLanes: [...collapsedLanes],
+      collapsedBar,
+      hostHeaders: [],
+      items: [],
+      totalSlots: 0,
+      visibleStart: 0,
+      visibleCount: 0,
+      paged: false,
+    };
   }
 
   const hasSections = widgets.some((w) => w.kind === "section");
@@ -342,17 +493,104 @@ export function computeUnifiedTabLayout(
     return {
       collapsedLanes: [...collapsedLanes],
       collapsedBar,
+      hostHeaders: [],
       items: slice.map((widget, i) => ({
         widget,
         rect: colRects[i]!,
         index: start + i,
       })),
       totalSlots: widgets.length,
+      visibleStart: start,
+      visibleCount,
       paged: widgets.length > visibleCount,
     };
   }
 
-  // `grid` or `rows` layout: distributes across up to `colCount` columns, stacking vertically when needed
+  // Multi-host section grids (e.g. DESK across arch1 + mbp-2024-rb + mini):
+  // Organize into crisp vertical host lanes (1 column per machine) instead of scrambling
+  // hosts across round-robin grid cells!
+  const allSections = widgets.every((w) => w.kind === "section");
+  if (mode === "grid" && allSections) {
+    const byHost = new Map<string, Array<{ widget: TabWidget; index: number }>>();
+    widgets.forEach((widget, index) => {
+      const host = widget.kind === "section" ? widget.section.host : "";
+      const list = byHost.get(host) ?? [];
+      list.push({ widget, index });
+      byHost.set(host, list);
+    });
+
+    if (byHost.size >= 2) {
+      const machineMap = new Map<string, MachineInfo>();
+      const sortedMachines = [...machines].sort((a, b) => {
+        if (a.role === "hub" && b.role !== "hub") return -1;
+        if (b.role === "hub" && a.role !== "hub") return 1;
+        return a.hostname.localeCompare(b.hostname);
+      });
+      const orderedHosts: string[] = [];
+      for (const m of sortedMachines) {
+        machineMap.set(m.hostname, m);
+        if (byHost.has(m.hostname) && !orderedHosts.includes(m.hostname)) {
+          orderedHosts.push(m.hostname);
+        }
+      }
+      const extraHosts = [...byHost.keys()]
+        .filter((h) => !orderedHosts.includes(h))
+        .sort((a, b) => a.localeCompare(b));
+      orderedHosts.push(...extraHosts);
+
+      const visibleCount = Math.min(maxCols, orderedHosts.length);
+      const clampedIdx = Math.max(0, Math.min(activeSlotIndex, orderedHosts.length - 1));
+      const start = Math.min(clampedIdx, Math.max(0, orderedHosts.length - visibleCount));
+      const visibleHosts = orderedHosts.slice(start, start + visibleCount);
+
+      const colRects = split(
+        contentRect,
+        "columns",
+        visibleHosts.map(() => -1),
+        1,
+      );
+
+      const hostHeaders: HostLaneHeader[] = [];
+      const items: Array<{ widget: TabWidget; rect: Rect; index: number; inHostLane?: boolean }> = [];
+
+      visibleHosts.forEach((host, ci) => {
+        const colRect = colRects[ci]!;
+        const entries = byHost.get(host) ?? [];
+        const m = machineMap.get(host);
+        const metaParts: string[] = [];
+        if (m?.role) metaParts.push(m.role);
+        if (m?.tailscaleIp) metaParts.push(m.tailscaleIp);
+        else if (m?.os) metaParts.push(m.os);
+
+        let cardsRect = colRect;
+        if (colRect.rows >= 8) {
+          const [headerRect, bodyRect] = split2(colRect, "rows", [1, -1], 0);
+          hostHeaders.push({
+            host,
+            rect: headerRect,
+            online: m ? m.online : true,
+            meta: metaParts.join(" · "),
+          });
+          cardsRect = bodyRect;
+        }
+        items.push(...allocateVerticalCards(cardsRect, entries, true));
+      });
+
+      return {
+        collapsedLanes: [...collapsedLanes],
+        collapsedBar,
+        hostHeaders,
+        items,
+        totalSlots: orderedHosts.length,
+        visibleStart: start,
+        visibleCount,
+        paged: orderedHosts.length > visibleCount,
+      };
+    }
+  }
+
+  // Single-host `grid`, mixed-widget `grid`, or explicit `rows` layout:
+  // distributes across up to `colCount` columns with content-aware vertical card heights
   const colCount = mode === "rows" ? 1 : Math.min(maxCols, widgets.length);
   const colRects = split(
     contentRect,
@@ -368,25 +606,20 @@ export function computeUnifiedTabLayout(
     buckets[index % colCount]!.push({ widget, index });
   });
 
-  const items: Array<{ widget: TabWidget; rect: Rect; index: number }> = [];
+  const items: Array<{ widget: TabWidget; rect: Rect; index: number; inHostLane?: boolean }> = [];
   buckets.forEach((colEntries, ci) => {
     if (colEntries.length === 0) return;
-    const rowRects = split(
-      colRects[ci]!,
-      "rows",
-      colEntries.map(() => -1),
-      1,
-    );
-    colEntries.forEach((entry, ri) => {
-      items.push({ widget: entry.widget, rect: rowRects[ri]!, index: entry.index });
-    });
+    items.push(...allocateVerticalCards(colRects[ci]!, colEntries, false));
   });
 
   return {
     collapsedLanes: [...collapsedLanes],
     collapsedBar,
+    hostHeaders: [],
     items,
     totalSlots: widgets.length,
+    visibleStart: 0,
+    visibleCount: widgets.length,
     paged: false,
   };
 }

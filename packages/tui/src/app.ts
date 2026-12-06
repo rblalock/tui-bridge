@@ -296,8 +296,21 @@ export function createBridgeView(
 
   function buildTabPlan(rect: Rect, tab: ResolvedTab, snap: BridgeSnapshot, tier: LayoutTier): ResolvedTabLayout {
     const { widgets, collapsedLanes } = collectTabWidgets(tab, resolvedTabs, snap, uiConfig, state.selectedHost);
-    state.activeWorkLaneIndex = Math.max(0, Math.min(state.activeWorkLaneIndex, Math.max(0, widgets.length - 1)));
-    return computeUnifiedTabLayout(rect, tab, widgets, collapsedLanes, tier, state.activeWorkLaneIndex);
+    const plan = computeUnifiedTabLayout(
+      rect,
+      tab,
+      widgets,
+      collapsedLanes,
+      tier,
+      state.activeWorkLaneIndex,
+      snap.machines,
+    );
+    const maxSlot =
+      plan.hostHeaders.length > 0
+        ? Math.max(0, plan.totalSlots - plan.visibleCount)
+        : Math.max(0, plan.totalSlots - 1);
+    state.activeWorkLaneIndex = Math.max(0, Math.min(state.activeWorkLaneIndex, maxSlot));
+    return plan;
   }
 
   function view(frame: Frame): void {
@@ -378,7 +391,7 @@ export function createBridgeView(
       drawPluginsText(frame, bodyRect, snap, tier, pal);
     }
 
-    drawFooter(frame, footerRect, tier, pal, tabPlan?.paged ?? false);
+    drawFooter(frame, footerRect, tier, pal, tabPlan);
 
     if (state.inspectorAgent) {
       const ag = state.inspectorAgent;
@@ -802,6 +815,33 @@ export function createBridgeView(
       return;
     }
 
+    if (plan.hostHeaders.length > 0) {
+      for (const h of plan.hostHeaders) {
+        const dotColor = h.online ? pal.teal : pal.faint;
+        const leftText = `● ${h.host}`;
+        const metaText = h.meta;
+        const availW = Math.max(4, h.rect.columns - 2);
+        const leftW = Math.min(availW, widthOf(leftText));
+        const rightW = metaText ? Math.min(Math.max(0, availW - leftW - 2), widthOf(metaText)) : 0;
+        text(frame, h.rect.x + 1, h.rect.y, "● ", inkOn(dotColor, pal.bg, { bold: true }));
+        text(
+          frame,
+          h.rect.x + 3,
+          h.rect.y,
+          truncate(h.host, Math.max(2, availW - rightW - 3)),
+          inkOn(pal.white, pal.bg, { bold: true }),
+        );
+        if (rightW > 0) {
+          const rx = h.rect.x + h.rect.columns - rightW - 1;
+          text(frame, rx, h.rect.y, truncate(metaText, rightW), inkOn(pal.faint, pal.bg));
+        }
+        clickRegions.push({
+          rect: h.rect,
+          onClick: () => actions.setHostFilter(state.selectedHost === h.host ? "" : h.host),
+        });
+      }
+    }
+
     const hasFocusable = plan.items.some((x) => x.widget.kind !== "section");
     for (const entry of plan.items) {
       const focused = hasFocusable && entry.index === state.activeWorkLaneIndex;
@@ -846,6 +886,7 @@ export function createBridgeView(
             label: `${sec.title} (${sec.host})`,
             section: sec,
             pal,
+            omitHostSuffix: Boolean(entry.inHostLane),
             onRowAction: (act) => actions.runAction(act),
           },
           (root) => DeskSectionPrimitive.Panel(root, entry.rect),
@@ -1787,24 +1828,76 @@ export function createBridgeView(
     rect: Rect,
     tier: LayoutTier,
     pal: SurfacePalette,
-    paged = false,
+    tabPlan: ResolvedTabLayout | null = null,
   ): void {
+    const paged = tabPlan?.paged ?? false;
+    const isHostPaged = paged && (tabPlan?.hostHeaders.length ?? 0) > 0;
     const tabSpan = resolvedTabs.length > 1 ? `1-${Math.min(9, resolvedTabs.length)} tabs` : "1 tab";
     const toastFresh = state.toast && Date.now() - state.toastAt < 6000;
     const left = toastFresh
       ? state.toast
       : tier === "compact"
-        ? `${tabSpan} · v view · / search · ? help · q quit`
+        ? paged
+          ? `${tabSpan} · [/] scroll · / search · q quit`
+          : `${tabSpan} · v view · / search · ? help · q quit`
         : state.tab === "cmd"
           ? `${tabSpan}   v board/split/cards   / search   t theme   m host   r sync   ? help   q quit`
           : paged
-            ? `${tabSpan}   [ / ] scroll lanes   / search   t theme   m host   r sync   ? help   q quit`
+            ? `${tabSpan}   [/] or h/l scroll ${isHostPaged ? "hosts" : "lanes"}   / search   t theme   m host   r sync   ? help   q quit`
             : `${tabSpan}   / search   t theme   m host   r sync   ? help   q quit`;
+
+    let rightReserved = 0;
+    if (paged && tabPlan && rect.columns >= 36) {
+      const startNum = tabPlan.visibleStart + 1;
+      const endNum = Math.min(tabPlan.totalSlots, tabPlan.visibleStart + tabPlan.visibleCount);
+      const unit = isHostPaged ? "hosts" : "lanes";
+      const canPrev = tabPlan.visibleStart > 0;
+      const canNext = endNum < tabPlan.totalSlots;
+      const midText = ` ${startNum}–${endNum}/${tabPlan.totalSlots} ${unit} `;
+      const prevBtn = " ◀ ";
+      const nextBtn = " ▶ ";
+      const totalW = widthOf(prevBtn) + widthOf(midText) + widthOf(nextBtn);
+      rightReserved = totalW + 2;
+      const startX = rect.x + rect.columns - totalW - 1;
+      const prevRect: Rect = { x: startX, y: rect.y, columns: widthOf(prevBtn), rows: 1 };
+      const midX = startX + widthOf(prevBtn);
+      const nextRect: Rect = { x: midX + widthOf(midText), y: rect.y, columns: widthOf(nextBtn), rows: 1 };
+
+      text(
+        frame,
+        prevRect.x,
+        prevRect.y,
+        prevBtn,
+        inkOn(canPrev ? pal.white : pal.grid, canPrev ? pal.raised : pal.bg, { bold: canPrev }),
+      );
+      text(frame, midX, rect.y, midText, inkOn(pal.muted, pal.bg));
+      text(
+        frame,
+        nextRect.x,
+        nextRect.y,
+        nextBtn,
+        inkOn(canNext ? pal.white : pal.grid, canNext ? pal.raised : pal.bg, { bold: canNext }),
+      );
+
+      if (canPrev) {
+        clickRegions.push({
+          rect: prevRect,
+          onClick: () => actions.selectWorkLane(Math.max(0, state.activeWorkLaneIndex - 1)),
+        });
+      }
+      if (canNext) {
+        clickRegions.push({
+          rect: nextRect,
+          onClick: () => actions.selectWorkLane(state.activeWorkLaneIndex + 1),
+        });
+      }
+    }
+
     writeOnPanel(
       frame,
       rect.x + 1,
       rect.y,
-      Math.max(4, rect.columns - 2),
+      Math.max(4, rect.columns - 2 - rightReserved),
       left,
       toastFresh ? pal.amber : pal.faint,
       pal.bg,
@@ -1813,6 +1906,20 @@ export function createBridgeView(
 
   function keys(key: Key, frame: Frame): boolean {
     const snap = getSnapshot();
+
+    // Trackpad / mouse wheel horizontal scroll on paged host/widget tabs (DESK, WORK, custom)
+    if (
+      (key.mouse?.action === "scroll-left" || key.mouse?.action === "scroll-right") &&
+      currentTabSpec().kind !== "cmd" &&
+      currentTabSpec().kind !== "plugins"
+    ) {
+      if (key.mouse.action === "scroll-left") {
+        actions.selectWorkLane(Math.max(0, state.activeWorkLaneIndex - 1));
+      } else {
+        actions.selectWorkLane(state.activeWorkLaneIndex + 1);
+      }
+      return true;
+    }
 
     // Handle left-click on custom interactive regions (top-most drawn region wins!)
     if (key.mouse?.action === "press" && key.mouse.button === "left") {
@@ -1962,8 +2069,20 @@ export function createBridgeView(
           }
           return false;
         case "b":
-        case "l":
           return state.tab === "cmd" ? actions.setCmdMode("lanes") : false;
+        case "h":
+          if (currentTabSpec().kind !== "cmd" && currentTabSpec().kind !== "plugins") {
+            actions.selectWorkLane(Math.max(0, state.activeWorkLaneIndex - 1));
+            return true;
+          }
+          return false;
+        case "l":
+          if (state.tab === "cmd") return actions.setCmdMode("lanes");
+          if (currentTabSpec().kind !== "plugins") {
+            actions.selectWorkLane(state.activeWorkLaneIndex + 1);
+            return true;
+          }
+          return false;
         case "s":
           return state.tab === "cmd" ? actions.setCmdMode("split") : false;
         case "c":
@@ -2065,6 +2184,17 @@ export function createBridgeView(
           if (ag) actions.inspectAgent(ag.id);
           return true;
         }
+      }
+    }
+
+    if (currentTabSpec().kind !== "cmd" && currentTabSpec().kind !== "plugins") {
+      if (key.name === "left" || key.name === "pageup") {
+        actions.selectWorkLane(Math.max(0, state.activeWorkLaneIndex - 1));
+        return true;
+      }
+      if (key.name === "right" || key.name === "pagedown") {
+        actions.selectWorkLane(state.activeWorkLaneIndex + 1);
+        return true;
       }
     }
 
