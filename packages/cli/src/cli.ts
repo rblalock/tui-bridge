@@ -103,6 +103,22 @@ function isLoopbackUrl(raw: string): boolean {
   }
 }
 
+function localDaemonBaseUrl(cfg: BridgeConfig): string {
+  const host = cfg.bindHost === "0.0.0.0" || cfg.bindHost === "::" ? "127.0.0.1" : cfg.bindHost;
+  return `http://${host}:${cfg.port}`;
+}
+
+async function isLocalHttpDaemonAlive(cfg: BridgeConfig): Promise<boolean> {
+  try {
+    const resp = await fetch(`${localDaemonBaseUrl(cfg)}/health`, {
+      signal: AbortSignal.timeout(600),
+    });
+    return resp.ok;
+  } catch {
+    return false;
+  }
+}
+
 function isUnixSocketAlive(path: string): Promise<boolean> {
   if (!existsSync(path)) return Promise.resolve(false);
   return new Promise((resolveDone) => {
@@ -225,10 +241,24 @@ async function runUi(cfg: BridgeConfig, flags: Record<string, string | boolean>)
       },
     });
     client.start();
+  } else if (await isLocalHttpDaemonAlive(cfg)) {
+    state.connectionLabel = "local daemon";
+    client = new DaemonClient({
+      hubUrl: localDaemonBaseUrl(cfg),
+      authToken: cfg.authToken,
+      onSnapshot: applySnapshot,
+      onStatus: (connected, label) => {
+        state.connected = connected;
+        state.connectionLabel = label;
+        app?.redraw();
+      },
+    });
+    client.start();
   } else {
-    // Zero-setup experience: run an embedded daemon automatically when none is running
+    // Zero-setup experience: run an in-process embedded daemon when no background daemon is running.
+    // Never bind/unlink `cfg.socketPath` here so a standalone TUI cannot hijack a live service socket.
     embeddedDaemon = new BridgeDaemon(cfg);
-    await embeddedDaemon.start({ enableHttp: false, enableUnix: true });
+    await embeddedDaemon.start({ enableHttp: false, enableUnix: false });
     snapshot = embeddedDaemon.store.getBridgeSnapshot();
     rexReporter.report(snapshot);
     state.connected = true;
@@ -422,11 +452,10 @@ async function fetchLiveSnapshot(
       // fall through to local daemon if hub is unreachable
     }
   }
-  if (!(await isUnixSocketAlive(cfg.socketPath))) return null;
   try {
     const headers: Record<string, string> = {};
     if (cfg.authToken) headers["Authorization"] = `Bearer ${cfg.authToken}`;
-    const resp = await fetch(`http://${cfg.bindHost}:${cfg.port}/api/snapshot`, {
+    const resp = await fetch(`${localDaemonBaseUrl(cfg)}/api/snapshot`, {
       headers,
       signal: AbortSignal.timeout(1500),
     });
