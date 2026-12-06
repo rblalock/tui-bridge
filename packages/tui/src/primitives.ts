@@ -2298,6 +2298,146 @@ export interface DeskSectionProps extends RootProps {
 
 const deskMeterSprings = new Map<string, Spring>();
 
+function parseCanvasColor(raw: number | string | undefined): number | null {
+  if (typeof raw === "number") return raw > 0 ? raw & 0xffffff : null;
+  if (typeof raw === "string") {
+    const s = raw.trim().replace(/^#/, "");
+    if (/^[0-9a-fA-F]{6}$/.test(s)) return Number.parseInt(s, 16);
+  }
+  return null;
+}
+
+function computeDeskCanvasRows(rect: Rect, sec: HostSection): number {
+  if (!sec.canvas) return 0;
+  let used = 4; // header + top/bottom padding
+  if (sec.error) used += 1;
+  for (const m of sec.meters ?? []) {
+    used += 3 + (m.history && m.history.length > 2 ? (m.curveRows ?? 2) : 0);
+  }
+  used += (sec.keyValues ?? []).length;
+  used += Math.min(sec.rows?.length ?? 0, 6);
+  if ((sec.keyValues?.length ?? 0) > 0 && (sec.rows?.length ?? 0) > 0) used += 1; // divider
+  if (sec.canvas.caption || sec.canvas.legend) used += 2;
+  const avail = rect.rows - used;
+  return Math.max(6, Math.min(avail, Math.max(8, rect.rows - 8)));
+}
+
+function paintSectionCanvasPixels(
+  surface: PixelSurface,
+  left: number,
+  topRow: number,
+  width: number,
+  rows: number,
+  canvas: NonNullable<HostSection["canvas"]>,
+): void {
+  const pal = surface.palette;
+  const pxH = rows * 2;
+  const topPx = topRow * 2;
+  if (width < 6 || pxH < 6) return;
+
+  // Subtle recessed viewport frame for the canvas
+  const canvasBg = mixColor(pal.bg, pal.panel, 0.35);
+  surface.block(left, topPx, left + width, topPx + pxH, canvasBg);
+
+  const cx = left + (width - 1) / 2;
+  const cy = topPx + (pxH - 1) / 2;
+  const radR = Math.min(width / 2 - 1, pxH / 2 - 1);
+
+  // Draw subtle concentric range rings + crosshairs behind radar data
+  if (canvas.radarOverlay) {
+    const rings = canvas.radarOverlay.rings ?? 3;
+    const ringColor = mixColor(canvasBg, pal.teal, 0.24);
+    const axisColor = mixColor(canvasBg, pal.grid, 0.65);
+
+    // Crosshairs
+    for (let x = left; x < left + width; x++) {
+      if ((x - left) % 2 === 0) surface.dot(x, Math.round(cy), axisColor, 0.6);
+    }
+    for (let y = topPx; y < topPx + pxH; y++) {
+      if ((y - topPx) % 2 === 0) surface.dot(Math.round(cx), y, axisColor, 0.6);
+    }
+
+    // Concentric range circles (compensated slightly for ~1:1 half-block pixel aspect)
+    for (let ri = 1; ri <= rings; ri++) {
+      const r = (radR * ri) / rings;
+      const steps = Math.max(36, Math.round(r * 8));
+      for (let s = 0; s < steps; s++) {
+        const ang = (s / steps) * Math.PI * 2;
+        const px = Math.round(cx + Math.cos(ang) * r);
+        const py = Math.round(cy + Math.sin(ang) * r);
+        if (px >= left && px < left + width && py >= topPx && py < topPx + pxH) {
+          surface.dot(px, py, ringColor, 0.72);
+        }
+      }
+    }
+
+    // Subtle sweeping phosphor wedge (like tui-sdk examples/radar.ts!)
+    const sweepDeg = canvas.radarOverlay.sweepAngleDeg ?? 38;
+    const sweepRad = ((sweepDeg - 90) * Math.PI) / 180;
+    for (let py = topPx; py < topPx + pxH; py++) {
+      for (let px = left; px < left + width; px++) {
+        const dx = px - cx;
+        const dy = py - cy;
+        const dist = Math.hypot(dx, dy);
+        if (dist > radR || dist < 1.2) continue;
+        let diff = sweepRad - Math.atan2(dy, dx);
+        while (diff < 0) diff += Math.PI * 2;
+        while (diff >= Math.PI * 2) diff -= Math.PI * 2;
+        if (diff < 0.55) {
+          const fade = (1 - diff / 0.55) * (0.32 - 0.1 * (dist / Math.max(1, radR)));
+          surface.dot(px, py, pal.teal, Math.max(0, fade));
+        }
+      }
+    }
+  }
+
+  // Decode & blit RGBA32 base64 or RGB pixel array
+  if (canvas.rgbaBase64 && canvas.width > 0 && canvas.height > 0) {
+    const buf = Buffer.from(canvas.rgbaBase64, "base64");
+    const expected = canvas.width * canvas.height * 4;
+    if (buf.length >= expected) {
+      for (let py = 0; py < pxH; py++) {
+        const sy = Math.min(canvas.height - 1, Math.floor((py / pxH) * canvas.height));
+        for (let px = 0; px < width; px++) {
+          const sx = Math.min(canvas.width - 1, Math.floor((px / width) * canvas.width));
+          const off = (sy * canvas.width + sx) * 4;
+          const a = buf[off + 3]! / 255;
+          if (a <= 0.04) continue;
+          const rgb = (buf[off]! << 16) | (buf[off + 1]! << 8) | buf[off + 2]!;
+          surface.dot(left + px, topPx + py, rgb, Math.min(0.95, a));
+        }
+      }
+    }
+  } else if (canvas.pixels && canvas.width > 0 && canvas.height > 0) {
+    for (let py = 0; py < pxH; py++) {
+      const sy = Math.min(canvas.height - 1, Math.floor((py / pxH) * canvas.height));
+      for (let px = 0; px < width; px++) {
+        const sx = Math.min(canvas.width - 1, Math.floor((px / width) * canvas.width));
+        const rgb = parseCanvasColor(canvas.pixels[sy * canvas.width + sx]);
+        if (rgb !== null) surface.dot(left + px, topPx + py, rgb, 0.92);
+      }
+    }
+  }
+
+  // Center spot beacon + wind direction vector on top of radar echoes
+  if (canvas.radarOverlay) {
+    if (typeof canvas.radarOverlay.windDeg === "number") {
+      // Wind blows FROM windDeg; draw vector pointing downwind from center
+      const toRad = (((canvas.radarOverlay.windDeg + 180) - 90) * Math.PI) / 180;
+      const vecLen = Math.max(4, Math.min(radR * 0.62, 10));
+      for (let step = 2; step <= vecLen; step += 0.6) {
+        const wx = Math.round(cx + Math.cos(toRad) * step);
+        const wy = Math.round(cy + Math.sin(toRad) * step);
+        if (wx >= left && wx < left + width && wy >= topPx && wy < topPx + pxH) {
+          surface.dot(wx, wy, pal.amber, 0.9);
+        }
+      }
+    }
+    surface.glow(cx, cy, 2.6, pal.teal, 0.75);
+    surface.dot(Math.round(cx), Math.round(cy), pal.white, 1);
+  }
+}
+
 export function paintDeskSectionPixels(surface: PixelSurface, rect: Rect, sec: HostSection, frame?: Frame): void {
   const pal = surface.palette;
   surface.panel(rect);
@@ -2305,6 +2445,7 @@ export function paintDeskSectionPixels(surface: PixelSurface, rect: Rect, sec: H
   const w = Math.max(4, rect.columns - 4);
   let y = rect.y + 3;
   const maxY = rect.y + rect.rows - 1;
+  if (sec.error) y += 1;
 
   for (const m of sec.meters ?? []) {
     if (y + 1 >= maxY) break;
@@ -2320,16 +2461,38 @@ export function paintDeskSectionPixels(surface: PixelSurface, rect: Rect, sec: H
     const smoothed = frame ? spring.update(frame) : m.fraction;
     surface.bar(x, (y + 1) * 2 + 1, w, Math.max(0, Math.min(1, smoothed)), color);
     y += 2;
-    if (m.history && m.history.length > 2 && y + 2 < maxY && rect.rows >= 16) {
-      surface.areaCurve(x, y * 2, w, 4, m.history, color, {
-        fillAlpha: 0.36,
-        min: 0,
-        max: 100,
-        glowTip: true,
+    const curveRows = m.curveRows ?? 2;
+    const minRectForCurve = curveRows > 2 ? 12 : 16;
+    if (m.history && m.history.length > 2 && y + curveRows < maxY && rect.rows >= minRectForCurve) {
+      const hPx = curveRows * 2;
+      const minVal = m.historyMin ?? 0;
+      const maxVal = m.historyMax ?? 100;
+      surface.areaCurve(x, y * 2, w, hPx, m.history, color, {
+        fillAlpha: 0.38,
+        min: minVal,
+        max: maxVal,
+        glowTip: m.nowIndex === undefined,
       });
-      y += 2;
+      if (typeof m.nowIndex === "number" && m.history.length > 1) {
+        const clampedIdx = Math.max(0, Math.min(m.history.length - 1, m.nowIndex));
+        const val = m.history[clampedIdx] ?? minVal;
+        const span = Math.max(0.001, maxVal - minVal);
+        const norm = Math.max(0, Math.min(1, (val - minVal) / span));
+        const dotX = Math.round(x + (clampedIdx / (m.history.length - 1)) * (w - 1));
+        const dotY = Math.round(y * 2 + (hPx - 1) - norm * (hPx - 2));
+        surface.glow(dotX, dotY, 2.2, pal.amber, 0.85);
+        surface.dot(dotX, dotY, pal.white, 1);
+      }
+      y += curveRows;
     }
     y += 1;
+  }
+
+  if (sec.canvas && y + 6 < maxY) {
+    const canvasRows = Math.min(maxY - y - (sec.canvas.caption || sec.canvas.legend ? 1 : 0), computeDeskCanvasRows(rect, sec));
+    if (canvasRows >= 6) {
+      paintSectionCanvasPixels(surface, x, y, w, canvasRows, sec.canvas);
+    }
   }
 
   // Dividers in DESK sections are drawn as crisp 1px box-drawing rules in DeskSectionPrimitive
@@ -2397,7 +2560,7 @@ export const DeskSectionPrimitive = definePrimitive<
           x,
           rect.y + 1,
           w,
-          props.omitHostSuffix ? sec.title : `${sec.title} · ${sec.host}`,
+          props.omitHostSuffix || !sec.host ? sec.title : `${sec.title} · ${sec.host}`,
           sec.subtitle ?? "",
           pal.white,
           pal.faint,
@@ -2417,10 +2580,36 @@ export const DeskSectionPrimitive = definePrimitive<
             rightBold: true,
           });
           y += 2;
-          if (m.history && m.history.length > 2 && y + 2 < maxY && rect.rows >= 16) {
-            y += 2;
+          const curveRows = m.curveRows ?? 2;
+          const minRectForCurve = curveRows > 2 ? 12 : 16;
+          if (m.history && m.history.length > 2 && y + curveRows < maxY && rect.rows >= minRectForCurve) {
+            y += curveRows;
           }
           y += 1;
+        }
+
+        if (sec.canvas && y + 6 < maxY) {
+          const canvasRows = Math.min(
+            maxY - y - (sec.canvas.caption || sec.canvas.legend ? 1 : 0),
+            computeDeskCanvasRows(rect, sec),
+          );
+          if (canvasRows >= 6) {
+            y += canvasRows;
+            if ((sec.canvas.caption || sec.canvas.legend) && y < maxY) {
+              writeSplitOnPanel(
+                frame,
+                x,
+                y++,
+                w,
+                sec.canvas.caption ?? "",
+                sec.canvas.legend ?? "",
+                pal.muted,
+                pal.faint,
+                pal.panel,
+              );
+            }
+            if (y < maxY) y += 1;
+          }
         }
 
         const kvs = sec.keyValues ?? [];

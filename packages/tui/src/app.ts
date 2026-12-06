@@ -156,8 +156,11 @@ export function createBridgeView(
   const surface = new PixelSurface();
   let liveOmarchyPalette: SurfacePalette | null = loadOmarchyPalette();
   let clickRegions: ClickRegion[] = [];
-  const resolvedTabs: ResolvedTab[] = resolveTabs(uiConfig);
   const customThemeNames = Object.keys(uiConfig?.themes ?? {});
+
+  function activeTabs(snap?: BridgeSnapshot): ResolvedTab[] {
+    return resolveTabs(uiConfig, snap ?? getSnapshot());
+  }
 
   function availableThemes(): BridgeThemeName[] {
     const builtins: BridgeThemeName[] = isOmarchyPresent()
@@ -170,8 +173,9 @@ export function createBridgeView(
     return out;
   }
 
-  function currentTabSpec(): ResolvedTab {
-    return resolvedTabs.find((t) => t.id === state.tab) ?? resolvedTabs[0]!;
+  function currentTabSpec(snap?: BridgeSnapshot): ResolvedTab {
+    const tabs = activeTabs(snap);
+    return tabs.find((t) => t.id === state.tab) ?? tabs[0]!;
   }
 
   function activePalette(): SurfacePalette {
@@ -295,7 +299,7 @@ export function createBridgeView(
   }
 
   function buildTabPlan(rect: Rect, tab: ResolvedTab, snap: BridgeSnapshot, tier: LayoutTier): ResolvedTabLayout {
-    const { widgets, collapsedLanes } = collectTabWidgets(tab, resolvedTabs, snap, uiConfig, state.selectedHost);
+    const { widgets, collapsedLanes } = collectTabWidgets(tab, activeTabs(snap), snap, uiConfig, state.selectedHost);
     const plan = computeUnifiedTabLayout(
       rect,
       tab,
@@ -366,7 +370,7 @@ export function createBridgeView(
         label: "Bridge Controller",
         snapshot: snap,
         tab: state.tab,
-        availableTabs: resolvedTabs.map((t) => t.id),
+        availableTabs: activeTabs(snap).map((t) => t.id),
         cmdMode: state.cmdMode,
         usageWindow: state.usageWindow,
         themeName: state.theme,
@@ -481,8 +485,8 @@ export function createBridgeView(
   ): void {
     const [row0] = split2(rect, "rows", [1, 1]);
 
-    // Clean, minimal tabs driven by resolvedTabs (default 4 tabs or customized via [[tabs]])
-    const tabItems = resolvedTabs.map((t) => {
+    // Clean, minimal tabs driven by activeTabs (default 4 tabs + custom/plugin tabs)
+    const tabItems = activeTabs(snap).map((t) => {
       let label = t.label;
       if (t.kind === "cmd" && snap.agents.length > 0) {
         label = `${t.label} (${snap.agents.length})`;
@@ -1620,7 +1624,7 @@ export function createBridgeView(
         },
       });
     }
-    for (const t of resolvedTabs) {
+    for (const t of activeTabs(snap)) {
       entries.push({
         id: `tab:${t.id}`,
         label: `[TAB] ${t.label} (${t.id})`,
@@ -1832,7 +1836,8 @@ export function createBridgeView(
   ): void {
     const paged = tabPlan?.paged ?? false;
     const isHostPaged = paged && (tabPlan?.hostHeaders.length ?? 0) > 0;
-    const tabSpan = resolvedTabs.length > 1 ? `1-${Math.min(9, resolvedTabs.length)} tabs` : "1 tab";
+    const tabCount = activeTabs().length;
+    const tabSpan = tabCount > 1 ? `1-${Math.min(9, tabCount)} tabs` : "1 tab";
     const toastFresh = state.toast && Date.now() - state.toastAt < 6000;
     const left = toastFresh
       ? state.toast
@@ -2046,7 +2051,7 @@ export function createBridgeView(
         case "7":
         case "8":
         case "9": {
-          const pickedTab = resolvedTabs[Number(key.text) - 1];
+          const pickedTab = activeTabs(snap)[Number(key.text) - 1];
           return pickedTab ? actions.setTab(pickedTab.id) : false;
         }
         case "r":

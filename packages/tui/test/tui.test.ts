@@ -864,4 +864,76 @@ foreground = "#171717"
     const s4 = app.screen().join("\n");
     assert.match(s4, /2–4\/5 hosts/);
   });
+
+  it("auto-creates custom tabs from CustomWidget.defaultTab and renders PixelCanvas radar + tide curve", () => {
+    const base = makeSampleSnapshot();
+    const rgba = new Uint8Array(16 * 16 * 4);
+    for (let i = 0; i < 16 * 16; i++) {
+      rgba[i * 4] = 40;
+      rgba[i * 4 + 1] = 210;
+      rgba[i * 4 + 2] = 120;
+      rgba[i * 4 + 3] = i % 3 === 0 ? 200 : 0;
+    }
+    const snap: BridgeSnapshot = {
+      ...base,
+      customWidgets: [
+        {
+          id: "weather-tides",
+          pluginId: "weather",
+          title: "TIDES & MARINE",
+          subtitle: "Sample Inlet",
+          defaultTab: "weather",
+          priority: 10,
+          meters: [
+            {
+              label: "TIDE · RISING ↗",
+              valueText: "1.90 ft · High in 2h",
+              fraction: 0.65,
+              tone: "accent",
+              history: [0.4, 0.9, 1.5, 2.1, 2.6, 2.3, 1.7, 1.0, 0.5],
+              historyMin: 0.2,
+              historyMax: 2.8,
+              nowIndex: 3,
+              curveRows: 5,
+            },
+          ],
+          rows: [{ id: "t1", primary: "▲ HIGH  6:28 PM", right: "2.62 ft", tone: "accent" }],
+        },
+        {
+          id: "weather-radar",
+          pluginId: "weather",
+          title: "LIVE RADAR",
+          subtitle: "RainViewer",
+          defaultTab: "weather",
+          priority: 20,
+          canvas: {
+            width: 16,
+            height: 16,
+            rgbaBase64: Buffer.from(rgba).toString("base64"),
+            caption: "Precip echoes 33% · ~60 mi radius",
+            legend: "Wind ESE 10 mph",
+            radarOverlay: { rings: 3, windDeg: 112, windMph: 10, sweepAngleDeg: 45 },
+          },
+        },
+      ],
+    };
+
+    const state = createInitialUiState("obsidian");
+    // Zero local uiConfig (like a spoke connecting to a Hub!)
+    const { view, keys } = createBridgeView(() => snap, state);
+    const app = createTestApp({ columns: 150, rows: 36, view, keys, mouse: true });
+    app.settle();
+    const header = app.screen()[0]!;
+    assert.match(header, /WEATHER/);
+
+    // Switch to tab 4 (WEATHER, right before PLUGINS)
+    app.press("4");
+    app.settle();
+    assert.equal(state.tab, "weather");
+    const weatherScreen = app.screen().join("\n");
+    assert.match(weatherScreen, /TIDES & MARINE/);
+    assert.match(weatherScreen, /LIVE RADAR/);
+    assert.match(weatherScreen, /Precip echoes 33%/);
+    assert.match(weatherScreen, /Wind ESE 10 mph/);
+  });
 });

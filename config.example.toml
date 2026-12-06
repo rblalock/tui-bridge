@@ -89,3 +89,21 @@ limit = 14
 # [[calendar]]
 # label = "Work"
 # ics = "https://calendar.google.com/calendar/ical/.../private-.../basic.ics"
+
+# ── Weather, NOAA Tides, Marine & Live Pixel Radar (100% free, zero API keys) ──
+# Auto-adds a `WEATHER` tab across Hub and all connected spokes.
+# [weather]
+# spot = "Monterey, CA"            # City/state or explicit lat/lon; auto-finds nearest NOAA tide station
+# units = "imperial"               # imperial (°F, mph, ft) | metric (°C, km/h, m)
+# radar_zoom = 7                   # RainViewer radar zoom (4..8, default 7 ≈ 60 mi radius)
+# tab = "weather"                  # Default tab id (optional)
+
+# ── System of Reason (XOR) Running Dashboard (https://systemofreason.com/docs) ──
+# Auto-adds an `XOR` tab showing account balance, stored KV memories, pages, recent files & automations.
+# Create a read-only access key with a monthly cap on https://systemofreason.com/account/apps
+# or export XOR_KEY in your environment.
+# [xor]
+# api_key = "xor_..."              # Optional if XOR_KEY env var is set
+# project = ""                     # Optional project filter (empty = all projects)
+# include_contents = true          # true = 5m cached KV/files reads; false = 100% free account/my_stuff only
+# tab = "xor"                      # Default tab id (optional)

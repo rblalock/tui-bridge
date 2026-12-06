@@ -71,15 +71,16 @@ function toResolvedTab(cfg: TabConfig): ResolvedTab {
  * Resolves the active tab bar from optional `config.toml` `[ui]` + `[[tabs]]` + plugin `tab = "..."` placements.
  * With zero config, returns the exact 4 default tabs: CMD, WORK, DESK, PLUGINS.
  */
-export function resolveTabs(ui?: UiConfig): ResolvedTab[] {
-  if (!ui) return DEFAULT_TABS.map((t) => ({ ...t }));
-
+export function resolveTabs(
+  ui?: UiConfig,
+  snap?: Pick<BridgeSnapshot, "customWidgets">,
+): ResolvedTab[] {
   let list: Array<ResolvedTab & { hidden?: boolean }>;
-  if (ui.replaceDefaultTabs && ui.tabs.length > 0) {
+  if (ui?.replaceDefaultTabs && ui.tabs.length > 0) {
     list = ui.tabs.map((t) => ({ ...toResolvedTab(t), hidden: t.hidden }));
   } else {
     list = DEFAULT_TABS.map((t) => ({ ...t }));
-    for (const cfg of ui.tabs) {
+    for (const cfg of ui?.tabs ?? []) {
       const idx = list.findIndex((t) => t.id === cfg.id);
       if (idx >= 0) {
         const prev = list[idx]!;
@@ -101,11 +102,12 @@ export function resolveTabs(ui?: UiConfig): ResolvedTab[] {
     }
   }
 
-  // Auto-create any custom tab referenced by `[<plugin-id>] tab = "<custom-id>"` if not declared in [[tabs]]
+  // Auto-create any custom tab referenced by `[<plugin-id>] tab = "<custom-id>"`
+  // or emitted by a live CustomWidget's `defaultTab` (so spokes automatically get Hub tabs too!)
   const knownIds = new Set(list.map((t) => t.id));
-  for (const placement of Object.values(ui.placement)) {
-    const target = placement.tab?.trim().toLowerCase();
-    if (!target || knownIds.has(target)) continue;
+  const addAutoTab = (rawTarget: string | undefined) => {
+    const target = rawTarget?.trim().toLowerCase();
+    if (!target || knownIds.has(target)) return;
     knownIds.add(target);
     const autoTab: ResolvedTab = {
       id: target,
@@ -116,6 +118,15 @@ export function resolveTabs(ui?: UiConfig): ResolvedTab[] {
     const pluginsIdx = list.findIndex((t) => t.id === "plugins");
     if (pluginsIdx >= 0) list.splice(pluginsIdx, 0, autoTab);
     else list.push(autoTab);
+  };
+
+  for (const placement of Object.values(ui?.placement ?? {})) {
+    addAutoTab(placement.tab);
+  }
+  for (const cw of snap?.customWidgets ?? []) {
+    const override = ui?.placement?.[cw.pluginId];
+    if (override?.hidden) continue;
+    addAutoTab(override?.tab ?? cw.defaultTab);
   }
 
   const visible = list.filter((t) => !t.hidden).map(({ hidden: _h, ...rest }) => rest);
@@ -157,7 +168,7 @@ export function collectTabWidgets(
   }
 
   const isHidden = (pluginId: string): boolean => placement[pluginId]?.hidden === true;
-  const homeTabFor = (pluginId: string, fallback: "work" | "desk"): string => {
+  const homeTabFor = (pluginId: string, fallback: string): string => {
     const explicit = placement[pluginId]?.tab;
     if (explicit) return explicit;
     const excl = exclusiveOwner.get(pluginId);
@@ -170,7 +181,7 @@ export function collectTabWidgets(
   // Build complete pool of available renderable widgets from snapshot
   const allWidgets: Array<{
     widget: TabWidget;
-    defaultTab: "work" | "desk";
+    defaultTab: string;
     matchKeys: string[];
   }> = [];
 
@@ -224,11 +235,12 @@ export function collectTabWidgets(
     const section: HostSection = {
       id: cw.id,
       pluginId: cw.pluginId,
-      host: cw.host ?? snap.localHostname,
+      host: cw.host ?? "",
       title: cw.title,
       subtitle: cw.subtitle,
       priority: priorityFor(cw.pluginId, cw.priority),
       meters: cw.meters,
+      canvas: cw.canvas,
       keyValues: cw.keyValues,
       rows: cw.rows,
       error: cw.error,
@@ -240,7 +252,7 @@ export function collectTabWidgets(
         section,
         priority: section.priority,
       },
-      defaultTab: "desk",
+      defaultTab: cw.defaultTab?.trim().toLowerCase() || "desk",
       matchKeys: [cw.pluginId, cw.id],
     });
   }
@@ -310,7 +322,11 @@ function estimateWidgetDesiredRows(widget: TabWidget): number {
   let rows = 4; // top padding + title + spacer + bottom padding
   if (sec.error) rows += 1;
   for (const m of sec.meters ?? []) {
-    rows += m.history && m.history.length > 2 ? 5 : 3;
+    const curveRows = m.history && m.history.length > 2 ? (m.curveRows ?? 2) : 0;
+    rows += 3 + curveRows;
+  }
+  if (sec.canvas) {
+    rows += Math.max(10, Math.min(20, Math.ceil(sec.canvas.height / 2))) + (sec.canvas.caption || sec.canvas.legend ? 2 : 1);
   }
   rows += (sec.keyValues ?? []).length;
   const maxEstimatedRows = (sec.keyValues?.length ?? 0) >= 6 ? 4 : 6;
@@ -326,7 +342,7 @@ function estimateWidgetDesiredRows(widget: TabWidget): number {
 function isExpandableWidget(widget: TabWidget): boolean {
   if (widget.kind !== "section") return true;
   const sec = widget.section;
-  return (sec.rows?.length ?? 0) > 0 || (sec.meters?.length ?? 0) > 0;
+  return Boolean(sec.canvas) || (sec.rows?.length ?? 0) > 0 || (sec.meters?.length ?? 0) > 0;
 }
 
 /**

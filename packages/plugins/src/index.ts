@@ -5,6 +5,8 @@ import { herdrPlugin } from "./agents/herdr.ts";
 import { rexPlugin } from "./agents/rex.ts";
 import { localSessionsPlugin } from "./agents/sessions.ts";
 import { t3Plugin } from "./agents/t3.ts";
+import { weatherPlugin } from "./custom/weather.ts";
+import { xorPlugin } from "./custom/xor.ts";
 import { deskDockerPlugin } from "./desk/docker.ts";
 import { deskNetworkPlugin } from "./desk/network.ts";
 import { deskRexPlugin } from "./desk/rex.ts";
@@ -31,6 +33,8 @@ export {
   deskNetworkPlugin,
   deskRexPlugin,
   deskDockerPlugin,
+  weatherPlugin,
+  xorPlugin,
 };
 
 export function builtinPlugins(): PluginManifest[] {
@@ -50,5 +54,7 @@ export function builtinPlugins(): PluginManifest[] {
     deskNetworkPlugin,
     deskRexPlugin,
     deskDockerPlugin,
+    weatherPlugin,
+    xorPlugin,
   ];
 }

@@ -175,12 +175,37 @@ export interface UsageSnapshot {
   sources: UsageSourceStatus[];
 }
 
+export interface PixelCanvas {
+  width: number;
+  height: number;
+  /** Row-major RGB24 integers (`0xrrggbb`) or hex strings; `0` / `""` = transparent. */
+  pixels?: readonly (number | string)[];
+  /** Compact RGBA32 base64 buffer (`width * height * 4` bytes) for alpha-blended visuals (e.g. live radar). */
+  rgbaBase64?: string;
+  caption?: string;
+  legend?: string;
+  radarOverlay?: {
+    rings?: number;
+    windDeg?: number;
+    windMph?: number;
+    label?: string;
+    sweepAngleDeg?: number;
+  };
+}
+
 export interface HostMeter {
   label: string;
   valueText: string;
   fraction: number; // 0..1
   tone?: WorkItemTone;
   history?: number[];
+  /** Optional explicit scale for `history` curves (defaults to 0..100 for percentages). */
+  historyMin?: number;
+  historyMax?: number;
+  /** Optional index into `history` highlighted with a glowing "NOW" marker dot. */
+  nowIndex?: number;
+  /** Optional taller curve height in terminal rows (default 2). */
+  curveRows?: number;
 }
 
 export interface HostRow {
@@ -201,6 +226,7 @@ export interface HostSection {
   subtitle?: string;
   priority: number;
   meters?: HostMeter[];
+  canvas?: PixelCanvas;
   keyValues?: Array<{
     label: string;
     value: string;
@@ -219,8 +245,11 @@ export interface CustomWidget {
   title: string;
   subtitle?: string;
   host?: string;
+  /** Optional default tab id (e.g. "weather", "xor") auto-created on both Hub and spokes unless overridden in config.toml. */
+  defaultTab?: string;
   priority: number;
   meters?: HostMeter[];
+  canvas?: PixelCanvas;
   keyValues?: Array<{
     label: string;
     value: string;
