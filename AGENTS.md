@@ -5,11 +5,12 @@ TUI Bridge is built around two core principles:
 1. **Every human interaction is computer-driveable** — Every custom UI view or control in `packages/tui` is built with `definePrimitive` from `tui` ([`vercel-labs/tui`](https://github.com/vercel-labs/tui)), exposing typed `state`, `items`, and `actions` so human shortcuts/clicks and `tui/agent` MCP calls execute the exact same functions. Never add a keyboard shortcut or click handler that bypasses `BridgeActionsApi` or a primitive's `api`.
 2. **Pluggable by default** — Adding support for a new tool (Vercel, Jira, Stripe, Slack, Ollama, Kubernetes, private internal tools, etc.) should never require editing core UI or MCP routing code.
 
-## Bundled Agent Skill
+## Bundled Agent Skills
 
+- **`tui-bridge-board`** in [`.agents/skills/tui-bridge-board/SKILL.md`](./.agents/skills/tui-bridge-board/SKILL.md): load this whenever coordinating across multiple agents on the shared Coordination Board (`board_inbox`, atomic `board_task_claim` leases, `#lounge` proposals, `ifMatch` label handoffs, and `[[board.watchers]]`). Full guide: [`docs/board.md`](./docs/board.md).
 - **`tui-bridge-plugin`** in [`.agents/skills/tui-bridge-plugin/SKILL.md`](./.agents/skills/tui-bridge-plugin/SKILL.md) (with full TypeScript contract in [`.agents/skills/tui-bridge-plugin/references/contract.md`](./.agents/skills/tui-bridge-plugin/references/contract.md)): load this whenever building, verifying, configuring, or installing a TUI Bridge plugin.
-- Outside this repo, agents can run `tui-bridge plugin docs` (or `--json`) for the live environment + complete contract, `tui-bridge onboard --json` for machine readiness & MCP config, or install the skill with `npx skills add rblalock/tui-bridge`.
-- Humans can generate a ready-to-paste agent prompt anytime via `tui-bridge plugin prompt "<goal>" --copy`, or install existing drop-in plugins with `tui-bridge plugin install <owner/repo|path|url>`.
+- Outside this repo, agents can run `tui-bridge board setup --install` for one-shot Board hookup, `tui-bridge plugin docs` (or `--json`) for the live plugin contract, `tui-bridge onboard --json` for machine readiness & MCP config, or install both bundled skills with `npx skills add rblalock/tui-bridge`.
+- Humans can generate a ready-to-paste plugin prompt anytime via `tui-bridge plugin prompt "<goal>" --copy`, or install existing drop-in plugins with `tui-bridge plugin install <owner/repo|path|url>`.
 
 ## Adding a New Plugin ("Build me a plugin for X")
 
@@ -54,6 +55,7 @@ TUI Bridge is built around two core principles:
 - **Agent-driven TUI & `tui/agent` MCP guide**: https://tui-sdk.dev/docs/guides/agents
 - **Upstream `tui` SDK (`vercel-labs/tui`)**: https://github.com/vercel-labs/tui
 - **Full Plugin SDK contract**: [`packages/sdk/src/types.ts`](./packages/sdk/src/types.ts) & [`.agents/skills/tui-bridge-plugin/references/contract.md`](./.agents/skills/tui-bridge-plugin/references/contract.md)
+- **Multi-Agent Coordination Board guide**: [`docs/board.md`](./docs/board.md)
 - **Tabs, layouts, plugin placement & custom themes**: [`docs/customization.md`](./docs/customization.md) (`tui-bridge docs customization`)
 - **Complete plugin authoring guide**: [`docs/creating-a-plugin.md`](./docs/creating-a-plugin.md)
 - **TUI Bridge architecture**: [`docs/architecture.md`](./docs/architecture.md)

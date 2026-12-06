@@ -241,6 +241,7 @@ export async function scanOnboarding(cfg: BridgeConfig, explicitConfigPath?: str
     recommendedCommands.push(`tailscale serve --bg http://127.0.0.1:${cfg.port}`);
   }
   recommendedCommands.push("tui-bridge");
+  recommendedCommands.push("tui-bridge board setup --install");
   recommendedCommands.push('tui-bridge plugin prompt "Monitor my custom tool or API"');
 
   return {
