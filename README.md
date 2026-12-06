@@ -180,7 +180,7 @@ Every plugin implements `detect()` and silently skips itself if a tool or creden
 | Plugin ID | Category | Scope | Auto-Detects / Configuration |
 | :--- | :--- | :--- | :--- |
 | `agents-sessions` | Agents | `machine` | Local Claude Code, Codex CLI, and Hermes sessions |
-| `agents-herdr` | Agents | `machine` | `herdr-core` (`hc`) / `herdr-app` &amp; legacy `herdr` (`read`, `send`, `interrupt`, `spawn`) |
+| `agents-herdr` | Agents | `machine` | [Herdr (`hc` &amp; `herdr-app`)](./docs/herdr.md) event stream, real Space/Tab `focus`/`peek`, `keep`/`park`, templates, `shot` &amp; native GPUI mods (`tui-bridge herdr install`) |
 | `agents-rex` | Agents | `machine` | [Superlogical Rex](./docs/rex.md) OSC 7501 status &amp; sub-tasks, `focus`/`send`/`interrupt`, `rex open` |
 | `agents-t3` | Agents | `machine` | Local T3 Code threads &amp; sub-agents (`~/.t3`) |
 | `agents-devin` | Agents | `account` | Devin Cloud v3 API (`DEVIN_API_KEY`, `[agents-devin]`, or keyring; inline reply) |
@@ -193,6 +193,7 @@ Every plugin implements `detect()` and silently skips itself if a tool or creden
 | `desk-system` | Desk | `machine` | Cross-platform Linux `/proc` &amp; macOS `vm_stat`/`pmset` |
 | `desk-network` | Desk | `machine` | Wi-Fi/LAN link, throughput &amp; `tailscale status --json` |
 | `desk-rex` | Desk | `machine` | [Superlogical Rex](./docs/rex.md) server status, connected clients &amp; clickable listening dev ports |
+| `desk-herdr` | Desk | `machine` | [Herdr Core (`hc`)](./docs/herdr.md) runtime status, connected `hc machine ls` peers, version drift &amp; agent templates |
 | `desk-docker` | Desk | `machine` | Local Docker daemon (running containers first, exited collapsed) |
 | `weather` | Custom (`WEATHER`) | `account` | Free local weather, 24h temp curve, NOAA tides, swell &amp; live RainViewer radar (zero API keys) |
 | `xor` | Custom (`XOR`) | `account` | [System of Reason](https://systemofreason.com/docs) balance, memories, files, pages &amp; automations |
@@ -366,7 +367,8 @@ packages/
   plugins/   19 cross-platform built-in collectors (Agents, Work, Usage, Desk, Vercel, PostHog, XOR, Weather)
   daemon/    Scheduler, state store, Coordination Board (SQLite + XOR sync + watchers), Tailscale Hub/Spoke WS, MCP
   tui/       Responsive vercel-labs/tui client, PixelSurface, definePrimitive UI, Board & Custom Tabs
-  cli/       Unified CLI (`tui-bridge`, `board`, `daemon`, `mcp`, `tui-mcp`, `init`, `onboard`, `plugin`, `service`)
+  cli/       Unified CLI (`tui-bridge`, `board`, `herdr`, `rex`, `daemon`, `mcp`, `tui-mcp`, `init`, `onboard`, `plugin`, `service`)
+herdr/       Official native GPUI mods (`tui-bridge-board`, `tui-bridge-fleet`, `tui-bridge-hud`) & layout for `herdr-app`
 ```
 
 ```bash

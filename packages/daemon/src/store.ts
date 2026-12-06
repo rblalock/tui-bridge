@@ -476,8 +476,10 @@ export class BridgeStore {
   getBridgeSnapshot(): BridgeSnapshot {
     const local = this.getLocalNodeSnapshot();
     const machines: MachineInfo[] = [local.machine];
-    const agents: AgentItem[] = [...local.agents];
-    const recentAgents: AgentItem[] = [...local.recentAgents];
+    const agentsById = new Map<string, AgentItem>();
+    const recentById = new Map<string, AgentItem>();
+    for (const a of local.agents) agentsById.set(a.id, a);
+    for (const a of local.recentAgents) recentById.set(a.id, a);
     const bots: BotItem[] = [...local.bots];
     const workLaneMap = new Map<string, WorkLane>();
     for (const l of local.workLanes) workLaneMap.set(l.id, l);
@@ -493,8 +495,16 @@ export class BridgeStore {
       const r = entry.snapshot;
       machines.push({ ...r.machine, online: entry.online, lastSeenMs: entry.lastSeenMs });
       if (entry.online) {
-        agents.push(...r.agents);
-        recentAgents.push(...r.recentAgents);
+        for (const a of r.agents) {
+          const prev = agentsById.get(a.id);
+          // Prefer the direct spoke-local collector when a hub SSH collector (like herdr-core) also saw the same remote terminal
+          if (!prev || a.host === r.machine.hostname || (a.sinceMs ?? 0) > (prev.sinceMs ?? 0)) {
+            agentsById.set(a.id, a);
+          }
+        }
+        for (const a of r.recentAgents) {
+          if (!recentById.has(a.id)) recentById.set(a.id, a);
+        }
         bots.push(...r.bots);
         for (const l of r.workLanes) {
           if (!workLaneMap.has(l.id)) workLaneMap.set(l.id, l);
@@ -532,6 +542,9 @@ export class BridgeStore {
     }
 
     const mergedUsage = mergeUsageSnapshots(local.usage, remoteUsages);
+
+    const agents = [...agentsById.values()];
+    const recentAgents = [...recentById.values()];
 
     agents.sort(
       (a, b) =>
@@ -854,6 +867,37 @@ export class BridgeStore {
             data: res,
           };
         }
+        case "spawn_herdr": {
+          const threadId = str("threadId");
+          const full = threadId ? this.board.getThread(threadId) : null;
+          if (!full) return { ok: false, message: `Thread ${threadId} not found` };
+          const command = str("command", "claude");
+          const machine = str("machine");
+          const taskPrompt =
+            str("task") ||
+            `Work on Coordination Board thread ${full.thread.id} (#${full.thread.channel}): ${full.thread.title}\n\n${full.messages[0]?.body ?? ""}`;
+          const spawnRes = await this.runAction("agents-herdr", "spawn", {
+            command,
+            machine: machine || undefined,
+            task: taskPrompt,
+            keep: true,
+            labels: {
+              "board.thread": full.thread.id,
+              ...(full.thread.labels["product"] ? { product: full.thread.labels["product"] } : {}),
+            },
+          });
+          if (spawnRes.ok) {
+            const outLine = String((spawnRes.data as { output?: string } | undefined)?.output ?? "").trim();
+            const addrMatch = outLine.match(/\b((?:[a-z0-9_.-]+\/)?t\d+[a-z]?)\b/i);
+            if (addrMatch?.[1]) {
+              this.board.updateLabels(full.thread.id, {
+                set: { herdr_terminal: addrMatch[1] },
+                actor,
+              });
+            }
+          }
+          return spawnRes;
+        }
         default:
           return { ok: false, message: `Unknown board action "${actionId}"` };
       }
@@ -893,6 +937,25 @@ export class BridgeStore {
 
       if (watcher.targetKind === "rex") {
         void this.runAction("agents-rex", "send", { target: watcher.target, text });
+      } else if (watcher.targetKind === "herdr") {
+        if (watcher.target.toLowerCase().startsWith("spawn:")) {
+          const spec = watcher.target.slice(6).trim();
+          const atIdx = spec.indexOf("@");
+          const command = (atIdx > 0 ? spec.slice(0, atIdx) : spec).trim() || "claude";
+          const machine = atIdx > 0 ? spec.slice(atIdx + 1).trim() : undefined;
+          void this.runAction("agents-herdr", "spawn", {
+            command,
+            machine,
+            task: text,
+            keep: true,
+            labels: {
+              ...(ev.threadId ? { "board.thread": ev.threadId } : {}),
+              ...(thread?.labels["product"] ? { product: thread.labels["product"] } : {}),
+            },
+          });
+        } else {
+          void this.runAction("agents-herdr", "send", { target: watcher.target, text });
+        }
       } else if (watcher.targetKind === "xor_agent") {
         const apiKey = this.board.config.xorApiKey || process.env["XOR_API_KEY"] || "";
         if (apiKey) {

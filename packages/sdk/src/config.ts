@@ -328,7 +328,7 @@ export function loadConfig(explicitPath?: string): BridgeConfig {
     const rec = entry as Record<string, unknown>;
     const rawKind = asString(rec["target_kind"] ?? rec["targetKind"]).toLowerCase();
     const targetKind: BoardWatcherConfig["targetKind"] | null =
-      rawKind === "rex" || rawKind === "xor_agent" || rawKind === "webhook" || rawKind === "attention"
+      rawKind === "rex" || rawKind === "herdr" || rawKind === "xor_agent" || rawKind === "webhook" || rawKind === "attention"
         ? rawKind
         : null;
     const target = asString(rec["target"]).trim();

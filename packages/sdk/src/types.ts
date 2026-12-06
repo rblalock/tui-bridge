@@ -554,7 +554,7 @@ export interface BoardWatcherConfig {
   labels?: Record<string, string>;
   mention?: string;
   ignoreActors?: string[];
-  targetKind: "rex" | "xor_agent" | "webhook" | "attention";
+  targetKind: "rex" | "herdr" | "xor_agent" | "webhook" | "attention";
   target: string;
   authToken?: string;
   authHeader?: string;

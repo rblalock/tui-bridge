@@ -469,6 +469,48 @@ describe("@tui-bridge/daemon Coordination Board", () => {
         labels: { severity: "p0" },
       });
       assert.equal(board.matchWatchers(selfTask.event).length, 0);
+
+      // Canonical agent deduplication across Hub SSH + Spoke local collection
+      store.upsertRemoteNode({
+        machine: {
+          id: "m-mac",
+          hostname: "studio-mac",
+          os: "darwin",
+          arch: "arm64",
+          role: "spoke",
+          online: true,
+          lastSeenMs: Date.now(),
+          agentCount: 1,
+          attentionCount: 0,
+        },
+        generatedAt: Date.now(),
+        agents: [
+          {
+            id: "herdr-core:studio-mac/t4",
+            name: "Local Spoke Agent",
+            kind: "codex",
+            kindLabel: "Codex · Herdr",
+            workspace: "api",
+            host: "studio-mac",
+            status: "working",
+            statusLabel: "WORKING",
+            activity: "Working",
+            latest: "Running tests",
+            sinceMs: Date.now(),
+          },
+        ],
+        recentAgents: [],
+        bots: [],
+        workLanes: [],
+        usage: null,
+        hostSections: [],
+        customWidgets: [],
+        attention: [],
+        plugins: [],
+      });
+      // Re-ingesting the same canonical id keeps count at 1 (no duplicates)
+      const dedupSnap = store.getBridgeSnapshot();
+      assert.equal(dedupSnap.agents.filter((a) => a.id === "herdr-core:studio-mac/t4").length, 1);
     } finally {
       store.stop();
     }

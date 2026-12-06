@@ -10,6 +10,7 @@ import { vercelPlugin } from "./custom/vercel.ts";
 import { weatherPlugin } from "./custom/weather.ts";
 import { xorPlugin } from "./custom/xor.ts";
 import { deskDockerPlugin } from "./desk/docker.ts";
+import { deskHerdrPlugin } from "./desk/herdr.ts";
 import { deskNetworkPlugin } from "./desk/network.ts";
 import { deskRexPlugin } from "./desk/rex.ts";
 import { deskSystemPlugin } from "./desk/system.ts";
@@ -34,6 +35,7 @@ export {
   deskSystemPlugin,
   deskNetworkPlugin,
   deskRexPlugin,
+  deskHerdrPlugin,
   deskDockerPlugin,
   weatherPlugin,
   xorPlugin,
@@ -57,6 +59,7 @@ export function builtinPlugins(): PluginManifest[] {
     deskSystemPlugin,
     deskNetworkPlugin,
     deskRexPlugin,
+    deskHerdrPlugin,
     deskDockerPlugin,
     weatherPlugin,
     xorPlugin,

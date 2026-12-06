@@ -31,6 +31,7 @@ import {
 } from "@tui-bridge/tui";
 import { runInitCommand, runOnboardCommand } from "./onboard.ts";
 import { runBoardCommand } from "./board-cli.ts";
+import { runHerdrCommand } from "./herdr-cli.ts";
 import {
   buildAgentPluginPrompt,
   copyToClipboard,
@@ -1157,6 +1158,9 @@ async function main(): Promise<void> {
     case "board":
       await runBoardCommand(cfg, rest, flags);
       break;
+    case "herdr":
+      await runHerdrCommand(rest, flags);
+      break;
     case "docs": {
       const topic = (rest[0] || "customization").toLowerCase();
       const cliEntry = fileURLToPath(import.meta.url);
@@ -1167,6 +1171,8 @@ async function main(): Promise<void> {
         themes: join(repoRoot, "docs", "customization.md"),
         layout: join(repoRoot, "docs", "customization.md"),
         plugins: join(repoRoot, "docs", "creating-a-plugin.md"),
+        board: join(repoRoot, "docs", "board.md"),
+        herdr: join(repoRoot, "docs", "herdr.md"),
         rex: join(repoRoot, "docs", "rex.md"),
         tailscale: join(repoRoot, "docs", "tailscale-mcp.md"),
         mcp: join(repoRoot, "docs", "tailscale-mcp.md"),
@@ -1175,7 +1181,7 @@ async function main(): Promise<void> {
       const file = map[topic];
       if (!file || !existsSync(file)) {
         process.stderr.write(
-          `Unknown docs topic "${topic}". Available: customization | plugins | rex | tailscale | architecture\n`,
+          `Unknown docs topic "${topic}". Available: customization | plugins | board | herdr | rex | tailscale | architecture\n`,
         );
         process.exit(1);
       }
