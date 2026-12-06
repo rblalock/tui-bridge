@@ -1230,5 +1230,37 @@ foreground = "#171717"
     assert.ok(
       calls.some((c) => c.id === "reply" && c.args["threadId"] === "th_prop1" && c.args["body"] === "Looks great, ship it!"),
     );
+
+    // Keyboard channel navigation: `]` / `l` and `[` / `h` step through filters & channels cleanly
+    assert.equal(state.boardFilter, "all");
+    app.press("]");
+    app.settle();
+    assert.equal(state.boardFilter, "proposals");
+    app.press("l");
+    app.settle();
+    assert.equal(state.boardFilter, "held");
+    app.press("[");
+    app.settle();
+    assert.equal(state.boardFilter, "proposals");
+    app.press("h");
+    app.settle();
+    assert.equal(state.boardFilter, "all");
+
+    // Arrow key down/up navigates threads
+    assert.equal(state.boardSelectedThreadId, "th_prop1");
+    app.press("down");
+    app.settle();
+    assert.equal(state.boardSelectedThreadId, "th_task1");
+    app.press("up");
+    app.settle();
+    assert.equal(state.boardSelectedThreadId, "th_prop1");
+
+    // Press `c` to create a new channel inline -> fires ensure_channel and switches filter
+    app.press("c");
+    app.type("dev/api");
+    app.press("enter");
+    app.settle();
+    assert.ok(calls.some((c) => c.id === "ensure_channel" && c.args["channel"] === "dev/api"));
+    assert.equal(state.boardFilter, "dev/api");
   });
 });

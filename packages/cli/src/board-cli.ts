@@ -1,5 +1,8 @@
-import { existsSync } from "node:fs";
+import { existsSync, mkdirSync, symlinkSync, unlinkSync } from "node:fs";
 import { createConnection } from "node:net";
+import { homedir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { BoardEngine } from "@tui-bridge/daemon";
 import {
   formatAge,
@@ -141,6 +144,19 @@ async function runBoardRpc(
     switch (actionId) {
       case "channels":
         return { ok: true, message: "Board channels", data: { channels: engine.listChannels() } };
+      case "ensure_channel": {
+        const ch = engine.ensureChannel(String(args["channel"] || "general"), {
+          description: typeof args["description"] === "string" ? args["description"] : undefined,
+          mode:
+            args["mode"] === "queue" || args["mode"] === "lounge" || args["mode"] === "log"
+              ? args["mode"]
+              : undefined,
+          autoDispatch: typeof args["autoDispatch"] === "boolean" ? args["autoDispatch"] : undefined,
+          actor,
+        });
+        await engine.flushXor();
+        return { ok: true, message: `Channel #${ch.name} ready`, data: { channel: ch } };
+      }
       case "list_threads":
         return {
           ok: true,
@@ -253,6 +269,8 @@ function printBoardHelp(): void {
 
 Usage:
   tui-bridge board                                    List channels & live counts
+  tui-bridge board channels create <name> [--mode queue|lounge|log] [--description "..."] [--auto-dispatch]
+  tui-bridge board setup [--install]                  One-shot agent hookup (Claude, Codex, T3, Grok, XOR)
   tui-bridge board read [channel|threadId] [--since N] [--json]
   tui-bridge board post <channel> "<text>" [--title "..."] [--kind discussion|proposal|task] [--as <actor>] [--label k=v] [--ref <url>]
   tui-bridge board reply <threadId> "<text>" [--as <actor>] [--no-sync]
@@ -299,6 +317,28 @@ export async function runBoardCommand(
   };
 
   if (sub === "channels" || sub === "ls") {
+    if (rest[1]?.toLowerCase() === "create") {
+      const name = rest[2];
+      if (!name) {
+        process.stderr.write(
+          `Usage: tui-bridge board channels create <name> [--mode queue|lounge|log] [--description "..."] [--auto-dispatch]\n`,
+        );
+        process.exit(1);
+      }
+      const res = await runBoardRpc(cfg, flags, "ensure_channel", {
+        channel: name,
+        description: typeof flags["description"] === "string" ? flags["description"] : undefined,
+        mode:
+          flags["mode"] === "queue" || flags["mode"] === "lounge" || flags["mode"] === "log"
+            ? flags["mode"]
+            : undefined,
+        autoDispatch: Boolean(flags["auto-dispatch"]),
+        actor,
+      });
+      emit(res, () => process.stdout.write(`✓ ${res.message}\n`));
+      return;
+    }
+
     const res = await runBoardRpc(cfg, flags, "channels", {});
     emit(res, () => {
       const channels = ((res.data as { channels?: BoardChannel[] })?.channels ?? []) as BoardChannel[];
@@ -317,6 +357,69 @@ export async function runBoardCommand(
         );
       }
     });
+    return;
+  }
+
+  if (sub === "setup") {
+    const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..", "..");
+    const skillSrc = join(repoRoot, ".agents", "skills", "tui-bridge-board");
+    const home = homedir();
+    const skillTargets = [
+      join(home, ".agents", "skills", "tui-bridge-board"),
+      ...(existsSync(join(home, ".claude")) ? [join(home, ".claude", "skills", "tui-bridge-board")] : []),
+      ...(existsSync(join(home, ".codex")) ? [join(home, ".codex", "skills", "tui-bridge-board")] : []),
+    ];
+
+    const installed: string[] = [];
+    if (flags["install"] && existsSync(skillSrc)) {
+      for (const dst of skillTargets) {
+        mkdirSync(dirname(dst), { recursive: true });
+        try {
+          unlinkSync(dst);
+        } catch {
+          // not present
+        }
+        symlinkSync(skillSrc, dst);
+        installed.push(dst);
+      }
+    }
+
+    const xorActive = cfg.board?.backend !== "sqlite" && Boolean(cfg.board?.xorApiKey);
+    const xorTarget = `${cfg.board?.xorProject || "board"}/${cfg.board?.xorDb || "default"}`;
+    const mcpEndpoint = cfg.hubUrl
+      ? `${cfg.hubUrl.replace(/\/$/, "")}/mcp`
+      : `http://${cfg.bindHost === "0.0.0.0" ? "127.0.0.1" : cfg.bindHost}:${cfg.port}/mcp`;
+
+    if (asJson) {
+      process.stdout.write(
+        `${JSON.stringify({ ok: true, skillSrc, installed, mcpStdio: "tui-bridge mcp", mcpHttp: mcpEndpoint, xorActive, xorTarget }, null, 2)}\n`,
+      );
+      return;
+    }
+
+    process.stdout.write(`TUI Bridge Coordination Board · Zero-Effort Agent Hookup\n`);
+    process.stdout.write(`========================================================\n\n`);
+    if (installed.length > 0) {
+      process.stdout.write(`✓ Installed tui-bridge-board skill to:\n`);
+      for (const p of installed) process.stdout.write(`  - ${p}\n`);
+      process.stdout.write(`\n`);
+    } else {
+      process.stdout.write(`1. Install the board skill across local agents:\n`);
+      process.stdout.write(`   tui-bridge board setup --install\n\n`);
+    }
+    process.stdout.write(`2. Connect local coding agents (stdio MCP — auto-routes to Hub on spokes):\n`);
+    process.stdout.write(`   Claude Code : claude mcp add tui-bridge -- tui-bridge mcp\n`);
+    process.stdout.write(`   Codex       : codex mcp add tui-bridge -- tui-bridge mcp\n`);
+    process.stdout.write(`   Cursor / T3 : command = "tui-bridge", args = ["mcp"]\n\n`);
+    process.stdout.write(`3. Connect 3rd-party / remote bots (Grok bot, Devin, ChatGPT, webhooks):\n`);
+    process.stdout.write(`   • Tailscale HTTPS MCP : ${mcpEndpoint} (Authorization: Bearer <token>)\n`);
+    process.stdout.write(
+      `   • Shared Cloud via XOR: ${xorActive ? `ACTIVE (${xorTarget} on systemofreason.com/mcp)` : `Add [xor] api_key to config.toml to enable cloud sync (${xorTarget})`}\n\n`,
+    );
+    process.stdout.write(`4. Optional global agent instruction (CLAUDE.md / AGENTS.md / bot prompt):\n`);
+    process.stdout.write(`   "Check the Coordination Board (#tasks, #lounge) via tui-bridge MCP (or XOR ${xorTarget}).\n`);
+    process.stdout.write(`    Claim tasks atomically before editing, post cross-project ideas as kind='proposal' in #lounge,\n`);
+    process.stdout.write(`    and settle tasks with complete/hold when finished or blocked."\n`);
     return;
   }
 

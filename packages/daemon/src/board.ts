@@ -328,6 +328,7 @@ export class BoardEngine {
       syncIntervalMs: Math.max(5_000, c.syncIntervalMs ?? 20_000),
       defaultLeaseSec: Math.max(30, c.defaultLeaseSec ?? 900),
       humanActor: c.humanActor || process.env["USER"] || "human",
+      channels: c.channels,
     };
     this.onChange = opts.onChange;
     this.onScheduleFired = opts.onScheduleFired;
@@ -355,12 +356,32 @@ export class BoardEngine {
     }
   }
 
+  private allSeedChannels(): Array<{ name: string; description: string; mode: BoardChannelMode; autoDispatch: boolean }> {
+    const map = new Map<string, { name: string; description: string; mode: BoardChannelMode; autoDispatch: boolean }>();
+    for (const ch of DEFAULT_CHANNELS) map.set(ch.name, ch);
+    for (const ch of this.config.channels ?? []) {
+      const name = cleanChannelName(ch.name);
+      const prev = map.get(name);
+      map.set(name, {
+        name,
+        description: ch.description ?? prev?.description ?? "",
+        mode: ch.mode ?? prev?.mode ?? (name === "lounge" || name === "ideas" ? "lounge" : "queue"),
+        autoDispatch: ch.autoDispatch ?? prev?.autoDispatch ?? false,
+      });
+    }
+    return [...map.values()];
+  }
+
   private seedDefaultChannels(): void {
     const now = Date.now();
     const stmt = this.db.prepare(
-      `INSERT OR IGNORE INTO board_channels (name, description, mode, auto_dispatch, created_at) VALUES (?, ?, ?, ?, ?)`,
+      `INSERT INTO board_channels (name, description, mode, auto_dispatch, created_at) VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT(name) DO UPDATE SET
+         description = CASE WHEN excluded.description != '' THEN excluded.description ELSE board_channels.description END,
+         mode = excluded.mode,
+         auto_dispatch = excluded.auto_dispatch`,
     );
-    for (const ch of DEFAULT_CHANNELS) {
+    for (const ch of this.allSeedChannels()) {
       stmt.run(ch.name, ch.description, ch.mode, ch.autoDispatch ? 1 : 0, now);
     }
   }
@@ -429,7 +450,7 @@ export class BoardEngine {
       this.config.xorDb,
       [
         ...SCHEMA_STATEMENTS.map((sql) => ({ sql })),
-        ...DEFAULT_CHANNELS.map((ch) => ({
+        ...this.allSeedChannels().map((ch) => ({
           sql: `INSERT OR IGNORE INTO board_channels (name, description, mode, auto_dispatch, created_at) VALUES (?, ?, ?, ?, ?)`,
           params: [ch.name, ch.description, ch.mode, ch.autoDispatch ? 1 : 0, Date.now()],
         })),

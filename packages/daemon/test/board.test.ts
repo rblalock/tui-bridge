@@ -46,18 +46,25 @@ describe("@tui-bridge/daemon Coordination Board", () => {
   it("enforces atomic task claim leases, lease expiry, DAG dependency unblocking, proposals, and schedules", async () => {
     const firedSchedules: string[] = [];
     const board = new BoardEngine({
-      config: { dbPath: ":memory:", backend: "sqlite", defaultLeaseSec: 60, humanActor: "alice" },
+      config: {
+        dbPath: ":memory:",
+        backend: "sqlite",
+        defaultLeaseSec: 60,
+        humanActor: "alice",
+        channels: [{ name: "dev/mobile", description: "iOS & Android work", mode: "queue", autoDispatch: true }],
+      },
       onScheduleFired: (sch) => firedSchedules.push(sch.id),
     });
     await board.start();
 
     try {
-      // Default channels seeded
+      // Default channels + custom configured [[board.channels]] seeded
       const channels = board.listChannels();
       assert.deepEqual(
         channels.map((c) => c.name),
-        ["tasks", "lounge", "ops", "general"],
+        ["tasks", "lounge", "ops", "general", "dev/mobile"],
       );
+      assert.equal(channels.find((c) => c.name === "dev/mobile")?.autoDispatch, true);
 
       // 1. Task + dependent downstream task (DAG)
       const t1 = board.createThread({

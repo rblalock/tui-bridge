@@ -104,7 +104,7 @@ export interface BridgeUiState {
   boardFilter: string;
   boardSelectedThreadId: string | null;
   boardThreadMessages: Record<string, BoardMessage[]>;
-  boardComposerMode: "reply" | "new_task" | "new_post" | null;
+  boardComposerMode: "reply" | "new_task" | "new_post" | "new_channel" | null;
   boardComposerText: string;
   boardDetailScroll: number;
   toast: string;
@@ -2019,6 +2019,37 @@ export function createBridgeView(
 
   const boardLoadedTimestamps = new Map<string, number>();
 
+  function getBoardFilterIds(snap: BridgeSnapshot): string[] {
+    const channels = (snap.board?.channels ?? []).map((c) => c.name);
+    return ["all", "proposals", "held", "ready", ...channels];
+  }
+
+  function stepBoardFilter(snap: BridgeSnapshot, delta: number): boolean {
+    const ids = getBoardFilterIds(snap);
+    if (ids.length === 0) return false;
+    const curIdx = Math.max(0, ids.indexOf(state.boardFilter));
+    const nextId = ids[(curIdx + delta + ids.length) % ids.length]!;
+    state.boardFilter = nextId;
+    state.boardDetailScroll = 0;
+    const list = getFilteredBoardThreads(snap);
+    state.boardSelectedThreadId = list[0]?.id ?? null;
+    if (list[0]) hydrateBoardThread(list[0].id, list[0].updatedAt, true);
+    setToast(`Board · ${["all", "proposals", "held", "ready"].includes(nextId) ? nextId.toUpperCase() : `#${nextId}`}`);
+    return true;
+  }
+
+  function stepBoardThread(snap: BridgeSnapshot, delta: number): boolean {
+    const list = getFilteredBoardThreads(snap);
+    if (list.length === 0) return false;
+    const curIdx = list.findIndex((t) => t.id === state.boardSelectedThreadId);
+    const start = curIdx < 0 ? 0 : curIdx;
+    const next = list[(start + delta + list.length) % list.length]!;
+    state.boardSelectedThreadId = next.id;
+    state.boardDetailScroll = 0;
+    hydrateBoardThread(next.id, next.updatedAt, true);
+    return true;
+  }
+
   function getFilteredBoardThreads(snap: BridgeSnapshot): BoardThread[] {
     const all = snap.board?.threads ?? [];
     const f = state.boardFilter;
@@ -2222,18 +2253,22 @@ export function createBridgeView(
       // Bottom quick action pills in Channels column
       if (maxY - 1 > y) {
         const btnY = maxY - 1;
-        const pill = " + Task [n] ";
-        const pw = widthOf(pill);
-        if (pw <= iw) {
-          text(frame, ix, btnY, pill, inkOn(pal.teal, pal.raised, { bold: true }));
-          clickRegions.push({
-            rect: { x: ix, y: btnY, columns: pw, rows: 1 },
-            onClick: () => {
-              state.boardComposerMode = "new_task";
-              state.boardComposerText = "";
-            },
-          });
-        }
+        let bx = ix;
+        const addChBtn = (pill: string, fg: number, onClick: () => void) => {
+          const pw = widthOf(pill);
+          if (bx + pw > ix + iw) return;
+          text(frame, bx, btnY, pill, inkOn(fg, pal.raised, { bold: true }));
+          clickRegions.push({ rect: { x: bx, y: btnY, columns: pw, rows: 1 }, onClick });
+          bx += pw + 1;
+        };
+        addChBtn(" +Task ", pal.teal, () => {
+          state.boardComposerMode = "new_task";
+          state.boardComposerText = "";
+        });
+        addChBtn(" +Chan ", pal.blue, () => {
+          state.boardComposerMode = "new_channel";
+          state.boardComposerText = "";
+        });
       }
     }
 
@@ -2458,9 +2493,11 @@ export function createBridgeView(
           const promptLabel =
             state.boardComposerMode === "reply"
               ? `Reply to ${selected?.id ?? "thread"} (Enter send · Esc cancel)`
-              : state.boardComposerMode === "new_task"
-                ? `New task in #${targetChan} (Enter create · Esc cancel)`
-                : `New post in #${targetChan} (Enter post · Esc cancel)`;
+              : state.boardComposerMode === "new_channel"
+                ? `New channel name e.g. dev/api (Enter create · Esc cancel)`
+                : state.boardComposerMode === "new_task"
+                  ? `New task in #${targetChan} (Enter create · Esc cancel)`
+                  : `New post in #${targetChan} (Enter post · Esc cancel)`;
           writeOnPanel(frame, ix, cy, iw, promptLabel, pal.amber, pal.panel, { bold: true });
           const inputRect: Rect = { x: ix, y: cy + 1, columns: iw, rows: 1 };
           paint(frame, inputRect, inkOn(pal.white, pal.raised));
@@ -2545,7 +2582,7 @@ export function createBridgeView(
         : state.tab === "cmd"
           ? `${tabSpan}   v board/split/cards   / search   t theme   m host   r sync   ? help   q quit`
           : state.tab === "board"
-            ? `${tabSpan}   j/k select   r reply   a approve   n task   p post   x done   / search   q quit`
+            ? `${tabSpan}   [/] chan   j/k thread   PgUp/Dn scroll   r reply   a approve   n task   p post   c chan   x done   q quit`
             : paged
             ? `${tabSpan}   [/] or h/l scroll ${isHostPaged ? "hosts" : "lanes"}   / search   t theme   m host   r sync   ? help   q quit`
             : `${tabSpan}   / search   t theme   m host   r sync   ? help   q quit`;
@@ -2718,6 +2755,10 @@ export function createBridgeView(
               : "lounge";
         if (mode === "reply" && state.boardSelectedThreadId) {
           runBoardUiAction("reply", { threadId: state.boardSelectedThreadId, body: textVal }, state.boardSelectedThreadId);
+        } else if (mode === "new_channel") {
+          const clean = textVal.toLowerCase().replace(/^#+/, "").replace(/\s+/g, "-");
+          runBoardUiAction("ensure_channel", { channel: clean });
+          if (clean) state.boardFilter = clean;
         } else if (mode === "new_task") {
           runBoardUiAction("post", { channel: targetChan, title: textVal, body: textVal, kind: "task" });
         } else {
@@ -2884,28 +2925,24 @@ export function createBridgeView(
           return false;
         case "j":
           if (currentTabSpec().kind === "board") {
-            const list = getFilteredBoardThreads(snap);
-            if (list.length > 0) {
-              const curIdx = list.findIndex((t) => t.id === state.boardSelectedThreadId);
-              const next = list[(curIdx + 1) % list.length]!;
-              state.boardSelectedThreadId = next.id;
-              state.boardDetailScroll = 0;
-              hydrateBoardThread(next.id, next.updatedAt, true);
-              return true;
-            }
+            return stepBoardThread(snap, 1);
           }
           return false;
         case "k":
           if (currentTabSpec().kind === "board") {
-            const list = getFilteredBoardThreads(snap);
-            if (list.length > 0) {
-              const curIdx = list.findIndex((t) => t.id === state.boardSelectedThreadId);
-              const prev = list[(curIdx - 1 + list.length) % list.length]!;
-              state.boardSelectedThreadId = prev.id;
-              state.boardDetailScroll = 0;
-              hydrateBoardThread(prev.id, prev.updatedAt, true);
-              return true;
-            }
+            return stepBoardThread(snap, -1);
+          }
+          return false;
+        case "J":
+          if (currentTabSpec().kind === "board") {
+            state.boardDetailScroll += 5;
+            return true;
+          }
+          return false;
+        case "K":
+          if (currentTabSpec().kind === "board") {
+            state.boardDetailScroll = Math.max(0, state.boardDetailScroll - 5);
+            return true;
           }
           return false;
         case "m":
@@ -2927,6 +2964,9 @@ export function createBridgeView(
         case "b":
           return state.tab === "cmd" ? actions.setCmdMode("lanes") : false;
         case "h":
+          if (currentTabSpec().kind === "board") {
+            return stepBoardFilter(snap, -1);
+          }
           if (currentTabSpec().kind !== "cmd" && currentTabSpec().kind !== "plugins") {
             actions.selectWorkLane(Math.max(0, state.activeWorkLaneIndex - 1));
             return true;
@@ -2934,6 +2974,9 @@ export function createBridgeView(
           return false;
         case "l":
           if (state.tab === "cmd") return actions.setCmdMode("lanes");
+          if (currentTabSpec().kind === "board") {
+            return stepBoardFilter(snap, 1);
+          }
           if (currentTabSpec().kind !== "plugins") {
             actions.selectWorkLane(state.activeWorkLaneIndex + 1);
             return true;
@@ -2946,6 +2989,11 @@ export function createBridgeView(
           }
           return state.tab === "cmd" ? actions.setCmdMode("split") : false;
         case "c":
+          if (currentTabSpec().kind === "board") {
+            state.boardComposerMode = "new_channel";
+            state.boardComposerText = "";
+            return true;
+          }
           return state.tab === "cmd" ? actions.setCmdMode("cards") : false;
         case "u":
           if (state.tab === "cmd") {
@@ -3007,12 +3055,18 @@ export function createBridgeView(
           }
           return false;
         case "[":
+          if (currentTabSpec().kind === "board") {
+            return stepBoardFilter(snap, -1);
+          }
           if (currentTabSpec().kind !== "cmd" && currentTabSpec().kind !== "plugins") {
             actions.selectWorkLane(Math.max(0, state.activeWorkLaneIndex - 1));
             return true;
           }
           return false;
         case "]":
+          if (currentTabSpec().kind === "board") {
+            return stepBoardFilter(snap, 1);
+          }
           if (currentTabSpec().kind !== "cmd" && currentTabSpec().kind !== "plugins") {
             actions.selectWorkLane(state.activeWorkLaneIndex + 1);
             return true;
@@ -3051,7 +3105,22 @@ export function createBridgeView(
       }
     }
 
-    if (currentTabSpec().kind !== "cmd" && currentTabSpec().kind !== "plugins") {
+    if (currentTabSpec().kind === "board") {
+      if (key.name === "down") return stepBoardThread(snap, 1);
+      if (key.name === "up") return stepBoardThread(snap, -1);
+      if (key.name === "left") return stepBoardFilter(snap, -1);
+      if (key.name === "right") return stepBoardFilter(snap, 1);
+      if (key.name === "pagedown") {
+        state.boardDetailScroll += 6;
+        return true;
+      }
+      if (key.name === "pageup") {
+        state.boardDetailScroll = Math.max(0, state.boardDetailScroll - 6);
+        return true;
+      }
+    }
+
+    if (currentTabSpec().kind !== "cmd" && currentTabSpec().kind !== "plugins" && currentTabSpec().kind !== "board") {
       if (key.name === "left" || key.name === "pageup") {
         actions.selectWorkLane(Math.max(0, state.activeWorkLaneIndex - 1));
         return true;

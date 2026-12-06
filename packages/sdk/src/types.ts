@@ -539,6 +539,13 @@ export interface BoardSnapshot {
   pendingSchedules: BoardSchedule[];
 }
 
+export interface BoardChannelConfig {
+  name: string;
+  description?: string;
+  mode?: BoardChannelMode;
+  autoDispatch?: boolean;
+}
+
 export interface BoardConfig {
   enabled: boolean;
   backend: BoardBackendKind;
@@ -550,6 +557,7 @@ export interface BoardConfig {
   syncIntervalMs: number;
   defaultLeaseSec: number;
   humanActor: string;
+  channels?: BoardChannelConfig[];
 }
 
 export type TabLayoutMode = "auto" | "columns" | "grid" | "rows";

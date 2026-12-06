@@ -5,6 +5,8 @@ import { join } from "node:path";
 import { parseToml, type TomlValue } from "./toml.ts";
 import type {
   BoardBackendKind,
+  BoardChannelConfig,
+  BoardChannelMode,
   BridgeConfig,
   CustomThemeConfig,
   PluginPlacementConfig,
@@ -300,6 +302,24 @@ export function loadConfig(explicitPath?: string): BridgeConfig {
     "https://systemofreason.com",
   ).trim();
 
+  const rawBoardChannels = Array.isArray(boardSection["channels"]) ? boardSection["channels"] : [];
+  const boardChannels: BoardChannelConfig[] = [];
+  for (const entry of rawBoardChannels) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+    const rec = entry as Record<string, unknown>;
+    const name = asString(rec["name"]).trim().toLowerCase().replace(/^#+/, "");
+    if (!name) continue;
+    const rawMode = asString(rec["mode"]).toLowerCase();
+    const mode: BoardChannelMode | undefined =
+      rawMode === "queue" || rawMode === "lounge" || rawMode === "log" ? rawMode : undefined;
+    boardChannels.push({
+      name,
+      description: asString(rec["description"]).trim() || undefined,
+      mode,
+      autoDispatch: rec["auto_dispatch"] === true || rec["autoDispatch"] === true,
+    });
+  }
+
   return {
     machineName,
     role,
@@ -364,6 +384,7 @@ export function loadConfig(explicitPath?: string): BridgeConfig {
         boardSection["human_actor"] ?? boardSection["humanActor"] ?? process.env["USER"],
         "human",
       ).trim(),
+      channels: boardChannels.length > 0 ? boardChannels : undefined,
     },
   };
 }

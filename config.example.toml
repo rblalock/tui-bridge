@@ -142,3 +142,10 @@ limit = 14
 # sync_interval_ms = 20000         # Idle XOR delta-sync interval (adaptive 4s active -> 30s idle)
 # default_lease_sec = 900          # Default atomic task claim lease TTL (15m)
 # human_actor = ""                 # Display/mention handle (defaults to $USER)
+#
+# Optional pre-seeded channels (any channel also auto-creates on first post):
+# [[board.channels]]
+# name = "dev/api"
+# description = "Backend API engineering queue"
+# mode = "queue"                   # queue | lounge | log
+# auto_dispatch = false            # Set true to let scheduled follow-ups nudge Rex targets directly
