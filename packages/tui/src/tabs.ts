@@ -522,7 +522,7 @@ export function computeUnifiedTabLayout(
     };
   }
 
-  // Multi-host section grids (e.g. DESK across arch1 + mbp-2024-rb + mini):
+  // Multi-host section grids (e.g. DESK across hub + laptop + mini):
   // Organize into crisp vertical host lanes (1 column per machine) instead of scrambling
   // hosts across round-robin grid cells!
   const allSections = widgets.every((w) => w.kind === "section");

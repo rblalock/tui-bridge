@@ -153,6 +153,15 @@ interface HostMeter {
   history?: number[];             // Optional sparkline values (0..1)
 }
 
+interface HostRowDetail {
+  title: string;
+  subtitle?: string;
+  body: string;                   // Word-wrapped scrollable modal body
+  meta?: Array<{ label: string; value: string }>;
+  copyText?: string;              // Copied via `[c]` in modal
+  url?: string;                   // Opened via `[o]` in modal
+}
+
 interface HostRow {
   id: string;
   primary: string;
@@ -161,16 +170,28 @@ interface HostRow {
   tone?: WorkItemTone;
   hiddenByDefault?: boolean;
   actions?: PluginActionRef[];
+  detail?: HostRowDetail;         // Click opens scrollable Detail Inspector modal
+}
+
+interface PixelCanvas {
+  width: number;
+  height: number;
+  pixels?: readonly (number | string)[];  // Row-major RGB24 ints or hex strings
+  rgbaBase64?: string;                    // Compact RGBA32 base64 buffer
+  caption?: string;
+  legend?: string;
+  radarOverlay?: { rings?: number; windDeg?: number; windMph?: number; label?: string; sweepAngleDeg?: number };
 }
 
 interface HostSection {
   id: string;
   pluginId: string;
-  host: string;                   // ctx.host
+  host: string;                   // ctx.host (or "" for account-scoped widgets)
   title: string;                  // e.g. "GPU" or "KUBERNETES"
   subtitle?: string;
   priority: number;               // System=10, Network=20, Docker=30, custom=40+
-  meters?: HostMeter[];
+  meters?: HostMeter[];           // Supports history, historyMin/Max, nowIndex, curveRows, hideBar, axisLabels
+  canvas?: PixelCanvas;           // Renders half-block pixel graphics onto PixelSurface
   keyValues?: Array<{
     label: string;
     value: string;
@@ -183,7 +204,7 @@ interface HostSection {
   error?: string;
 }
 
-// CustomWidget has the same meters / keyValues / rows structure plus optional emptyHint
+// CustomWidget has the same meters / canvas / keyValues / rows structure plus optional `defaultTab` and `emptyHint`
 ```
 
 ### 4. `attention` (`AttentionItem`)

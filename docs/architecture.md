@@ -83,15 +83,16 @@ Every frame in `packages/tui/src/app.ts` executes in **two clean passes**, drive
      - `AgentInspectorPrimitive` (modal + inline Reply composer)
      - `WorkLanePrimitive` (Todoist checkboxes, GitHub PR velocity/CI, Calendar, custom work plugins)
      - `UsagePanelPrimitive` (24H/7D/30D/90D morphing curves & quotas)
-     - `DeskSectionPrimitive` (meters, sparklines, key-values, clickable rows like Rex ports)
+     - `DeskSectionPrimitive` (meters, area curves with `axisLabels` & `nowIndex`, `PixelCanvas` half-block graphics/radar, key-values, clickable rows & `HostRow.detail` modal inspector)
      - `CommandPalettePrimitive` (global `/` fuzzy search across agents, work, tabs, hosts, themes)
 
 ### Responsive Breakpoints (`layout.ts`) & Custom Tabs (`tabs.ts`)
 - **4 Tiers:** `compact` (`<80` cols) → 1 col · `standard` (`80–129`) → 2 cols · `wide` (`130–199`) → 3 cols · `ultrawide` (`200+`) → 4+ cols.
 - **Tab Resolution (`resolveTabs` & `collectTabWidgets` in `tabs.ts`):**
   - Default tabs: `CMD`, `WORK`, `DESK`, `PLUGINS`.
+  - Multi-host `DESK` groups host sections into scrollable **vertical host lanes** (1 column per machine in canonical order, with content-aware card heights and `[/]` / `h`/`l` / trackpad / footer `◀ ▶` horizontal scrolling).
   - Optional `[[tabs]]` in `config.toml` can add custom pages, override/hide defaults, or replace the tab bar (`replace_default_tabs = true`).
-  - Per-plugin `tab = "<id>"`, `priority`, and `hidden` overrides inside `[<plugin-id>]` (or `[plugins.placement.<id>]`) move/reorder widgets across any tab and auto-create undeclared custom tabs.
+  - Per-plugin `tab = "<id>"`, `priority`, and `hidden` overrides inside `[<plugin-id>]` (or `[plugins.placement.<id>]`) move/reorder widgets across any tab and auto-create undeclared custom tabs. `CustomWidget.defaultTab` (e.g. `weather`, `xor`) also auto-creates tabs on connected spokes without duplicating config.
 
 ---
 

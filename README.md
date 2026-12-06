@@ -203,6 +203,8 @@ Every plugin implements `detect()` and silently skips itself if a tool or creden
 | `desk-network` | Desk | `machine` | Wi-Fi/LAN link, signal, throughput &amp; `tailscale status --json` |
 | `desk-rex` | Desk | `machine` | [Superlogical Rex](./docs/rex.md) server status, connected clients &amp; clickable listening dev ports (`terminal.ports`) |
 | `desk-docker` | Desk | `machine` | Local Docker daemon (running containers first, exited collapsed) |
+| `weather` | Custom (`WEATHER` tab) | `account` | Free local weather, wind, 24h temp curve, NOAA tides, marine swell &amp; live RainViewer pixel radar (`[weather] spot = "..."`, zero API keys) |
+| `xor` | Custom (`XOR` tab) | `account` | [System of Reason](https://systemofreason.com/docs) running dashboard: account balance, SQLite/KV memories, recent files, pages &amp; automations (`XOR_KEY` or `[xor] api_key`) |
 
 ## Build or Install Plugins in 60 Seconds
 
