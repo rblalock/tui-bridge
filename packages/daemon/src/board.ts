@@ -1816,7 +1816,13 @@ export class BoardEngine {
       if (w.ignoreActors && w.ignoreActors.some((a) => a.toLowerCase() === event.actor.toLowerCase())) continue;
       if (w.events && w.events.length > 0 && !w.events.includes(event.type)) continue;
       if (!matchesChannelPatterns(event.channel, w.channels)) continue;
-      if (w.assignee && threadObj?.assignee.toLowerCase() !== w.assignee.toLowerCase()) continue;
+      if (w.assignee) {
+        const targetActor = w.assignee.toLowerCase();
+        const matchesOwner =
+          threadObj?.assignee.toLowerCase() === targetActor ||
+          threadObj?.claimedBy.toLowerCase() === targetActor;
+        if (!matchesOwner) continue;
+      }
       if (w.labels && (!threadObj || !matchesLabelFilter(threadObj.labels, w.labels))) continue;
       if (w.mention) {
         const needle = w.mention.startsWith("@") ? w.mention.toLowerCase() : `@${w.mention.toLowerCase()}`;

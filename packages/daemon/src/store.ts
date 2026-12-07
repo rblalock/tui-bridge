@@ -998,14 +998,31 @@ export class BridgeStore {
         }
       } else if (watcher.targetKind === "webhook") {
         if (/^https?:\/\//i.test(watcher.target)) {
+          if (watcher.signing === "standard-webhooks" && !watcher.authToken) {
+            this.pushEvent(
+              this.hostname,
+              "high",
+              "board.watcher.skipped",
+              `Watcher "${watcher.name}" skipped (missing signing secret)`,
+              `Set auth_token_env in ~/.config/tui-bridge/env and restart the daemon`,
+            );
+            continue;
+          }
           const rawBody = JSON.stringify({
             watcher: watcher.name,
             event_type: ev.type,
             cursor: ev.cursor,
             thread_id: ev.threadId,
             channel: ev.channel,
+            kind: thread?.kind ?? "",
+            status: thread?.status ?? "",
             title,
             actor: ev.actor,
+            author: thread?.author ?? ev.actor,
+            assignee: thread?.assignee ?? "",
+            claimed_by: thread?.claimedBy ?? "",
+            claimedBy: thread?.claimedBy ?? "",
+            body: thread?.latestMessage?.body ?? preview,
             product: thread?.labels["product"] ?? "",
             labels: thread?.labels ?? {},
             prompt: text,
@@ -1034,7 +1051,27 @@ export class BridgeStore {
             headers,
             body: rawBody,
             signal: AbortSignal.timeout(8000),
-          }).catch(() => {});
+          })
+            .then((resp) => {
+              if (!resp.ok) {
+                this.pushEvent(
+                  this.hostname,
+                  "high",
+                  "board.watcher.error",
+                  `Watcher "${watcher.name}" webhook HTTP ${resp.status}`,
+                  watcher.target,
+                );
+              }
+            })
+            .catch((err) => {
+              this.pushEvent(
+                this.hostname,
+                "high",
+                "board.watcher.error",
+                `Watcher "${watcher.name}" webhook failed`,
+                err instanceof Error ? err.message : String(err),
+              );
+            });
         }
       } else if (watcher.targetKind === "attention") {
         const id = `board-watcher:${watcher.name}:${ev.threadId || ev.cursor}`;
