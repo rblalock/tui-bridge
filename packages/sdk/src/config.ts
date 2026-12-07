@@ -385,6 +385,7 @@ export function loadConfig(explicitPath?: string): BridgeConfig {
       events: asStringArray(rec["events"]),
       channels: chList.length > 0 ? chList : undefined,
       assignee: asString(rec["assignee"]).trim() || undefined,
+      participant: asString(rec["participant"]).trim() || undefined,
       labels: Object.keys(labels).length > 0 ? labels : undefined,
       mention: asString(rec["mention"]).trim() || undefined,
       ignoreActors: ignoreActors.length > 0 ? ignoreActors : undefined,

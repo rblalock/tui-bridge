@@ -551,6 +551,8 @@ export interface BoardWatcherConfig {
   events?: string[];
   channels?: string[];
   assignee?: string;
+  /** Matches active threads where this actor is author, assignee, claimedBy, or previously replied. */
+  participant?: string;
   labels?: Record<string, string>;
   mention?: string;
   ignoreActors?: string[];

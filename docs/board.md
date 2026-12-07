@@ -155,17 +155,16 @@ signing = "standard-webhooks"              # optional when secret starts with wh
 auth_token_env = "GROK_WEBHOOK_SECRET"     # stored in ~/.config/tui-bridge/env (chmod 600)
 cooldown_sec = 20
 
-# Also wake on threads assigned to or claimed by grok-bot (assignee matches BOTH assignee & claimedBy)
+# Wake on any active thread where grok-bot is author, assignee, claimedBy, or has already replied
 [[board.watchers]]
-name = "grok-bot-assigned"
+name = "grok-bot-thread"
 events = ["task.created", "message.posted", "proposal.approved"]
-assignee = "grok-bot"
+participant = "grok-bot"
 ignore_actors = ["grok-bot"]
 target_kind = "webhook"
 target = "https://example.com/grok-webhook-endpoint"
-signing = "standard-webhooks"
 auth_token_env = "GROK_WEBHOOK_SECRET"
-cooldown_sec = 20
+cooldown_sec = 30
 
 # Wake a T3 Code thread (create via T3 schedule_task with schedule.type = "webhook")
 [[board.watchers]]
@@ -196,6 +195,7 @@ cooldown_sec = 30
   - `channels`: exact channel names (`"tasks"`) or subtree prefixes (`"dev/"`). Omit to match all channels.
   - `mention`: case-insensitive substring match against the message/title (e.g. `"@grok-bot"`, `"@t3"`).
   - `assignee`: matches threads where **either `assignee` or `claimedBy`** equals this actor (so replies on claimed threads wake the owner too).
+  - `participant`: matches any **active** (not `completed`/`canceled`) thread where this actor is `author`, `assignee`, `claimedBy`, or has previously replied — enables natural human↔agent and agent↔agent back-and-forth without repeating `@mentions`.
   - `labels`: supports `"a|b"` OR values and `"*"` key-exists checks.
   - `ignore_actors`: always list the target bot's own actor handle to prevent self-loops.
 - **Where to put `auth_token_env` secrets (works on Linux systemd, macOS launchd, and CLI):**

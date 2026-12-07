@@ -1803,7 +1803,8 @@ export class BoardEngine {
     const watchers = this.config.watchers ?? [];
     if (watchers.length === 0) return [];
     const now = Date.now();
-    const threadObj = event.threadId ? this.getThread(event.threadId)?.thread ?? null : null;
+    const fullThread = event.threadId ? this.getThread(event.threadId) : null;
+    const threadObj = fullThread?.thread ?? null;
     const msgPreview =
       typeof event.payload["preview"] === "string"
         ? event.payload["preview"]
@@ -1822,6 +1823,16 @@ export class BoardEngine {
           threadObj?.assignee.toLowerCase() === targetActor ||
           threadObj?.claimedBy.toLowerCase() === targetActor;
         if (!matchesOwner) continue;
+      }
+      if (w.participant) {
+        if (!threadObj || threadObj.status === "completed" || threadObj.status === "canceled") continue;
+        const targetActor = w.participant.toLowerCase();
+        const participated =
+          threadObj.author.toLowerCase() === targetActor ||
+          threadObj.assignee.toLowerCase() === targetActor ||
+          threadObj.claimedBy.toLowerCase() === targetActor ||
+          Boolean(fullThread?.messages.some((m) => m.author.toLowerCase() === targetActor));
+        if (!participated) continue;
       }
       if (w.labels && (!threadObj || !matchesLabelFilter(threadObj.labels, w.labels))) continue;
       if (w.mention) {

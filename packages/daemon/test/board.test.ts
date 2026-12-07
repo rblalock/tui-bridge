@@ -734,4 +734,51 @@ describe("@tui-bridge/daemon Coordination Board", () => {
     const h3 = signStandardWebhook(secret, body + " ", "msg_123", 1700000000);
     assert.notEqual(h1["webhook-signature"], h3["webhook-signature"]);
   });
+
+  it("wakes thread participants on follow-up replies (human or agent-to-agent) and stops once settled", async () => {
+    const board = new BoardEngine({
+      config: {
+        dbPath: ":memory:",
+        backend: "sqlite",
+        watchers: [
+          {
+            name: "grok-thread",
+            events: ["message.posted", "task.created"],
+            participant: "grok-bot",
+            ignoreActors: ["grok-bot"],
+            targetKind: "attention",
+            target: "cmd",
+            cooldownSec: 5,
+          },
+        ],
+      },
+    });
+    await board.start();
+    try {
+      // Unclaimed discussion created by human — grok-bot hasn't participated yet
+      const disc = board.createThread({
+        channel: "ops",
+        kind: "discussion",
+        title: "Verify webhook",
+        body: "Initial check",
+        author: "alice",
+      });
+      assert.equal(board.matchWatchers(disc.event).length, 0);
+
+      // grok-bot replies once (self-loop ignored)
+      const botReply = board.reply(disc.thread.id, { author: "grok-bot", body: "Received!" });
+      assert.equal(board.matchWatchers(botReply.event!).length, 0);
+
+      // Another agent (or human) replies without @mention -> wakes grok-bot because it participated!
+      const agentFollowUp = board.reply(disc.thread.id, { author: "t3", body: "Looks good, close when ready" });
+      assert.equal(board.matchWatchers(agentFollowUp.event!).length, 1);
+
+      // Once settled as completed, participant watcher stops firing
+      board.settleTask(disc.thread.id, { action: "complete", actor: "alice", summary: "Closed" });
+      const afterClose = board.reply(disc.thread.id, { author: "alice", body: "Trailing note" });
+      assert.equal(board.matchWatchers(afterClose.event!).length, 0);
+    } finally {
+      board.stop();
+    }
+  });
 });
