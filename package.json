@@ -1,6 +1,6 @@
 {
   "name": "tui-bridge",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "description": "Portable, pluggable, multi-machine AI Agent & Work Command Center TUI with Tailscale sync and MCP",
   "type": "module",

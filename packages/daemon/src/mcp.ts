@@ -1208,7 +1208,7 @@ export class BridgeMcpServer {
           serverInfo: {
             name: "tui-bridge",
             title: "TUI Bridge Command Center",
-            version: "0.1.0",
+            version: "0.2.0",
           },
           instructions:
             "Query live AI agents, multi-machine host health, work lanes (Calendar/Todoist/GitHub), custom tabs/themes, and AI usage/quotas across your Tailscale fleet. Start with attention_queue or subscribe via subscriptions/listen.",
