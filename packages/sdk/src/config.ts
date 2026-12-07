@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { homedir, hostname, tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { parseToml, type TomlValue } from "./toml.ts";
 import type {
   BoardBackendKind,
@@ -73,10 +73,39 @@ function readTomlFile(path: string): Record<string, unknown> {
   }
 }
 
+function readEnvFile(path: string): Record<string, string> {
+  if (!existsSync(path)) return {};
+  const out: Record<string, string> = {};
+  try {
+    const raw = readFileSync(path, "utf8");
+    for (const rawLine of raw.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line || line.startsWith("#")) continue;
+      const cleaned = line.startsWith("export ") ? line.slice(7).trim() : line;
+      const eq = cleaned.indexOf("=");
+      if (eq <= 0) continue;
+      const key = cleaned.slice(0, eq).trim();
+      let val = cleaned.slice(eq + 1).trim();
+      if (
+        (val.startsWith('"') && val.endsWith('"') && val.length >= 2) ||
+        (val.startsWith("'") && val.endsWith("'") && val.length >= 2)
+      ) {
+        val = val.slice(1, -1);
+      }
+      if (key) out[key] = val;
+    }
+  } catch {
+    // ignore unreadable env file
+  }
+  return out;
+}
+
 export function loadConfig(explicitPath?: string): BridgeConfig {
   const cfgDir = configDir();
   const primaryPath = explicitPath || process.env["TUI_BRIDGE_CONFIG"] || join(cfgDir, "config.toml");
   const primary = readTomlFile(primaryPath);
+  const envFile = readEnvFile(join(dirname(primaryPath), "env"));
+  const readEnv = (key: string): string => (process.env[key] ?? envFile[key] ?? "").trim();
 
   const daemon = asRecord(primary["daemon"]);
   const mcp = asRecord(primary["mcp"]);
@@ -345,7 +374,7 @@ export function loadConfig(explicitPath?: string): BridgeConfig {
     const authTokenEnv = asString(rec["auth_token_env"] ?? rec["authTokenEnv"]).trim();
     const authToken =
       asString(rec["auth_token"] ?? rec["authToken"]).trim() ||
-      (authTokenEnv ? process.env[authTokenEnv]?.trim() || "" : "");
+      (authTokenEnv ? readEnv(authTokenEnv) : "");
     const rawSigning = asString(rec["signing"]).trim().toLowerCase();
     const signing: BoardWatcherConfig["signing"] =
       rawSigning === "standard-webhooks" || rawSigning === "standard_webhooks" || rawSigning === "standardwebhooks"

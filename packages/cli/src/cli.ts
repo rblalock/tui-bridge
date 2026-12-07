@@ -983,6 +983,7 @@ After=network-online.target
 Type=simple
 WorkingDirectory=${repoRoot}
 Environment=PATH=${pathEnv}
+EnvironmentFile=-%h/.config/tui-bridge/env
 ExecStart=${nodeBin} ${cliEntry} daemon
 Restart=always
 RestartSec=3

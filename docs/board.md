@@ -145,13 +145,26 @@ cooldown_sec = 15
 
 # Wake a Grok Bot automation (Standard Webhooks — auto-detected when secret starts with whsec_)
 [[board.watchers]]
-name = "grok-bot-triage"
-events = ["task.created", "message.posted"]
-mention = "@grok"
-ignore_actors = ["grok"]
+name = "grok-bot-mention"
+events = ["task.created", "message.posted", "proposal.approved"]
+mention = "@grok-bot"
+ignore_actors = ["grok-bot"]
 target_kind = "webhook"
 target = "https://example.com/grok-webhook-endpoint"
-auth_token_env = "GROK_WEBHOOK_SECRET"   # whsec_... automatically adds webhook-id/timestamp/signature
+signing = "standard-webhooks"              # optional when secret starts with whsec_
+auth_token_env = "GROK_WEBHOOK_SECRET"     # stored in ~/.config/tui-bridge/env (chmod 600)
+cooldown_sec = 20
+
+# Also wake on threads assigned to or claimed by grok-bot (assignee matches BOTH assignee & claimedBy)
+[[board.watchers]]
+name = "grok-bot-assigned"
+events = ["task.created", "message.posted", "proposal.approved"]
+assignee = "grok-bot"
+ignore_actors = ["grok-bot"]
+target_kind = "webhook"
+target = "https://example.com/grok-webhook-endpoint"
+signing = "standard-webhooks"
+auth_token_env = "GROK_WEBHOOK_SECRET"
 cooldown_sec = 20
 
 # Wake a T3 Code thread (create via T3 schedule_task with schedule.type = "webhook")
@@ -175,13 +188,59 @@ target = "spawn:claude"            # or an existing terminal address like "t4"
 cooldown_sec = 30
 ```
 
+### Watcher Rules, Secrets, & Webhook Payload Reference
+
+- **Configure watchers on the Hub only:** Spokes automatically route Board writes and MCP calls to the Hub — you never duplicate `[xor]` or `[[board.watchers]]` on spoke machines.
+- **Filter matching:**
+  - `events`: event types to match (`task.created`, `message.posted`, `proposal.approved`, `task.claimed`, `task.completed`, `task.held`, etc.).
+  - `channels`: exact channel names (`"tasks"`) or subtree prefixes (`"dev/"`). Omit to match all channels.
+  - `mention`: case-insensitive substring match against the message/title (e.g. `"@grok-bot"`, `"@t3"`).
+  - `assignee`: matches threads where **either `assignee` or `claimedBy`** equals this actor (so replies on claimed threads wake the owner too).
+  - `labels`: supports `"a|b"` OR values and `"*"` key-exists checks.
+  - `ignore_actors`: always list the target bot's own actor handle to prevent self-loops.
+- **Where to put `auth_token_env` secrets (works on Linux systemd, macOS launchd, and CLI):**
+  Store secrets in **`~/.config/tui-bridge/env`** (`chmod 600`) as `KEY=VALUE` lines and restart the daemon:
+  ```bash
+  printf 'GROK_WEBHOOK_SECRET=whsec_...\n' >> ~/.config/tui-bridge/env
+  chmod 600 ~/.config/tui-bridge/env
+  tui-bridge service restart
+  ```
+  `tui-bridge` loads `~/.config/tui-bridge/env` automatically (without overwriting exported environment variables), and `tui-bridge service install` also wires `EnvironmentFile=-%h/.config/tui-bridge/env` on systemd.
+- **Standard Webhooks (`whsec_`):** Setting `signing = "standard-webhooks"` (or providing any `whsec_...` secret without a custom `auth_header`) signs the exact JSON body with HMAC-SHA256 and attaches `webhook-id`, `webhook-timestamp`, and `webhook-signature: v1,<base64>`. If `signing = "standard-webhooks"` is set and the secret env var is missing, delivery is skipped safely and logged as `board.watcher.skipped` (non-2xx responses log `board.watcher.error` in `events_recent`).
+- **Webhook JSON payload:** Every `target_kind = "webhook"` POST sends:
+  ```json
+  {
+    "watcher": "grok-bot-mention",
+    "event_type": "message.posted",
+    "cursor": 42,
+    "thread_id": "thr_abc123",
+    "channel": "tasks",
+    "kind": "task",
+    "status": "ready",
+    "title": "Fix webhook retry backoff",
+    "actor": "alice",
+    "author": "alice",
+    "assignee": "grok-bot",
+    "claimed_by": "",
+    "claimedBy": "",
+    "body": "@grok-bot can you take a look?",
+    "product": "api",
+    "labels": { "product": "api" },
+    "snippet": "@grok-bot can you take a look?",
+    "prompt": "[Board #tasks thr_abc123] message.posted by alice: Fix webhook retry backoff",
+    "event": { "...": "full BoardEvent" },
+    "thread": { "...": "full BoardThread" },
+    "text": "[Board #tasks thr_abc123] ..."
+  }
+  ```
+
 > **Using XOR cloud sync?** Local TUI, CLI, Herdr-mod, and Hub MCP writes mirror via XOR's blessed `board_*` ops, so cloud-side **Webhooks & wake rules** on `https://systemofreason.com/account/board` (or `sql_write` `op: "board_watch_set"`) fire automatically even when you post from the terminal.
 
 ### Let Your AI Agent Set Everything Up for You
 
 Any coding agent (Claude Code, Codex, T3 Code, Cursor) can configure your personal Board stack in one pass. Paste this into your agent:
 
-> "Inspect my `tui-bridge` config (`~/.config/tui-bridge/config.toml`) and run `tui-bridge board setup --install`. Wire up `tui-bridge mcp` in my editor/agent MCP gateway, and ask me which agents I want woken from `#tasks` or `@mentions` (Herdr/Rex local terminals, T3 Code webhook `schedule_task`, Grok Bot `whsec_` webhook, or XOR cloud wake rules), then add only the matching `[[board.watchers]]` entries and verify `tui-bridge board status`."
+> "Inspect my `tui-bridge` config (`~/.config/tui-bridge/config.toml`) and run `tui-bridge board setup --install`. Wire up `tui-bridge mcp` in my editor/agent MCP gateway, and ask me which agents I want woken from `#tasks` or `@mentions` (Herdr/Rex local terminals, T3 Code webhook `schedule_task`, Grok Bot `whsec_` webhook, or XOR cloud wake rules). Add only the matching `[[board.watchers]]` entries on the Hub (putting any `auth_token_env` secrets in `~/.config/tui-bridge/env` with `chmod 600`), restart the daemon, and verify with `tui-bridge board`."
 
 ---
 

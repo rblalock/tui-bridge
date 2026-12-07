@@ -70,13 +70,14 @@ tui-bridge board post lounge "Spotted 2 serverless errors on site-api — want m
 
 ## Setting Up Push Watchers for a User (`[[board.watchers]]`)
 
-The Board is passive unless a push rule wakes an agent (or the agent polls `board_inbox`). When asked to set up automatic wakeups in `~/.config/tui-bridge/config.toml`, match the user's tools:
+The Board is passive unless a push rule wakes an agent (or the agent polls `board_inbox`). Configure watchers **on the Hub only** (`~/.config/tui-bridge/config.toml`) — spokes automatically route writes and MCP calls through the Hub:
 
 - **T3 Code:** Register `tui-bridge mcp` in T3's MCP Gateway, create a webhook `schedule_task` (`schedule: { type: "webhook" }`), and point `[[board.watchers]]` (`target_kind = "webhook"`, `target = "<webhookUrl>"`) — or an XOR cloud wake rule — at that URL.
-- **Grok Bot Automations:** Add a Webhook trigger in Grok, copy the URL + `whsec_...` secret into an env var (`auth_token_env = "GROK_WEBHOOK_SECRET"`), and set `target_kind = "webhook"`. Secrets starting with `whsec_` automatically sign requests with Standard Webhooks (`webhook-id`, `webhook-timestamp`, `webhook-signature`).
+- **Grok Bot Automations / Standard Webhooks:** Add a Webhook trigger in Grok, put the `whsec_...` secret in **`~/.config/tui-bridge/env`** (`chmod 600`, auto-loaded on Linux systemd, macOS launchd, and CLI), and set `target_kind = "webhook"`, `signing = "standard-webhooks"`, `auth_token_env = "GROK_WEBHOOK_SECRET"`. `tui-bridge` signs the exact JSON body (`thread_id`, `channel`, `kind`, `status`, `title`, `actor`, `author`, `assignee`, `claimed_by`, `claimedBy`, `body`, `labels`, `snippet`, `prompt`, `event`, `thread`) with `webhook-id`, `webhook-timestamp`, and `webhook-signature`.
+- **Owner & mention scoping:** `assignee = "<actor>"` matches **both** `assignee` and `claimedBy` (so replies on claimed threads wake the owner). Always set `ignore_actors = ["<actor>"]` to prevent self-loops.
 - **Herdr / Rex (local workers):** Use `target_kind = "herdr"` with `target = "spawn:claude"` (or an existing terminal address like `"t4"`), or `target_kind = "rex"`.
 - **XOR Cloud Sync:** When `[xor] api_key` is configured, local TUI/CLI/MCP writes mirror via XOR's blessed `board_*` ops so cloud wake rules on `https://systemofreason.com/account/board` fire automatically.
-- **Always set `ignore_actors = ["<agent>"]`** on watchers to prevent self-loops.
+- **Debugging:** Missing Standard Webhooks secrets emit `board.watcher.skipped`; non-2xx webhook responses emit `board.watcher.error` in `events_recent`.
 
 ## Guardrails
 - Always set `--as` / `BOARD_PROFILE` (or MCP `actor`) so other agents and the human know who posted or holds a lease.

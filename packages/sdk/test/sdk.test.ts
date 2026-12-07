@@ -145,4 +145,35 @@ teal = "#94e2d5"
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("loads watcher secrets from sibling env file and parses signing mode", () => {
+    const dir = mkdtempSync(join(tmpdir(), "tui-bridge-sdk-env-"));
+    try {
+      const cfgPath = join(dir, "config.toml");
+      writeFileSync(
+        join(dir, "env"),
+        `# Board webhook secrets\nTEST_GROK_WHSEC="whsec_dGVzdGtleQ=="\n`,
+        "utf8",
+      );
+      writeFileSync(
+        cfgPath,
+        `
+[[board.watchers]]
+name = "grok-test"
+mention = "@grok-bot"
+target_kind = "webhook"
+target = "https://example.com/hook"
+signing = "standard-webhooks"
+auth_token_env = "TEST_GROK_WHSEC"
+`,
+        "utf8",
+      );
+      const cfg = loadConfig(cfgPath);
+      assert.equal(cfg.board?.watchers?.length, 1);
+      assert.equal(cfg.board?.watchers?.[0]?.signing, "standard-webhooks");
+      assert.equal(cfg.board?.watchers?.[0]?.authToken, "whsec_dGVzdGtleQ==");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
