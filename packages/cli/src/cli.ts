@@ -424,6 +424,13 @@ function serveRemoteMcpStdio(hubUrl: string, token: string): void {
 }
 
 async function runDomainMcp(cfg: BridgeConfig, flags: Record<string, string | boolean>): Promise<void> {
+  const token =
+    (typeof flags["token"] === "string" ? flags["token"] : "") ||
+    process.env["TUI_BRIDGE_MCP_TOKEN"] ||
+    process.env["TUI_BRIDGE_TOKEN"] ||
+    cfg.mcp.authToken ||
+    cfg.authToken ||
+    "";
   const remoteHub = flags["local"]
     ? ""
     : (typeof flags["hub"] === "string" ? flags["hub"] : "") ||
@@ -431,14 +438,11 @@ async function runDomainMcp(cfg: BridgeConfig, flags: Record<string, string | bo
       cfg.hubUrl ||
       "";
   if (remoteHub) {
-    const token =
-      (typeof flags["token"] === "string" ? flags["token"] : "") ||
-      process.env["TUI_BRIDGE_MCP_TOKEN"] ||
-      process.env["TUI_BRIDGE_TOKEN"] ||
-      cfg.mcp.authToken ||
-      cfg.authToken ||
-      "";
     serveRemoteMcpStdio(remoteHub, token);
+    return;
+  }
+  if (!flags["local"] && cfg.mcp.enabled && (await isLocalHttpDaemonAlive(cfg))) {
+    serveRemoteMcpStdio(localDaemonBaseUrl(cfg), token);
     return;
   }
   const daemon = new BridgeDaemon(cfg);
