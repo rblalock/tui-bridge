@@ -164,6 +164,7 @@ interface PaletteEntry {
 interface ClickRegion {
   rect: Rect;
   onClick: () => void;
+  onRightClick?: () => void;
 }
 
 interface ScrollRegion {
@@ -2403,6 +2404,13 @@ export function createBridgeView(
               state.boardDetailScroll = 0;
               hydrateBoardThread(t.id, t.updatedAt, true);
             },
+            onRightClick: () => {
+              state.boardSelectedThreadId = t.id;
+              state.boardDetailScroll = 0;
+              hydrateBoardThread(t.id, t.updatedAt, true);
+              frame.copy(t.id);
+              setToast(`Copied thread ID · ${t.id}`);
+            },
           });
           y += 3;
         }
@@ -2447,18 +2455,24 @@ export function createBridgeView(
       } else {
         let y = detailRect.y + 1;
         if (selected) {
-          writeSplitOnPanel(
-            frame,
-            ix,
-            y++,
-            iw,
-            selected.title,
-            selected.id,
-            pal.white,
-            pal.faint,
-            pal.panel,
-            { leftBold: true },
-          );
+          const headerY = y++;
+          const idPill = ` ${selected.id} `;
+          const idW = widthOf(idPill);
+          const titleW = Math.max(4, iw - idW - 1);
+          writeOnPanel(frame, ix, headerY, titleW, selected.title, pal.white, pal.panel, { bold: true });
+          if (idW <= iw) {
+            const idX = ix + iw - idW;
+            text(frame, idX, headerY, idPill, inkOn(pal.teal, pal.raised));
+            const copySelectedId = () => {
+              frame.copy(selected.id);
+              setToast(`Copied thread ID · ${selected.id}`);
+            };
+            clickRegions.push({
+              rect: { x: idX, y: headerY, columns: idW, rows: 1 },
+              onClick: copySelectedId,
+              onRightClick: copySelectedId,
+            });
+          }
           const leaseTxt =
             selected.status === "claimed" && selected.leaseUntilMs
               ? ` · lease ${Math.max(0, Math.round((selected.leaseUntilMs - Date.now()) / 60_000))}m`
@@ -2591,6 +2605,10 @@ export function createBridgeView(
             state.boardComposerMode = "reply";
             state.boardComposerText = "";
           });
+          addBtn("y Copy ID", pal.blue, () => {
+            frame.copy(selected.id);
+            setToast(`Copied thread ID · ${selected.id}`);
+          });
           if (selected.externalRef) {
             addBtn("o Open Ref", pal.blue, () => {
               actions.runAction({
@@ -2658,7 +2676,7 @@ export function createBridgeView(
         : state.tab === "cmd"
           ? `${tabSpan}   v lanes/split/cards   / search   t theme   m host   r sync   ? help   q quit`
           : state.tab === "board"
-            ? `${tabSpan}   [/] chan   j/k thread   PgUp/Dn scroll   r reply   a approve   n task   p post   c chan   x done   q quit`
+            ? `${tabSpan}   [/] chan   j/k thread   r reply   y copy id   a approve   n task   p post   c chan   x done   q quit`
             : paged
             ? `${tabSpan}   [/] or h/l scroll ${isHostPaged ? "hosts" : "lanes"}   / search   t theme   m host   r sync   ? help   q quit`
             : `${tabSpan}   / search   t theme   m host   r sync   ? help   q quit`;
@@ -2761,8 +2779,9 @@ export function createBridgeView(
       return false;
     }
 
-    // Handle left-click on custom interactive regions (top-most drawn region wins!)
-    if (key.mouse?.action === "press" && key.mouse.button === "left") {
+    // Handle left-click and right-click on custom interactive regions (top-most drawn region wins!)
+    if (key.mouse?.action === "press" && (key.mouse.button === "left" || key.mouse.button === "right")) {
+      const isRight = key.mouse.button === "right";
       for (let i = clickRegions.length - 1; i >= 0; i--) {
         const region = clickRegions[i]!;
         const r = region.rect;
@@ -2772,6 +2791,11 @@ export function createBridgeView(
           key.mouse.y >= r.y &&
           key.mouse.y < r.y + r.rows
         ) {
+          if (isRight) {
+            if (!region.onRightClick) continue;
+            region.onRightClick();
+            return true;
+          }
           region.onClick();
           return true;
         }
@@ -3138,6 +3162,11 @@ export function createBridgeView(
           }
           return false;
         case "y":
+          if (currentTabSpec().kind === "board" && state.boardSelectedThreadId) {
+            frame.copy(state.boardSelectedThreadId);
+            setToast(`Copied thread ID · ${state.boardSelectedThreadId}`);
+            return true;
+          }
           if (state.tab === "cmd" && state.cmdMode === "split") {
             const ag = filteredAgents(snap)[state.selectedAgentIndex];
             if (ag) {

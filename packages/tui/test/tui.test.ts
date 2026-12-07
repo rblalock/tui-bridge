@@ -1290,5 +1290,30 @@ foreground = "#171717"
     app.input("\x1b[<64;110;15M");
     app.settle();
     assert.equal(state.boardDetailScroll, 0, "mouse wheel up should scroll back to top");
+
+    // 1. Pressing `y` on BOARD copies the selected thread ID
+    app.press("y");
+    app.settle();
+    assert.equal(state.toast, "Copied thread ID · th_prop1");
+
+    // 2. Clicking the thread ID pill in the detail header copies the thread ID
+    state.toast = "";
+    const screenLines = app.screen();
+    const idRowIdx = screenLines.findIndex((ln) => ln.includes("th_prop1"));
+    assert.ok(idRowIdx >= 0, "thread ID pill should be rendered in detail header");
+    const idCol = screenLines[idRowIdx]!.indexOf("th_prop1");
+    app.click(idCol + 1, idRowIdx);
+    app.settle();
+    assert.equal(state.toast, "Copied thread ID · th_prop1");
+
+    // 3. Right-clicking the second thread row (th_task1) selects it and copies its thread ID
+    state.toast = "";
+    const taskRowIdx = screenLines.findIndex((ln) => ln.includes("Fix edge cache header"));
+    assert.ok(taskRowIdx >= 0, "second thread row should be visible in thread list");
+    const taskCol = screenLines[taskRowIdx]!.indexOf("Fix edge cache header");
+    app.input(`\x1b[<2;${taskCol + 2};${taskRowIdx + 1}M`);
+    app.settle();
+    assert.equal(state.boardSelectedThreadId, "th_task1");
+    assert.equal(state.toast, "Copied thread ID · th_task1");
   });
 });
