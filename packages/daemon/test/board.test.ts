@@ -515,4 +515,207 @@ describe("@tui-bridge/daemon Coordination Board", () => {
       store.stop();
     }
   });
+
+  it("mirrors local mutations via blessed XOR board_* ops with ID parity and zero duplicates on sync", async () => {
+    const { transport: baseTransport, remoteDb, batches } = makeInMemoryXorTransport();
+    const opsCalled: Array<{ op: string; params: Record<string, unknown> }> = [];
+    let remoteSeq = 0;
+
+    const blessedTransport: XorSqlTransport = {
+      ...baseTransport,
+      async boardOp(_project, _db, op, params) {
+        opsCalled.push({ op, params });
+        const now = Date.now() + 25;
+        if (op === "board_channel_create") {
+          remoteDb
+            .prepare(`INSERT OR IGNORE INTO board_channels (name, description, mode, auto_dispatch, created_at) VALUES (?, ?, ?, ?, ?)`)
+            .run(
+              String(params["name"]),
+              String(params["description"] ?? ""),
+              String(params["mode"] ?? "queue"),
+              params["auto_dispatch"] ? 1 : 0,
+              now,
+            );
+          const ev = remoteDb
+            .prepare(`INSERT INTO board_events (type, channel, thread_id, message_id, actor, payload_json, created_at) VALUES ('channel.created', ?, '', '', ?, '{}', ?)`)
+            .run(String(params["name"]), String(params["actor"] ?? "agent"), now);
+          return { ok: true, fields: { cursor: Number(ev.lastInsertRowid) } };
+        }
+        if (op === "board_post") {
+          const thrId = `thr_remote_${++remoteSeq}`;
+          const msgId = `msg_remote_${++remoteSeq}`;
+          remoteDb
+            .prepare(
+              `INSERT INTO board_threads (id, channel, title, kind, status, author, assignee, claimed_by, lease_until_ms, priority, labels_json, depends_on_json, external_ref, result_summary, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, '', NULL, ?, ?, ?, ?, '', ?, ?)`,
+            )
+            .run(
+              thrId,
+              String(params["channel"]),
+              String(params["title"]),
+              String(params["kind"] ?? "discussion"),
+              String(params["status"] ?? "ready"),
+              String(params["actor"] ?? "agent"),
+              String(params["assignee"] ?? ""),
+              Number(params["priority"] ?? 50),
+              JSON.stringify(params["labels"] ?? {}),
+              JSON.stringify(params["depends_on"] ?? []),
+              String(params["external_ref"] ?? ""),
+              now,
+              now,
+            );
+          remoteDb
+            .prepare(`INSERT INTO board_messages (id, thread_id, author, body, data_json, no_sync, created_at) VALUES (?, ?, ?, ?, '{}', 0, ?)`)
+            .run(msgId, thrId, String(params["actor"] ?? "agent"), String(params["body"] ?? ""), now);
+          const ev = remoteDb
+            .prepare(`INSERT INTO board_events (type, channel, thread_id, message_id, actor, payload_json, created_at) VALUES ('task.created', ?, ?, ?, ?, '{}', ?)`)
+            .run(String(params["channel"]), thrId, msgId, String(params["actor"] ?? "agent"), now);
+          return {
+            ok: true,
+            data: { thread: { id: thrId }, message: { id: msgId } },
+            fields: { thread_id: thrId, cursor: Number(ev.lastInsertRowid) },
+          };
+        }
+        if (op === "board_reply") {
+          const msgId = `msg_remote_${++remoteSeq}`;
+          const tid = String(params["thread_id"]);
+          const th = remoteDb.prepare(`SELECT channel FROM board_threads WHERE id = ?`).get(tid) as Record<string, unknown> | undefined;
+          if (!th) return { ok: false, code: "not_found", error: "not found" };
+          remoteDb
+            .prepare(`INSERT INTO board_messages (id, thread_id, author, body, data_json, no_sync, created_at) VALUES (?, ?, ?, ?, '{}', 0, ?)`)
+            .run(msgId, tid, String(params["actor"] ?? "agent"), String(params["body"] ?? ""), now);
+          remoteDb.prepare(`UPDATE board_threads SET updated_at = ? WHERE id = ?`).run(now, tid);
+          const ev = remoteDb
+            .prepare(`INSERT INTO board_events (type, channel, thread_id, message_id, actor, payload_json, created_at) VALUES ('message.posted', ?, ?, ?, ?, '{}', ?)`)
+            .run(String(th["channel"]), tid, msgId, String(params["actor"] ?? "agent"), now);
+          return {
+            ok: true,
+            data: { message: { id: msgId } },
+            fields: { message_id: msgId, cursor: Number(ev.lastInsertRowid) },
+          };
+        }
+        if (op === "board_approve") {
+          const tid = String(params["thread_id"]);
+          const targetChannel = String(params["target_channel"] ?? "tasks");
+          const msgId = `msg_remote_${++remoteSeq}`;
+          remoteDb
+            .prepare(`UPDATE board_threads SET kind = 'task', status = 'ready', channel = ?, updated_at = ? WHERE id = ?`)
+            .run(targetChannel, now, tid);
+          if (typeof params["note"] === "string" && params["note"]) {
+            remoteDb
+              .prepare(`INSERT INTO board_messages (id, thread_id, author, body, data_json, no_sync, created_at) VALUES (?, ?, ?, ?, '{}', 0, ?)`)
+              .run(msgId, tid, String(params["actor"] ?? "human"), params["note"], now);
+          }
+          const ev = remoteDb
+            .prepare(`INSERT INTO board_events (type, channel, thread_id, message_id, actor, payload_json, created_at) VALUES ('proposal.approved', ?, ?, ?, ?, '{}', ?)`)
+            .run(targetChannel, tid, msgId, String(params["actor"] ?? "human"), now);
+          return { ok: true, fields: { cursor: Number(ev.lastInsertRowid) } };
+        }
+        if (op === "board_update") {
+          const tid = String(params["thread_id"]);
+          remoteDb
+            .prepare(`UPDATE board_threads SET assignee = ?, updated_at = ? WHERE id = ?`)
+            .run(String(params["assignee"] ?? ""), now, tid);
+          const ev = remoteDb
+            .prepare(`INSERT INTO board_events (type, channel, thread_id, message_id, actor, payload_json, created_at) VALUES ('labels.changed', 'tasks', ?, '', ?, '{}', ?)`)
+            .run(tid, String(params["actor"] ?? "human"), now);
+          return { ok: true, fields: { cursor: Number(ev.lastInsertRowid) } };
+        }
+        if (op === "board_settle") {
+          const tid = String(params["thread_id"]);
+          const msgId = `msg_remote_${++remoteSeq}`;
+          const th = remoteDb.prepare(`SELECT channel FROM board_threads WHERE id = ?`).get(tid) as Record<string, unknown> | undefined;
+          if (!th) return { ok: false, code: "not_found", error: "not found" };
+          remoteDb
+            .prepare(`UPDATE board_threads SET status = 'completed', result_summary = ?, updated_at = ? WHERE id = ?`)
+            .run(String(params["summary"] ?? ""), now, tid);
+          if (typeof params["body"] === "string" && params["body"]) {
+            remoteDb
+              .prepare(`INSERT INTO board_messages (id, thread_id, author, body, data_json, no_sync, created_at) VALUES (?, ?, ?, ?, '{}', 0, ?)`)
+              .run(msgId, tid, String(params["actor"] ?? "agent"), params["body"], now);
+          }
+          const ev = remoteDb
+            .prepare(`INSERT INTO board_events (type, channel, thread_id, message_id, actor, payload_json, created_at) VALUES ('task.completed', ?, ?, ?, ?, '{}', ?)`)
+            .run(String(th["channel"]), tid, msgId, String(params["actor"] ?? "agent"), now);
+          return { ok: true, fields: { cursor: Number(ev.lastInsertRowid) } };
+        }
+        return { ok: false, code: "unknown_action", error: `unsupported ${op}` };
+      },
+    };
+
+    const watcherEvents: string[] = [];
+    const board = new BoardEngine({
+      config: { dbPath: ":memory:", backend: "xor", xorProject: "board", xorDb: "default" },
+      xorTransport: blessedTransport,
+      onChange: (ev) => {
+        if (ev) watcherEvents.push(`${ev.type}:${ev.threadId}`);
+      },
+    });
+    await board.start();
+
+    try {
+      const initBatches = batches.length;
+      // Create a proposal locally AND immediately queue a reply using the synchronous local ID!
+      const created = board.createThread({
+        channel: "lounge",
+        kind: "proposal",
+        title: "Wire cloud wake rules",
+        body: "Ping @devin when approved",
+        author: "alice",
+      });
+      const localId = created.thread.id;
+      const queuedReply = board.reply(localId, { author: "alice", body: "Adding extra details @devin" });
+      assert.equal(queuedReply.ok, true);
+
+      // Approve with assignee AND settle — still using original localId before/after flush!
+      const approved = board.approveProposal(localId, { actor: "alice", targetChannel: "tasks", assignee: "devin" });
+      assert.equal(approved.ok, true);
+
+      await board.flushXor();
+
+      // Verify blessed ops ran in order and resolved localId -> remote thr_remote_1!
+      assert.deepEqual(
+        opsCalled.map((o) => o.op),
+        ["board_post", "board_reply", "board_approve", "board_update"],
+      );
+      assert.equal(opsCalled[1]!.params["thread_id"], "thr_remote_1");
+      assert.equal(opsCalled[2]!.params["thread_id"], "thr_remote_1");
+      assert.equal(opsCalled[3]!.params["thread_id"], "thr_remote_1");
+      assert.equal(opsCalled[3]!.params["assignee"], "devin");
+      // Zero extra raw SQL batches were needed after init!
+      assert.equal(batches.length, initBatches);
+
+      // Local lookup by EITHER old localId OR canonical remote ID returns the single canonical thread!
+      const byOld = board.getThread(localId);
+      const byNew = board.getThread("thr_remote_1");
+      assert.ok(byOld && byNew);
+      assert.equal(byOld.thread.id, "thr_remote_1");
+      assert.equal(byNew.messages.length, 3);
+
+      // Now settle via blessed op and sync back from XOR
+      const settled = board.settleTask(localId, { action: "complete", actor: "devin", summary: "Shipped PR #99" });
+      assert.equal(settled.ok, true);
+      await board.flushXor();
+
+      const eventsBeforeSync = watcherEvents.length;
+      const sync = await board.syncFromXor();
+      assert.equal(sync.error, undefined);
+
+      // Zero duplicate threads, zero duplicate messages, zero re-fired local watcher events!
+      const allThreads = board.listThreads();
+      assert.equal(allThreads.length, 1);
+      assert.equal(allThreads[0]!.id, "thr_remote_1");
+      assert.equal(board.getThread("thr_remote_1")?.messages.length, 4);
+      assert.equal(watcherEvents.length, eventsBeforeSync);
+
+      // Unknown blessed op falls back gracefully to raw SQL batch
+      const lbl = board.updateLabels(localId, { set: { area: "sync" }, actor: "alice" });
+      assert.equal(lbl.ok, true);
+      await board.flushXor();
+      assert.equal(opsCalled[opsCalled.length - 1]!.op, "board_label");
+      assert.equal(batches.length, initBatches + 1);
+    } finally {
+      board.stop();
+    }
+  });
 });

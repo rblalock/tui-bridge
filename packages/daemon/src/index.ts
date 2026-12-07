@@ -7,6 +7,7 @@ export {
   createHttpXorSqlTransport,
   matchesLabelFilter,
   matchesChannelPatterns,
+  type XorBoardOpResult,
   type XorSqlTransport,
   type CreateThreadInput,
   type ClaimTaskInput,

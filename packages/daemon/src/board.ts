@@ -21,6 +21,14 @@ import {
   type BoardWatcherConfig,
 } from "@tui-bridge/sdk";
 
+export interface XorBoardOpResult {
+  ok: boolean;
+  code?: string;
+  error?: string;
+  data?: Record<string, unknown>;
+  fields?: Record<string, unknown>;
+}
+
 export interface XorSqlTransport {
   ensureDatabase(project: string, db: string, purpose: string): Promise<{ ok: boolean; error?: string }>;
   sqlRead(
@@ -34,6 +42,16 @@ export interface XorSqlTransport {
     db: string,
     statements: Array<{ sql: string; params?: unknown[] }>,
   ): Promise<{ ok: boolean; error?: string }>;
+  /**
+   * Optional blessed Board op (`POST /v1/sql_write` with `op: "board_post"`, `"board_reply"`, etc.)
+   * so XOR's cloud wake/webhook rules evaluate on writes mirrored from TUI/CLI/Herdr/Hub MCP.
+   */
+  boardOp?(
+    project: string,
+    db: string,
+    op: string,
+    params: Record<string, unknown>,
+  ): Promise<XorBoardOpResult>;
 }
 
 function unwrapXorData(payload: Record<string, unknown>): unknown {
@@ -146,6 +164,29 @@ export function createHttpXorSqlTransport(baseUrl: string, apiKey: string): XorS
       });
       if (!res.ok) return { ok: false, error: res.error };
       return { ok: true };
+    },
+    async boardOp(project, db, op, params) {
+      const res = await call("sql_write", {
+        project,
+        database: db,
+        op,
+        ...params,
+      });
+      if (!res.ok) {
+        const err = res.json["error"] as { code?: string; message?: string } | undefined;
+        return { ok: false, code: err?.code, error: res.error };
+      }
+      const rawData = unwrapXorData(res.json);
+      const data =
+        rawData && typeof rawData === "object" && !Array.isArray(rawData)
+          ? (rawData as Record<string, unknown>)
+          : undefined;
+      const rawFields = res.json["fields"];
+      const fields =
+        rawFields && typeof rawFields === "object" && !Array.isArray(rawFields)
+          ? (rawFields as Record<string, unknown>)
+          : undefined;
+      return { ok: true, data, fields };
     },
   };
 }
@@ -351,6 +392,9 @@ export class BoardEngine {
   private xorLastCursor = 0;
   private xorLastActivityMs = Date.now();
   private xorWriteQueue: Promise<void> = Promise.resolve();
+  private readonly idAliases = new Map<string, string>();
+  private readonly ownXorCursors = new Set<number>();
+  private readonly pendingMsgReconcile = new Map<string, { threadId: string; author: string; body: string }>();
   private readonly watcherCooldowns = new Map<string, number>();
   private sweepTimer?: NodeJS.Timeout;
   private xorSyncTimer?: NodeJS.Timeout;
@@ -509,6 +553,101 @@ export class BoardEngine {
     await this.syncFromXor();
   }
 
+  private resolveThreadId(id: string): string {
+    let cur = id;
+    for (let i = 0; i < 4; i++) {
+      const next = this.idAliases.get(cur);
+      if (!next || next === cur) break;
+      cur = next;
+    }
+    return cur;
+  }
+
+  private rememberIdAlias(localId: string, remoteId: string): void {
+    if (!localId || !remoteId || localId === remoteId) return;
+    this.idAliases.set(localId, remoteId);
+    if (this.idAliases.size > 500) {
+      const firstKey = this.idAliases.keys().next().value;
+      if (firstKey !== undefined) this.idAliases.delete(firstKey);
+    }
+    for (const entry of this.pendingMsgReconcile.values()) {
+      if (entry.threadId === localId) entry.threadId = remoteId;
+    }
+  }
+
+  private rememberOwnXorCursor(cursor: unknown): void {
+    if (typeof cursor !== "number" || !Number.isFinite(cursor) || cursor <= 0) return;
+    this.ownXorCursors.add(cursor);
+    if (this.ownXorCursors.size > 1000) {
+      const first = this.ownXorCursors.values().next().value;
+      if (first !== undefined) this.ownXorCursors.delete(first);
+    }
+  }
+
+  private rekeyLocalThread(localId: string, remoteId: string, localMsgId?: string, remoteMsgId?: string): void {
+    if (this.stopped) return;
+    let changed = false;
+    try {
+      this.db.exec("BEGIN");
+      if (remoteId && localId !== remoteId) {
+        const conflict = this.db.prepare(`SELECT 1 FROM board_threads WHERE id = ?`).get(remoteId);
+        if (!conflict) {
+          this.db.prepare(`UPDATE board_threads SET id = ? WHERE id = ?`).run(remoteId, localId);
+        } else {
+          this.db.prepare(`DELETE FROM board_threads WHERE id = ?`).run(localId);
+        }
+        this.db.prepare(`UPDATE board_messages SET thread_id = ? WHERE thread_id = ?`).run(remoteId, localId);
+        this.db.prepare(`UPDATE board_events SET thread_id = ? WHERE thread_id = ?`).run(remoteId, localId);
+        this.db.prepare(`UPDATE board_schedules SET thread_id = ? WHERE thread_id = ?`).run(remoteId, localId);
+        this.rememberIdAlias(localId, remoteId);
+        changed = true;
+      }
+      if (localMsgId && remoteMsgId && localMsgId !== remoteMsgId) {
+        const msgConflict = this.db.prepare(`SELECT 1 FROM board_messages WHERE id = ?`).get(remoteMsgId);
+        if (!msgConflict) {
+          this.db.prepare(`UPDATE board_messages SET id = ? WHERE id = ?`).run(remoteMsgId, localMsgId);
+        } else {
+          this.db.prepare(`DELETE FROM board_messages WHERE id = ?`).run(localMsgId);
+        }
+        this.db.prepare(`UPDATE board_events SET message_id = ? WHERE message_id = ?`).run(remoteMsgId, localMsgId);
+        this.pendingMsgReconcile.delete(localMsgId);
+        changed = true;
+      }
+      this.db.exec("COMMIT");
+    } catch {
+      try {
+        this.db.exec("ROLLBACK");
+      } catch {
+        // ignore rollback error
+      }
+    }
+    if (changed) {
+      this.onChange?.();
+    }
+  }
+
+  private rekeyLocalMessage(localMsgId: string, remoteMsgId: string): void {
+    if (this.stopped || !localMsgId || !remoteMsgId || localMsgId === remoteMsgId) return;
+    try {
+      this.db.exec("BEGIN");
+      const msgConflict = this.db.prepare(`SELECT 1 FROM board_messages WHERE id = ?`).get(remoteMsgId);
+      if (!msgConflict) {
+        this.db.prepare(`UPDATE board_messages SET id = ? WHERE id = ?`).run(remoteMsgId, localMsgId);
+      } else {
+        this.db.prepare(`DELETE FROM board_messages WHERE id = ?`).run(localMsgId);
+      }
+      this.db.prepare(`UPDATE board_events SET message_id = ? WHERE message_id = ?`).run(remoteMsgId, localMsgId);
+      this.pendingMsgReconcile.delete(localMsgId);
+      this.db.exec("COMMIT");
+    } catch {
+      try {
+        this.db.exec("ROLLBACK");
+      } catch {
+        // ignore rollback error
+      }
+    }
+  }
+
   private mirrorToXor(statements: Array<{ sql: string; params?: unknown[] }>): void {
     if (this.backendActive !== "xor" || !this.xorTransport || statements.length === 0) return;
     this.xorLastActivityMs = Date.now();
@@ -524,6 +663,52 @@ export class BoardEngine {
           this.xorSyncedAt = Date.now();
           this.xorError = undefined;
         }
+      })
+      .catch((err) => {
+        this.xorError = err instanceof Error ? err.message : String(err);
+      });
+  }
+
+  private mirrorBoardOpToXor(
+    op: string,
+    buildParams: () => Record<string, unknown>,
+    fallbackStatements: () => Array<{ sql: string; params?: unknown[] }>,
+    onSuccess?: (res: XorBoardOpResult) => void,
+  ): void {
+    if (this.backendActive !== "xor" || !this.xorTransport) return;
+    const transport = this.xorTransport;
+    if (!transport.boardOp) {
+      this.mirrorToXor(fallbackStatements());
+      return;
+    }
+    this.xorLastActivityMs = Date.now();
+    const project = this.config.xorProject;
+    const dbName = this.config.xorDb;
+    this.xorWriteQueue = this.xorWriteQueue
+      .then(async () => {
+        const res = await transport.boardOp!(project, dbName, op, buildParams());
+        if (res.ok) {
+          this.rememberOwnXorCursor(res.fields?.["cursor"]);
+          onSuccess?.(res);
+          this.xorSyncedAt = Date.now();
+          this.xorError = undefined;
+          return;
+        }
+        // Gracefully fall back to raw SQL batch on older XOR servers or threads not yet created remotely.
+        if (res.code === "unknown_action" || res.code === "not_found") {
+          const stmts = fallbackStatements();
+          if (stmts.length > 0) {
+            const fb = await transport.sqlWriteBatch(project, dbName, stmts);
+            if (!fb.ok) {
+              this.xorError = fb.error || res.error || `XOR ${op} failed`;
+            } else {
+              this.xorSyncedAt = Date.now();
+              this.xorError = undefined;
+            }
+            return;
+          }
+        }
+        this.xorError = res.error || `XOR ${op} failed`;
       })
       .catch((err) => {
         this.xorError = err instanceof Error ? err.message : String(err);
@@ -646,16 +831,38 @@ export class BoardEngine {
       }
 
       if (msgRes.ok) {
+        const hasMsg = this.db.prepare(`SELECT 1 FROM board_messages WHERE id = ? LIMIT 1`);
         const upMsg = this.db.prepare(
           `INSERT OR IGNORE INTO board_messages (id, thread_id, author, body, data_json, no_sync, created_at)
            VALUES (?, ?, ?, ?, ?, ?, ?)`,
         );
         for (const m of msgRes.rows) {
+          const remoteId = String(m["id"]);
+          const remoteThreadId = String(m["thread_id"]);
+          const remoteAuthor = String(m["author"] ?? "remote");
+          const remoteBody = String(m["body"] ?? "");
+          if (!hasMsg.get(remoteId) && this.pendingMsgReconcile.size > 0) {
+            let matchedLocalId: string | undefined;
+            for (const [localMsgId, pending] of this.pendingMsgReconcile.entries()) {
+              if (
+                this.resolveThreadId(pending.threadId) === remoteThreadId &&
+                pending.author === remoteAuthor &&
+                pending.body === remoteBody
+              ) {
+                matchedLocalId = localMsgId;
+                break;
+              }
+            }
+            if (matchedLocalId) {
+              this.rekeyLocalMessage(matchedLocalId, remoteId);
+              continue;
+            }
+          }
           upMsg.run(
-            String(m["id"]),
-            String(m["thread_id"]),
-            String(m["author"] ?? "remote"),
-            String(m["body"] ?? ""),
+            remoteId,
+            remoteThreadId,
+            remoteAuthor,
+            remoteBody,
             String(m["data_json"] ?? "{}"),
             Number(m["no_sync"] ?? 0),
             Number(m["created_at"] ?? Date.now()),
@@ -674,6 +881,8 @@ export class BoardEngine {
     const isInitialCatchup = this.xorLastCursor === 0;
     const newLocalEvents: BoardEvent[] = [];
     for (const r of evRes.rows) {
+      const remoteCursor = Number(r["cursor"] ?? 0);
+      if (this.ownXorCursors.delete(remoteCursor)) continue;
       const type = String(r["type"]);
       const channel = String(r["channel"]);
       const threadId = String(r["thread_id"] ?? "");
@@ -787,13 +996,23 @@ export class BoardEngine {
       )
       .run(name, desc, mode, auto ? 1 : 0, now);
     const ev = this.appendEvent("channel.created", name, "", "", opts.actor || "system", { mode }, now);
-    this.mirrorToXor([
-      {
-        sql: `INSERT OR IGNORE INTO board_channels (name, description, mode, auto_dispatch, created_at) VALUES (?, ?, ?, ?, ?)`,
-        params: [name, desc, mode, auto ? 1 : 0, now],
-      },
-      ev.sqlStmt,
-    ]);
+    this.mirrorBoardOpToXor(
+      "board_channel_create",
+      () => ({
+        name,
+        description: desc,
+        mode,
+        auto_dispatch: auto,
+        actor: opts.actor || "system",
+      }),
+      () => [
+        {
+          sql: `INSERT OR IGNORE INTO board_channels (name, description, mode, auto_dispatch, created_at) VALUES (?, ?, ?, ?, ?)`,
+          params: [name, desc, mode, auto ? 1 : 0, now],
+        },
+        ev.sqlStmt,
+      ],
+    );
     this.onChange?.(ev.event);
     return { name, description: desc, mode, autoDispatch: auto, createdAt: now };
   }
@@ -895,7 +1114,7 @@ export class BoardEngine {
     const id = makeShortId("th");
     const msgId = makeShortId("msg");
     const kind: BoardThreadKind = input.kind ?? "discussion";
-    const dependsOn = (input.dependsOn ?? []).filter(Boolean);
+    const dependsOn = (input.dependsOn ?? []).filter(Boolean).map((d) => this.resolveThreadId(d));
     let status: BoardThreadStatus = input.status ?? (kind === "task" ? "ready" : "open");
     if (kind === "task" && status === "ready" && !this.areDepsCompleted(dependsOn)) {
       status = "blocked";
@@ -904,8 +1123,11 @@ export class BoardEngine {
     const labelsJson = JSON.stringify(labels);
     const depsJson = JSON.stringify(dependsOn);
     const priority = Math.max(1, Math.min(100, Math.round(input.priority ?? 50)));
+    const author = input.author.trim() || "agent";
+    const title = input.title.trim();
     const body = (input.body ?? input.title).trim();
-    const dataJson = JSON.stringify(input.data ?? {});
+    const data = input.data ?? {};
+    const dataJson = JSON.stringify(data);
     const assignee = (input.assignee ?? "").trim();
     const externalRef = (input.externalRef ?? "").trim();
 
@@ -917,10 +1139,10 @@ export class BoardEngine {
     const insThreadParams = [
       id,
       channel,
-      input.title.trim(),
+      title,
       kind,
       status,
-      input.author.trim() || "agent",
+      author,
       assignee,
       priority,
       labelsJson,
@@ -933,26 +1155,57 @@ export class BoardEngine {
     xorStmts.push({ sql: insThreadSql, params: insThreadParams });
 
     const insMsgSql = `INSERT INTO board_messages (id, thread_id, author, body, data_json, no_sync, created_at) VALUES (?, ?, ?, ?, ?, 0, ?)`;
-    const insMsgParams = [msgId, id, input.author.trim() || "agent", body, dataJson, now];
+    const insMsgParams = [msgId, id, author, body, dataJson, now];
     this.db.prepare(insMsgSql).run(...(insMsgParams as (string | number)[]));
     xorStmts.push({ sql: insMsgSql, params: insMsgParams });
 
     const evType = kind === "task" ? "task.created" : kind === "proposal" ? "proposal.created" : "message.posted";
-    const ev = this.appendEvent(evType, channel, id, msgId, input.author.trim() || "agent", {
-      title: input.title.trim(),
+    const ev = this.appendEvent(evType, channel, id, msgId, author, {
+      title,
       kind,
       status,
       labels,
     }, now);
     xorStmts.push(ev.sqlStmt);
 
-    this.mirrorToXor(xorStmts);
+    this.mirrorBoardOpToXor(
+      "board_post",
+      () => ({
+        channel,
+        title,
+        body,
+        kind,
+        status,
+        actor: author,
+        assignee,
+        priority,
+        labels,
+        depends_on: dependsOn.map((d) => this.resolveThreadId(d)),
+        external_ref: externalRef,
+        data,
+      }),
+      () => xorStmts,
+      (res) => {
+        const threadRec = res.data?.["thread"] as Record<string, unknown> | undefined;
+        const msgRec = res.data?.["message"] as Record<string, unknown> | undefined;
+        const remoteThreadId =
+          typeof res.fields?.["thread_id"] === "string"
+            ? res.fields["thread_id"]
+            : typeof threadRec?.["id"] === "string"
+              ? threadRec["id"]
+              : undefined;
+        const remoteMsgId = typeof msgRec?.["id"] === "string" ? msgRec["id"] : undefined;
+        if (remoteThreadId) {
+          this.rekeyLocalThread(id, remoteThreadId, msgId, remoteMsgId);
+        }
+      },
+    );
     this.onChange?.(ev.event);
 
     const message: BoardMessage = {
       id: msgId,
       threadId: id,
-      author: input.author.trim() || "agent",
+      author,
       body,
       data: input.data,
       noSync: false,
@@ -961,10 +1214,10 @@ export class BoardEngine {
     const thread: BoardThread = {
       id,
       channel,
-      title: input.title.trim(),
+      title,
       kind,
       status,
-      author: input.author.trim() || "agent",
+      author,
       assignee,
       claimedBy: "",
       leaseUntilMs: null,
@@ -981,19 +1234,21 @@ export class BoardEngine {
   }
 
   reply(
-    threadId: string,
+    rawThreadId: string,
     input: { author: string; body: string; data?: Record<string, unknown>; noSync?: boolean },
   ): { ok: boolean; error?: string; message?: BoardMessage; event?: BoardEvent } {
+    const threadId = this.resolveThreadId(rawThreadId);
     const row = this.db.prepare(`SELECT * FROM board_threads WHERE id = ?`).get(threadId) as
       | Record<string, unknown>
       | undefined;
-    if (!row) return { ok: false, error: `Thread ${threadId} not found` };
+    if (!row) return { ok: false, error: `Thread ${rawThreadId} not found` };
 
     const now = Date.now();
     const msgId = makeShortId("msg");
     const author = input.author.trim() || "agent";
     const body = input.body.trim();
-    const dataJson = JSON.stringify(input.data ?? {});
+    const data = input.data ?? {};
+    const dataJson = JSON.stringify(data);
     const noSync = input.noSync ? 1 : 0;
     const channel = String(row["channel"]);
 
@@ -1005,11 +1260,39 @@ export class BoardEngine {
     this.db.prepare(updThSql).run(now, threadId);
 
     const ev = this.appendEvent("message.posted", channel, threadId, msgId, author, { preview: body.slice(0, 140) }, now);
-    this.mirrorToXor([
-      { sql: insMsgSql, params: insMsgParams },
-      { sql: updThSql, params: [now, threadId] },
-      ev.sqlStmt,
-    ]);
+    this.mirrorBoardOpToXor(
+      "board_reply",
+      () => ({
+        thread_id: this.resolveThreadId(threadId),
+        actor: author,
+        body,
+        data,
+        no_sync: Boolean(noSync),
+      }),
+      () => {
+        const resolvedId = this.resolveThreadId(threadId);
+        return [
+          { sql: insMsgSql, params: [msgId, resolvedId, author, body, dataJson, noSync, now] },
+          { sql: updThSql, params: [now, resolvedId] },
+          {
+            sql: ev.sqlStmt.sql,
+            params: [ev.event.type, channel, resolvedId, msgId, author, JSON.stringify(ev.event.payload), now],
+          },
+        ];
+      },
+      (res) => {
+        const msgRec = res.data?.["message"] as Record<string, unknown> | undefined;
+        const remoteMsgId =
+          typeof res.fields?.["message_id"] === "string"
+            ? res.fields["message_id"]
+            : typeof msgRec?.["id"] === "string"
+              ? msgRec["id"]
+              : undefined;
+        if (remoteMsgId) {
+          this.rekeyLocalMessage(msgId, remoteMsgId);
+        }
+      },
+    );
     this.onChange?.(ev.event);
 
     return {
@@ -1067,7 +1350,8 @@ export class BoardEngine {
     let candidate: Record<string, unknown> | undefined;
 
     if (input.threadId) {
-      const row = this.db.prepare(`SELECT * FROM board_threads WHERE id = ?`).get(input.threadId) as
+      const targetId = this.resolveThreadId(input.threadId);
+      const row = this.db.prepare(`SELECT * FROM board_threads WHERE id = ?`).get(targetId) as
         | Record<string, unknown>
         | undefined;
       if (!row) return { ok: false, reason: "not_found" };
@@ -1136,23 +1420,35 @@ export class BoardEngine {
 
     const ev = this.appendEvent("task.claimed", channel, id, "", actor, { leaseUntilMs: leaseUntil, leaseSec }, now);
     // Guard XOR event insert with `changes() > 0` so concurrent remote claims stay atomic in one batch!
-    const guardedXorEv = {
-      sql: `INSERT INTO board_events (type, channel, thread_id, message_id, actor, payload_json, created_at)
-        SELECT 'task.claimed', channel, id, '', ?, ?, ?
-        FROM board_threads WHERE id = ? AND changes() > 0`,
-      params: [actor, JSON.stringify({ leaseUntilMs: leaseUntil, leaseSec }), now, id],
-    };
-    this.mirrorToXor([
-      { sql: updSql, params: [actor, leaseUntil, now, id, actor] },
-      guardedXorEv,
-    ]);
+    const leaseMs = Math.min(86_400_000, Math.max(10_000, leaseSec * 1000));
+    this.mirrorBoardOpToXor(
+      "board_claim",
+      () => ({
+        thread_id: this.resolveThreadId(id),
+        actor,
+        lease_ms: leaseMs,
+      }),
+      () => {
+        const resolvedId = this.resolveThreadId(id);
+        return [
+          { sql: updSql, params: [actor, leaseUntil, now, resolvedId, actor] },
+          {
+            sql: `INSERT INTO board_events (type, channel, thread_id, message_id, actor, payload_json, created_at)
+              SELECT 'task.claimed', channel, id, '', ?, ?, ?
+              FROM board_threads WHERE id = ? AND changes() > 0`,
+            params: [actor, JSON.stringify({ leaseUntilMs: leaseUntil, leaseSec }), now, resolvedId],
+          },
+        ];
+      },
+    );
     this.onChange?.(ev.event);
 
     const updated = this.db.prepare(`SELECT * FROM board_threads WHERE id = ?`).get(id) as Record<string, unknown>;
     return { ok: true, reason: "claimed", thread: this.rowToThread(updated) };
   }
 
-  renewLease(threadId: string, actor: string, leaseSec?: number): { ok: boolean; error?: string; leaseUntilMs?: number } {
+  renewLease(rawThreadId: string, actor: string, leaseSec?: number): { ok: boolean; error?: string; leaseUntilMs?: number } {
+    const threadId = this.resolveThreadId(rawThreadId);
     const now = Date.now();
     const row = this.db.prepare(`SELECT * FROM board_threads WHERE id = ?`).get(threadId) as
       | Record<string, unknown>
@@ -1166,10 +1462,25 @@ export class BoardEngine {
     const updSql = `UPDATE board_threads SET lease_until_ms = ?, updated_at = ? WHERE id = ? AND claimed_by = ?`;
     this.db.prepare(updSql).run(leaseUntil, now, threadId, actor);
     const ev = this.appendEvent("task.renewed", String(row["channel"]), threadId, "", actor, { leaseUntilMs: leaseUntil }, now);
-    this.mirrorToXor([
-      { sql: updSql, params: [leaseUntil, now, threadId, actor] },
-      ev.sqlStmt,
-    ]);
+    const leaseMs = Math.min(86_400_000, Math.max(10_000, sec * 1000));
+    this.mirrorBoardOpToXor(
+      "board_renew",
+      () => ({
+        thread_id: this.resolveThreadId(threadId),
+        actor,
+        lease_ms: leaseMs,
+      }),
+      () => {
+        const resolvedId = this.resolveThreadId(threadId);
+        return [
+          { sql: updSql, params: [leaseUntil, now, resolvedId, actor] },
+          {
+            sql: ev.sqlStmt.sql,
+            params: [ev.event.type, String(row["channel"]), resolvedId, "", actor, JSON.stringify(ev.event.payload), now],
+          },
+        ];
+      },
+    );
     this.onChange?.(ev.event);
     return { ok: true, leaseUntilMs: leaseUntil };
   }
@@ -1193,13 +1504,14 @@ export class BoardEngine {
   }
 
   settleTask(
-    threadId: string,
+    rawThreadId: string,
     input: { action: SettleAction; actor: string; summary?: string },
   ): { ok: boolean; error?: string; thread?: BoardThread } {
+    const threadId = this.resolveThreadId(rawThreadId);
     const row = this.db.prepare(`SELECT * FROM board_threads WHERE id = ?`).get(threadId) as
       | Record<string, unknown>
       | undefined;
-    if (!row) return { ok: false, error: `Thread ${threadId} not found` };
+    if (!row) return { ok: false, error: `Thread ${rawThreadId} not found` };
 
     const now = Date.now();
     const channel = String(row["channel"]);
@@ -1229,6 +1541,7 @@ export class BoardEngine {
       const insMsgSql = `INSERT INTO board_messages (id, thread_id, author, body, data_json, no_sync, created_at) VALUES (?, ?, ?, ?, '{}', 0, ?)`;
       this.db.prepare(insMsgSql).run(msgId, threadId, actor, summary, now);
       xorStmts.push({ sql: insMsgSql, params: [msgId, threadId, actor, summary, now] });
+      this.pendingMsgReconcile.set(msgId, { threadId, author: actor, body: summary });
     }
 
     const evType =
@@ -1250,7 +1563,16 @@ export class BoardEngine {
       this.unblockDependents(threadId, now, xorStmts);
     }
 
-    this.mirrorToXor(xorStmts);
+    this.mirrorBoardOpToXor(
+      "board_settle",
+      () => ({
+        thread_id: this.resolveThreadId(threadId),
+        action: input.action,
+        actor,
+        ...(summary ? { summary: summary.slice(0, 2000), body: summary } : {}),
+      }),
+      () => xorStmts,
+    );
     this.onChange?.(ev.event);
 
     const updated = this.db.prepare(`SELECT * FROM board_threads WHERE id = ?`).get(threadId) as Record<string, unknown>;
@@ -1258,19 +1580,22 @@ export class BoardEngine {
   }
 
   approveProposal(
-    threadId: string,
+    rawThreadId: string,
     input: { actor: string; targetChannel?: string; assignee?: string; priority?: number },
   ): { ok: boolean; error?: string; thread?: BoardThread } {
+    const threadId = this.resolveThreadId(rawThreadId);
     const row = this.db.prepare(`SELECT * FROM board_threads WHERE id = ?`).get(threadId) as
       | Record<string, unknown>
       | undefined;
-    if (!row) return { ok: false, error: `Thread ${threadId} not found` };
+    if (!row) return { ok: false, error: `Thread ${rawThreadId} not found` };
 
     const now = Date.now();
     const actor = input.actor.trim() || this.config.humanActor;
     const targetChannel = input.targetChannel ? cleanChannelName(input.targetChannel) : String(row["channel"]);
     this.ensureChannel(targetChannel, { actor });
-    const assignee = input.assignee !== undefined ? input.assignee.trim() : String(row["assignee"] ?? "");
+    const prevAssignee = String(row["assignee"] ?? "");
+    const assignee = input.assignee !== undefined ? input.assignee.trim() : prevAssignee;
+    const assigneeChanged = input.assignee !== undefined && assignee !== prevAssignee;
     const priority = input.priority ?? Number(row["priority"] ?? 50);
 
     const xorStmts: Array<{ sql: string; params: unknown[] }> = [];
@@ -1285,11 +1610,33 @@ export class BoardEngine {
     const insMsgSql = `INSERT INTO board_messages (id, thread_id, author, body, data_json, no_sync, created_at) VALUES (?, ?, ?, ?, '{}', 0, ?)`;
     this.db.prepare(insMsgSql).run(msgId, threadId, actor, note, now);
     xorStmts.push({ sql: insMsgSql, params: [msgId, threadId, actor, note, now] });
+    this.pendingMsgReconcile.set(msgId, { threadId, author: actor, body: note });
 
     const ev = this.appendEvent("proposal.approved", targetChannel, threadId, msgId, actor, { assignee, priority }, now);
     xorStmts.push(ev.sqlStmt);
 
-    this.mirrorToXor(xorStmts);
+    this.mirrorBoardOpToXor(
+      "board_approve",
+      () => ({
+        thread_id: this.resolveThreadId(threadId),
+        actor,
+        target_channel: targetChannel,
+        priority,
+        note,
+      }),
+      () => xorStmts,
+    );
+    if (assigneeChanged) {
+      this.mirrorBoardOpToXor(
+        "board_update",
+        () => ({
+          thread_id: this.resolveThreadId(threadId),
+          assignee,
+          actor,
+        }),
+        () => [{ sql: `UPDATE board_threads SET assignee = ?, updated_at = ? WHERE id = ?`, params: [assignee, now, this.resolveThreadId(threadId)] }],
+      );
+    }
     this.onChange?.(ev.event);
 
     const updated = this.db.prepare(`SELECT * FROM board_threads WHERE id = ?`).get(threadId) as Record<string, unknown>;
@@ -1297,13 +1644,14 @@ export class BoardEngine {
   }
 
   updateLabels(
-    threadId: string,
+    rawThreadId: string,
     input: { set?: Record<string, string>; unset?: string[]; ifMatch?: Record<string, string>; actor: string },
   ): { ok: boolean; reason?: "not_found" | "label_mismatch"; error?: string; labels?: Record<string, string> } {
+    const threadId = this.resolveThreadId(rawThreadId);
     const row = this.db.prepare(`SELECT channel, labels_json FROM board_threads WHERE id = ?`).get(threadId) as
       | Record<string, unknown>
       | undefined;
-    if (!row) return { ok: false, reason: "not_found", error: `Thread ${threadId} not found` };
+    if (!row) return { ok: false, reason: "not_found", error: `Thread ${rawThreadId} not found` };
 
     const labels = safeJsonParse<Record<string, string>>(row["labels_json"], {});
     if (input.ifMatch && !matchesLabelFilter(labels, input.ifMatch)) {
@@ -1330,7 +1678,17 @@ export class BoardEngine {
       { set: input.set ?? {}, unset: input.unset ?? [] },
       now,
     );
-    this.mirrorToXor([{ sql: updSql, params: [labelsJson, now, threadId] }, ev.sqlStmt]);
+    this.mirrorBoardOpToXor(
+      "board_label",
+      () => ({
+        thread_id: this.resolveThreadId(threadId),
+        ...(input.set ? { set: input.set } : {}),
+        ...(input.unset ? { unset: input.unset } : {}),
+        ...(input.ifMatch ? { if_match: input.ifMatch } : {}),
+        actor: input.actor,
+      }),
+      () => [{ sql: updSql, params: [labelsJson, now, this.resolveThreadId(threadId)] }, ev.sqlStmt],
+    );
     this.onChange?.(ev.event);
     return { ok: true, labels };
   }
@@ -1483,7 +1841,8 @@ export class BoardEngine {
     inSec?: number;
     runAtMs?: number;
   }): { ok: boolean; error?: string; schedule?: BoardSchedule } {
-    const row = this.db.prepare(`SELECT channel FROM board_threads WHERE id = ?`).get(input.threadId) as
+    const threadId = this.resolveThreadId(input.threadId);
+    const row = this.db.prepare(`SELECT channel FROM board_threads WHERE id = ?`).get(threadId) as
       | Record<string, unknown>
       | undefined;
     if (!row) return { ok: false, error: `Thread ${input.threadId} not found` };
@@ -1496,20 +1855,32 @@ export class BoardEngine {
 
     const insSql = `INSERT INTO board_schedules (id, thread_id, channel, actor, prompt, wake_target, run_at_ms, status, created_at)
       VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?)`;
-    const params = [id, input.threadId, channel, input.actor.trim() || "agent", input.prompt.trim(), wakeTarget, runAtMs, now];
+    const actor = input.actor.trim() || "agent";
+    const prompt = input.prompt.trim();
+    const params = [id, threadId, channel, actor, prompt, wakeTarget, runAtMs, now];
     this.db.prepare(insSql).run(...(params as (string | number)[]));
-    const ev = this.appendEvent("schedule.created", channel, input.threadId, "", input.actor, { scheduleId: id, runAtMs, wakeTarget }, now);
-    this.mirrorToXor([{ sql: insSql, params }, ev.sqlStmt]);
+    const ev = this.appendEvent("schedule.created", channel, threadId, "", actor, { scheduleId: id, runAtMs, wakeTarget }, now);
+    this.mirrorBoardOpToXor(
+      "board_schedule",
+      () => ({
+        thread_id: this.resolveThreadId(threadId),
+        actor,
+        prompt,
+        run_at_ms: runAtMs,
+        wake_target: wakeTarget,
+      }),
+      () => [{ sql: insSql, params: [id, this.resolveThreadId(threadId), channel, actor, prompt, wakeTarget, runAtMs, now] }, ev.sqlStmt],
+    );
     this.onChange?.(ev.event);
 
     return {
       ok: true,
       schedule: {
         id,
-        threadId: input.threadId,
+        threadId,
         channel,
-        actor: input.actor.trim() || "agent",
-        prompt: input.prompt.trim(),
+        actor,
+        prompt,
         wakeTarget,
         runAtMs,
         status: "pending",
@@ -1582,8 +1953,9 @@ export class BoardEngine {
     return fired;
   }
 
-  getThread(threadId: string): { thread: BoardThread; messages: BoardMessage[] } | null {
+  getThread(rawThreadId: string): { thread: BoardThread; messages: BoardMessage[] } | null {
     this.expireStaleLeases();
+    const threadId = this.resolveThreadId(rawThreadId);
     const row = this.db.prepare(`SELECT * FROM board_threads WHERE id = ?`).get(threadId) as
       | Record<string, unknown>
       | undefined;
