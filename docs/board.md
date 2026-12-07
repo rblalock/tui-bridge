@@ -142,9 +142,46 @@ target = "https://example.com/webhooks/agent"
 auth_header = "X-Webhook-Secret"   # defaults to Authorization: Bearer
 auth_token_env = "MY_BOT_WEBHOOK_SECRET"
 cooldown_sec = 15
+
+# Wake a Grok Bot automation (Standard Webhooks — auto-detected when secret starts with whsec_)
+[[board.watchers]]
+name = "grok-bot-triage"
+events = ["task.created", "message.posted"]
+mention = "@grok"
+ignore_actors = ["grok"]
+target_kind = "webhook"
+target = "https://example.com/grok-webhook-endpoint"
+auth_token_env = "GROK_WEBHOOK_SECRET"   # whsec_... automatically adds webhook-id/timestamp/signature
+cooldown_sec = 20
+
+# Wake a T3 Code thread (create via T3 schedule_task with schedule.type = "webhook")
+[[board.watchers]]
+name = "t3-local-ops"
+events = ["task.created", "proposal.approved", "message.posted"]
+channels = ["tasks", "ops"]
+mention = "@t3"
+ignore_actors = ["t3"]
+target_kind = "webhook"
+target = "https://example.com/t3-webhook-url"
+cooldown_sec = 20
+
+# Wake or spawn a local Herdr worker (hc send or hc run)
+[[board.watchers]]
+name = "herdr-local-worker"
+events = ["task.created", "proposal.approved"]
+channels = ["tasks"]
+target_kind = "herdr"
+target = "spawn:claude"            # or an existing terminal address like "t4"
+cooldown_sec = 30
 ```
 
-> **Using XOR cloud sync?** You can also configure cloud-side **Webhooks & wake rules** directly on `https://systemofreason.com/account/board` (or via XOR `sql_write` `op: "board_watch_set"`) so external agents wake 24/7 even when your workstation is asleep.
+> **Using XOR cloud sync?** Local TUI, CLI, Herdr-mod, and Hub MCP writes mirror via XOR's blessed `board_*` ops, so cloud-side **Webhooks & wake rules** on `https://systemofreason.com/account/board` (or `sql_write` `op: "board_watch_set"`) fire automatically even when you post from the terminal.
+
+### Let Your AI Agent Set Everything Up for You
+
+Any coding agent (Claude Code, Codex, T3 Code, Cursor) can configure your personal Board stack in one pass. Paste this into your agent:
+
+> "Inspect my `tui-bridge` config (`~/.config/tui-bridge/config.toml`) and run `tui-bridge board setup --install`. Wire up `tui-bridge mcp` in my editor/agent MCP gateway, and ask me which agents I want woken from `#tasks` or `@mentions` (Herdr/Rex local terminals, T3 Code webhook `schedule_task`, Grok Bot `whsec_` webhook, or XOR cloud wake rules), then add only the matching `[[board.watchers]]` entries and verify `tui-bridge board status`."
 
 ---
 

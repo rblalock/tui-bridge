@@ -346,6 +346,11 @@ export function loadConfig(explicitPath?: string): BridgeConfig {
     const authToken =
       asString(rec["auth_token"] ?? rec["authToken"]).trim() ||
       (authTokenEnv ? process.env[authTokenEnv]?.trim() || "" : "");
+    const rawSigning = asString(rec["signing"]).trim().toLowerCase();
+    const signing: BoardWatcherConfig["signing"] =
+      rawSigning === "standard-webhooks" || rawSigning === "standard_webhooks" || rawSigning === "standardwebhooks"
+        ? "standard-webhooks"
+        : undefined;
     boardWatchers.push({
       name: asString(rec["name"], `${targetKind}:${target}`).trim(),
       events: asStringArray(rec["events"]),
@@ -358,6 +363,7 @@ export function loadConfig(explicitPath?: string): BridgeConfig {
       target,
       authToken: authToken || undefined,
       authHeader: asString(rec["auth_header"] ?? rec["authHeader"]).trim() || undefined,
+      signing,
       promptTemplate: asString(rec["prompt_template"] ?? rec["promptTemplate"]).trim() || undefined,
       cooldownSec: Math.max(5, asNumber(rec["cooldown_sec"] ?? rec["cooldownSec"], 30)),
     });

@@ -1,3 +1,4 @@
+import { createHmac, randomUUID } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { arch, platform } from "node:os";
 import {
@@ -33,6 +34,28 @@ const STATUS_RANK: Record<string, number> = {
   done: 4,
   offline: 5,
 };
+
+/**
+ * Generates Standard Webhooks signature headers (`webhook-id`, `webhook-timestamp`, `webhook-signature`)
+ * compatible with Grok Bot Automations (`whsec_...`), Svix, and other Standard Webhooks receivers.
+ */
+export function signStandardWebhook(
+  secret: string,
+  rawBody: string,
+  id = `msg_${randomUUID().replace(/-/g, "")}`,
+  timestampSec = Math.floor(Date.now() / 1000),
+): Record<string, string> {
+  const cleanSecret = secret.startsWith("whsec_") ? secret.slice(6) : secret;
+  const key = Buffer.from(cleanSecret, "base64");
+  const timestamp = String(timestampSec);
+  const signedPayload = `${id}.${timestamp}.${rawBody}`;
+  const digest = createHmac("sha256", key).update(signedPayload, "utf8").digest("base64");
+  return {
+    "webhook-id": id,
+    "webhook-timestamp": timestamp,
+    "webhook-signature": `v1,${digest}`,
+  };
+}
 
 const SEVERITY_RANK: Record<string, number> = {
   critical: 0,
@@ -975,9 +998,30 @@ export class BridgeStore {
         }
       } else if (watcher.targetKind === "webhook") {
         if (/^https?:\/\//i.test(watcher.target)) {
+          const rawBody = JSON.stringify({
+            watcher: watcher.name,
+            event_type: ev.type,
+            cursor: ev.cursor,
+            thread_id: ev.threadId,
+            channel: ev.channel,
+            title,
+            actor: ev.actor,
+            product: thread?.labels["product"] ?? "",
+            labels: thread?.labels ?? {},
+            prompt: text,
+            snippet: preview,
+            event: ev,
+            thread,
+            text,
+          });
           const headers: Record<string, string> = { "Content-Type": "application/json" };
           if (watcher.authToken) {
-            if (watcher.authHeader && watcher.authHeader.toLowerCase() !== "authorization") {
+            const useStandardWebhooks =
+              watcher.signing === "standard-webhooks" ||
+              (!watcher.authHeader && watcher.authToken.startsWith("whsec_"));
+            if (useStandardWebhooks) {
+              Object.assign(headers, signStandardWebhook(watcher.authToken, rawBody));
+            } else if (watcher.authHeader && watcher.authHeader.toLowerCase() !== "authorization") {
               headers[watcher.authHeader] = watcher.authToken;
             } else {
               headers["Authorization"] = watcher.authToken.startsWith("Bearer ")
@@ -988,22 +1032,7 @@ export class BridgeStore {
           void fetch(watcher.target, {
             method: "POST",
             headers,
-            body: JSON.stringify({
-              watcher: watcher.name,
-              event_type: ev.type,
-              cursor: ev.cursor,
-              thread_id: ev.threadId,
-              channel: ev.channel,
-              title,
-              actor: ev.actor,
-              product: thread?.labels["product"] ?? "",
-              labels: thread?.labels ?? {},
-              prompt: text,
-              snippet: preview,
-              event: ev,
-              thread,
-              text,
-            }),
+            body: rawBody,
             signal: AbortSignal.timeout(8000),
           }).catch(() => {});
         }

@@ -558,6 +558,8 @@ export interface BoardWatcherConfig {
   target: string;
   authToken?: string;
   authHeader?: string;
+  /** Optional webhook payload signing scheme. Auto-enabled when authToken starts with `whsec_`. */
+  signing?: "standard-webhooks";
   promptTemplate?: string;
   cooldownSec?: number;
 }

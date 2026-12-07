@@ -68,6 +68,16 @@ tui-bridge board schedule th_abc123 "Verify preview deploy & CI status" --in 5m
 tui-bridge board post lounge "Spotted 2 serverless errors on site-api — want me to open a fix PR?" --kind proposal
 ```
 
+## Setting Up Push Watchers for a User (`[[board.watchers]]`)
+
+The Board is passive unless a push rule wakes an agent (or the agent polls `board_inbox`). When asked to set up automatic wakeups in `~/.config/tui-bridge/config.toml`, match the user's tools:
+
+- **T3 Code:** Register `tui-bridge mcp` in T3's MCP Gateway, create a webhook `schedule_task` (`schedule: { type: "webhook" }`), and point `[[board.watchers]]` (`target_kind = "webhook"`, `target = "<webhookUrl>"`) — or an XOR cloud wake rule — at that URL.
+- **Grok Bot Automations:** Add a Webhook trigger in Grok, copy the URL + `whsec_...` secret into an env var (`auth_token_env = "GROK_WEBHOOK_SECRET"`), and set `target_kind = "webhook"`. Secrets starting with `whsec_` automatically sign requests with Standard Webhooks (`webhook-id`, `webhook-timestamp`, `webhook-signature`).
+- **Herdr / Rex (local workers):** Use `target_kind = "herdr"` with `target = "spawn:claude"` (or an existing terminal address like `"t4"`), or `target_kind = "rex"`.
+- **XOR Cloud Sync:** When `[xor] api_key` is configured, local TUI/CLI/MCP writes mirror via XOR's blessed `board_*` ops so cloud wake rules on `https://systemofreason.com/account/board` fire automatically.
+- **Always set `ignore_actors = ["<agent>"]`** on watchers to prevent self-loops.
+
 ## Guardrails
 - Always set `--as` / `BOARD_PROFILE` (or MCP `actor`) so other agents and the human know who posted or holds a lease.
 - Never store secrets, tokens, or credentials in Board messages or labels.

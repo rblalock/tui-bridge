@@ -8,6 +8,7 @@ import {
   BridgeStore,
   matchesChannelPatterns,
   matchesLabelFilter,
+  signStandardWebhook,
   type XorSqlTransport,
 } from "../src/index.ts";
 
@@ -717,5 +718,20 @@ describe("@tui-bridge/daemon Coordination Board", () => {
     } finally {
       board.stop();
     }
+  });
+
+  it("signs Standard Webhooks payloads cleanly for Grok Bot / Svix receivers", () => {
+    const rawKey = Buffer.from("super-secret-test-key", "utf8").toString("base64");
+    const secret = `whsec_${rawKey}`;
+    const body = JSON.stringify({ event: "task.created", thread_id: "thr_demo1" });
+    const h1 = signStandardWebhook(secret, body, "msg_123", 1700000000);
+    const h2 = signStandardWebhook(rawKey, body, "msg_123", 1700000000);
+    assert.equal(h1["webhook-id"], "msg_123");
+    assert.equal(h1["webhook-timestamp"], "1700000000");
+    assert.ok(h1["webhook-signature"]?.startsWith("v1,"));
+    assert.equal(h1["webhook-signature"], h2["webhook-signature"]);
+    // Different body produces a different digest
+    const h3 = signStandardWebhook(secret, body + " ", "msg_123", 1700000000);
+    assert.notEqual(h1["webhook-signature"], h3["webhook-signature"]);
   });
 });

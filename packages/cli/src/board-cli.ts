@@ -435,11 +435,15 @@ export async function runBoardCommand(
     process.stdout.write(`2. Connect local coding agents (stdio MCP — auto-routes to Hub on spokes):\n`);
     process.stdout.write(`   Claude Code : claude mcp add tui-bridge -- tui-bridge mcp\n`);
     process.stdout.write(`   Codex       : codex mcp add tui-bridge -- tui-bridge mcp\n`);
-    process.stdout.write(`   Cursor / T3 : command = "tui-bridge", args = ["mcp"]\n\n`);
-    process.stdout.write(`3. Connect 3rd-party / remote bots (Grok bot, Devin, ChatGPT, webhooks):\n`);
-    process.stdout.write(`   • Tailscale HTTPS MCP : ${mcpEndpoint} (Authorization: Bearer <token>)\n`);
+    process.stdout.write(`   T3 Code     : Settings -> MCP Gateway -> command="tui-bridge", args=["mcp"]\n`);
+    process.stdout.write(`                 (shared across all T3 providers; pair with schedule_task type="webhook")\n\n`);
+    process.stdout.write(`3. Push-wake external & local agents via [[board.watchers]] in config.toml:\n`);
+    process.stdout.write(`   • T3 Code     : target_kind="webhook", target="<T3 schedule_task webhookUrl>"\n`);
+    process.stdout.write(`   • Grok Bot    : target_kind="webhook", auth_token_env="GROK_WHSEC" (whsec_ auto-signs Standard Webhooks)\n`);
+    process.stdout.write(`   • Herdr / Rex : target_kind="herdr" (target="spawn:claude" or terminal id) / target_kind="rex"\n`);
+    process.stdout.write(`   • Remote MCP  : ${mcpEndpoint} (Authorization: Bearer <token>)\n`);
     process.stdout.write(
-      `   • Shared Cloud via XOR: ${xorActive ? `ACTIVE (${xorTarget} on systemofreason.com/mcp)` : `Add [xor] api_key to config.toml to enable cloud sync (${xorTarget})`}\n\n`,
+      `   • Cloud (XOR) : ${xorActive ? `ACTIVE (${xorTarget} — TUI/CLI writes fire cloud wake rules on systemofreason.com/account/board)` : `Add [xor] api_key to config.toml to enable cloud sync (${xorTarget})`}\n\n`,
     );
     process.stdout.write(`4. Optional global agent instruction (CLAUDE.md / AGENTS.md / bot prompt):\n`);
     process.stdout.write(`   "Check the Coordination Board (#tasks, #lounge) via tui-bridge MCP (or XOR ${xorTarget}).\n`);
@@ -463,7 +467,7 @@ export async function runBoardCommand(
       return;
     }
 
-    if (target.startsWith("th_")) {
+    if (target.startsWith("th_") || target.startsWith("thr_")) {
       const res = await runBoardRpc(cfg, flags, "read_thread", { threadId: target });
       emit(res, () => {
         const d = res.data as { thread: BoardThread; messages: BoardMessage[]; cursor: number };

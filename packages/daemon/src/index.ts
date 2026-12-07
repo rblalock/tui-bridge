@@ -1,5 +1,5 @@
 export { loadAllPlugins, type LoadedPlugin } from "./loader.ts";
-export { BridgeStore, type RemoteActionDispatcher } from "./store.ts";
+export { BridgeStore, signStandardWebhook, type RemoteActionDispatcher } from "./store.ts";
 export { BridgeMcpServer } from "./mcp.ts";
 export { BridgeDaemon } from "./server.ts";
 export {
