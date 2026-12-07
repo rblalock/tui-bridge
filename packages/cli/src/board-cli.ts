@@ -410,6 +410,9 @@ export async function runBoardCommand(
       join(home, ".agents", "skills", "tui-bridge-board"),
       ...(existsSync(join(home, ".claude")) ? [join(home, ".claude", "skills", "tui-bridge-board")] : []),
       ...(existsSync(join(home, ".codex")) ? [join(home, ".codex", "skills", "tui-bridge-board")] : []),
+      ...(existsSync(join(home, ".gemini", "antigravity"))
+        ? [join(home, ".gemini", "antigravity", "skills", "tui-bridge-board")]
+        : []),
     ];
 
     const installed: string[] = [];
