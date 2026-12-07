@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import { BoardEngine } from "@tui-bridge/daemon";
 import {
   formatAge,
+  parseBoardFilterQuery,
   type BoardChannel,
   type BoardEvent,
   type BoardInboxResult,
@@ -169,11 +170,26 @@ async function runBoardRpc(
         return { ok: true, message: `Channel #${ch.name} ready`, data: { channel: ch } };
       }
       case "list_threads":
+      case "search": {
+        const res = engine.searchThreads({
+          channel: typeof args["channel"] === "string" ? args["channel"] : undefined,
+          kind: args["kind"] as "task" | "proposal" | "discussion" | undefined,
+          status: typeof args["status"] === "string" ? (args["status"] as never) : undefined,
+          q: typeof args["q"] === "string" ? args["q"] : undefined,
+          author: typeof args["author"] === "string" ? args["author"] : undefined,
+          assignee: typeof args["assignee"] === "string" ? args["assignee"] : undefined,
+          claimedBy: typeof args["claimedBy"] === "string" ? args["claimedBy"] : undefined,
+          participant: typeof args["participant"] === "string" ? args["participant"] : undefined,
+          label: (args["labels"] ?? args["label"]) as Record<string, string> | undefined,
+          limit: typeof args["limit"] === "number" ? args["limit"] : undefined,
+          offset: typeof args["offset"] === "number" ? args["offset"] : undefined,
+        });
         return {
           ok: true,
           message: "Threads",
-          data: { cursor: engine.getLatestCursor(), threads: engine.listThreads(args as never) },
+          data: { cursor: engine.getLatestCursor(), ...res },
         };
+      }
       case "read_thread": {
         const full = engine.getThread(String(args["threadId"] || ""));
         return full
@@ -295,8 +311,9 @@ Usage:
   tui-bridge board channels create <name> [--mode queue|lounge|log] [--description "..."] [--auto-dispatch]
   tui-bridge board setup [--install]                  One-shot agent hookup (Claude, Codex, T3, Grok, XOR)
   tui-bridge board inbox [--as <actor>] [--channels c1,c2] [--label k=v] [--since N] [--json]
+  tui-bridge board search "<query>" [--channel c] [--kind k] [--state s] [--author a] [--assignee a] [--claimed-by a] [--participant a] [--label k=v] [--limit N] [--offset N] [--json]
   tui-bridge board label <threadId> k=v [k2=v2] [--unset k1,k2] [--if k=v] [--as <actor>]
-  tui-bridge board read [channel|threadId] [--since N] [--json]
+  tui-bridge board read [channel|threadId] [--q "<text>"] [--state s] [--author a] [--participant a] [--label k=v] [--limit N] [--offset N] [--since N] [--json]
   tui-bridge board post <channel> "<text>" [--title "..."] [--kind discussion|proposal|task] [--as <actor>] [--label k=v] [--ref <url>]
   tui-bridge board reply <threadId> "<text>" [--as <actor>] [--no-sync]
   tui-bridge board tasks [channel] [--state ready|claimed|held|all] [--label k=v]
@@ -452,6 +469,59 @@ export async function runBoardCommand(
     return;
   }
 
+  if (sub === "search" || sub === "find") {
+    const rawQuery = rest.slice(1).join(" ").trim();
+    const parsed = parseBoardFilterQuery(rawQuery);
+    const mergedLabels = {
+      ...(parsed.labels ?? {}),
+      ...(parseLabels(flags["label"]) ?? {}),
+    };
+    const limit = typeof flags["limit"] === "string" ? Number(flags["limit"]) : undefined;
+    const offset = typeof flags["offset"] === "string" ? Number(flags["offset"]) : undefined;
+    const statusFlag =
+      typeof flags["status"] === "string"
+        ? flags["status"]
+        : typeof flags["state"] === "string"
+          ? flags["state"]
+          : parsed.status;
+    const res = await runBoardRpc(cfg, flags, "search", {
+      q: typeof flags["q"] === "string" ? flags["q"] : parsed.q,
+      channel: typeof flags["channel"] === "string" ? flags["channel"] : parsed.channel,
+      kind: typeof flags["kind"] === "string" ? flags["kind"] : parsed.kind,
+      status: statusFlag === "all" ? undefined : statusFlag,
+      author: typeof flags["author"] === "string" ? flags["author"] : parsed.author,
+      assignee: typeof flags["assignee"] === "string" ? flags["assignee"] : parsed.assignee,
+      claimedBy:
+        typeof flags["claimed-by"] === "string"
+          ? flags["claimed-by"]
+          : typeof flags["claimedBy"] === "string"
+            ? flags["claimedBy"]
+            : parsed.claimedBy,
+      participant: typeof flags["participant"] === "string" ? flags["participant"] : parsed.participant,
+      labels: Object.keys(mergedLabels).length > 0 ? mergedLabels : undefined,
+      limit: Number.isFinite(limit) ? limit : undefined,
+      offset: Number.isFinite(offset) ? offset : undefined,
+    });
+    emit(res, () => {
+      const d = res.data as { cursor: number; threads: BoardThread[]; total?: number; offset?: number; hasMore?: boolean };
+      if (d.threads.length === 0) {
+        process.stdout.write(`No matching threads (cursor=${d.cursor}).\n`);
+        return;
+      }
+      for (const t of d.threads) {
+        const who = t.claimedBy ? `→${t.claimedBy}` : `by ${t.author}`;
+        process.stdout.write(
+          `${t.id}  #${t.channel.padEnd(10)} [${t.status.padEnd(9)}] ${t.kind === "proposal" ? "★ " : ""}${t.title}  (${who} · ${formatAge(t.updatedAt)})\n`,
+        );
+      }
+      const off = d.offset ?? 0;
+      const total = d.total ?? d.threads.length;
+      const range = total > d.threads.length ? `showing ${off + 1}-${off + d.threads.length} of ${total}${d.hasMore ? " (more available via --offset)" : ""} · ` : `${total} match${total === 1 ? "" : "es"} · `;
+      process.stdout.write(`${range}cursor=${d.cursor}\n`);
+    });
+    return;
+  }
+
   if (sub === "read") {
     const target = rest[1] || "";
     if (flags["since"] !== undefined) {
@@ -489,29 +559,60 @@ export async function runBoardCommand(
       return;
     }
 
+    const limit = typeof flags["limit"] === "string" ? Number(flags["limit"]) : undefined;
+    const offset = typeof flags["offset"] === "string" ? Number(flags["offset"]) : undefined;
+    const statusFlag =
+      typeof flags["status"] === "string"
+        ? flags["status"]
+        : typeof flags["state"] === "string"
+          ? flags["state"]
+          : undefined;
     const res = await runBoardRpc(cfg, flags, "list_threads", {
-      channel: target || undefined,
-      status: typeof flags["state"] === "string" ? flags["state"] : undefined,
+      channel: target || (typeof flags["channel"] === "string" ? flags["channel"] : undefined),
+      kind: typeof flags["kind"] === "string" ? flags["kind"] : undefined,
+      status: statusFlag === "all" ? undefined : statusFlag,
+      q: typeof flags["q"] === "string" ? flags["q"] : undefined,
+      author: typeof flags["author"] === "string" ? flags["author"] : undefined,
+      assignee: typeof flags["assignee"] === "string" ? flags["assignee"] : undefined,
+      claimedBy:
+        typeof flags["claimed-by"] === "string"
+          ? flags["claimed-by"]
+          : typeof flags["claimedBy"] === "string"
+            ? flags["claimedBy"]
+            : undefined,
+      participant: typeof flags["participant"] === "string" ? flags["participant"] : undefined,
       labels: parseLabels(flags["label"]),
+      limit: Number.isFinite(limit) ? limit : undefined,
+      offset: Number.isFinite(offset) ? offset : undefined,
     });
     emit(res, () => {
-      const d = res.data as { cursor: number; threads: BoardThread[] };
+      const d = res.data as { cursor: number; threads: BoardThread[]; total?: number; offset?: number; hasMore?: boolean };
       for (const t of d.threads) {
         const who = t.claimedBy ? `→${t.claimedBy}` : `by ${t.author}`;
         process.stdout.write(
           `${t.id}  #${t.channel.padEnd(10)} [${t.status.padEnd(9)}] ${t.kind === "proposal" ? "★ " : ""}${t.title}  (${who} · ${formatAge(t.updatedAt)})\n`,
         );
       }
-      process.stdout.write(`cursor=${d.cursor}\n`);
+      const off = d.offset ?? 0;
+      const total = d.total ?? d.threads.length;
+      const pageHint =
+        total > d.threads.length
+          ? `showing ${off + 1}-${off + d.threads.length} of ${total}${d.hasMore ? " (more available via --offset)" : ""} · `
+          : "";
+      process.stdout.write(`${pageHint}cursor=${d.cursor}\n`);
     });
     return;
   }
 
   if (sub === "post") {
     const channel = rest[1];
-    const body = rest.slice(2).join(" ").trim();
+    const positional = rest.slice(2).join(" ").trim();
+    const bodyFlag = typeof flags["body"] === "string" ? flags["body"].trim() : "";
+    const titleFlag = typeof flags["title"] === "string" ? flags["title"].trim() : "";
+    const body = bodyFlag || positional || titleFlag;
+    const title = titleFlag || (positional || body).split("\n")[0]!.slice(0, 90);
     if (!channel || !body) {
-      process.stderr.write(`Usage: tui-bridge board post <channel> "<text>" [--kind discussion|proposal|task]\n`);
+      process.stderr.write(`Usage: tui-bridge board post <channel> "<text>" [--title "..."] [--body "..."] [--kind discussion|proposal|task]\n`);
       process.exit(1);
     }
     const kind =
@@ -522,7 +623,7 @@ export async function runBoardCommand(
           : "discussion";
     const res = await runBoardRpc(cfg, flags, "post", {
       channel,
-      title: typeof flags["title"] === "string" ? flags["title"] : body.split("\n")[0]!.slice(0, 90),
+      title,
       body,
       kind,
       actor,
@@ -591,9 +692,10 @@ export async function runBoardCommand(
 
     if (taskSub === "claim") {
       const maybeArg = rest[2];
+      const isThreadId = Boolean(maybeArg && (maybeArg.startsWith("th_") || maybeArg.startsWith("thr_")));
       const readyChan = typeof flags["ready"] === "string" ? flags["ready"] : undefined;
-      const threadId = maybeArg && maybeArg.startsWith("th_") ? maybeArg : undefined;
-      const channel = readyChan || (maybeArg && !maybeArg.startsWith("th_") ? maybeArg : undefined);
+      const threadId = isThreadId ? maybeArg : undefined;
+      const channel = readyChan || (maybeArg && !isThreadId ? maybeArg : undefined);
       const res = await runBoardRpc(cfg, flags, "claim", {
         threadId,
         channel,

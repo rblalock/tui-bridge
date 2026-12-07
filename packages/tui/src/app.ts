@@ -1,5 +1,6 @@
 import {
   formatAge,
+  parseBoardFilterQuery,
   type AgentItem,
   type BoardMessage,
   type BoardThread,
@@ -102,6 +103,11 @@ export interface BridgeUiState {
   inspectedRow: HostRow | null;
   inspectedRowScroll: number;
   boardFilter: string;
+  boardSearchOpen: boolean;
+  boardSearchQuery: string;
+  boardSearchResults: BoardThread[] | null;
+  boardSearchTotal: number | null;
+  boardSearchLoading: boolean;
   boardSelectedThreadId: string | null;
   boardThreadMessages: Record<string, BoardMessage[]>;
   boardComposerMode: "reply" | "new_task" | "new_post" | "new_channel" | null;
@@ -143,6 +149,11 @@ export function createInitialUiState(
     inspectedRow: null,
     inspectedRowScroll: 0,
     boardFilter: "all",
+    boardSearchOpen: false,
+    boardSearchQuery: "",
+    boardSearchResults: null,
+    boardSearchTotal: null,
+    boardSearchLoading: false,
     boardSelectedThreadId: null,
     boardThreadMessages: {},
     boardComposerMode: null,
@@ -1687,6 +1698,29 @@ export function createBridgeView(
         });
       }
     }
+    if (snap.board?.enabled) {
+      const boardTabId = activeTabs(snap).find((tab) => tab.kind === "board")?.id ?? "board";
+      for (const t of snap.board.threads) {
+        const who = t.claimedBy ? `→${t.claimedBy}` : t.author;
+        entries.push({
+          id: `board:${t.id}`,
+          label: `[BOARD] #${t.channel} · ${t.title} (${t.id} · ${t.status} · ${who})`,
+          onSelect: () => {
+            actions.closePalette();
+            actions.setTab(boardTabId);
+            state.boardFilter = "all";
+            state.boardSearchOpen = false;
+            state.boardSearchQuery = "";
+            state.boardSearchResults = null;
+            state.boardSearchTotal = null;
+            state.boardSearchLoading = false;
+            state.boardSelectedThreadId = t.id;
+            state.boardDetailScroll = 0;
+            hydrateBoardThread(t.id, t.updatedAt, true);
+          },
+        });
+      }
+    }
     for (const m of snap.machines) {
       entries.push({
         id: `machine:${m.id}`,
@@ -2004,9 +2038,10 @@ export function createBridgeView(
         Dialog.Content(root, box);
         const inner = inset(box, 2);
         const lines = [
-          ["1-4 / click", "Switch tabs (CMD / WORK / DESK / PLUGINS)"],
+          ["1-4 / click", "Switch tabs (CMD / BOARD / WORK / DESK / PLUGINS)"],
           ["Click / Enter", "Inspect agent, open PR/task, click [ ] to complete Todoist"],
-          ["/ or Ctrl+K", "Global fuzzy search"],
+          ["/ or Ctrl+K", "Global fuzzy search (agents, work, board, hosts, tabs)"],
+          ["f (on BOARD)", "Filter Board (#chan from: to: by: status: kind: k=v)"],
           ["v", "Cycle CMD view: Lanes -> Split -> Cards"],
           ["l / s / c / g / e", "CMD mode: Lanes / Split / Cards / Graph / Recent"],
           ["w / click", "WORK Usage range: 24H / 7D / 30D / 90D"],
@@ -2026,6 +2061,167 @@ export function createBridgeView(
   }
 
   const boardLoadedTimestamps = new Map<string, number>();
+  let boardSearchSeq = 0;
+
+  function clearBoardSearch(close = true): void {
+    boardSearchSeq += 1;
+    state.boardSearchQuery = "";
+    state.boardSearchResults = null;
+    state.boardSearchTotal = null;
+    state.boardSearchLoading = false;
+    if (close) state.boardSearchOpen = false;
+  }
+
+  function buildBoardSearchArgs(raw: string): Record<string, unknown> {
+    const parsed = parseBoardFilterQuery(raw);
+    const args: Record<string, unknown> = { limit: 80 };
+    if (parsed.q) args["q"] = parsed.q;
+    if (parsed.author) args["author"] = parsed.author;
+    if (parsed.assignee) args["assignee"] = parsed.assignee;
+    if (parsed.claimedBy) args["claimedBy"] = parsed.claimedBy;
+    if (parsed.participant) args["participant"] = parsed.participant;
+    if (parsed.labels && Object.keys(parsed.labels).length > 0) args["labels"] = parsed.labels;
+
+    // Combine sidebar filter unless overridden by explicit qualifiers in the query
+    const f = state.boardFilter;
+    if (parsed.channel) {
+      args["channel"] = parsed.channel;
+    } else if (f !== "all" && f !== "proposals" && f !== "held" && f !== "claimed" && f !== "ready") {
+      args["channel"] = f;
+    }
+
+    if (parsed.kind) {
+      args["kind"] = parsed.kind;
+    } else if (f === "proposals") {
+      args["kind"] = "proposal";
+    } else if (f === "ready") {
+      args["kind"] = "task";
+    }
+
+    if (parsed.status) {
+      args["status"] = parsed.status;
+    } else if (f === "proposals") {
+      args["status"] = "open";
+    } else if (f === "held" || f === "claimed" || f === "ready") {
+      args["status"] = f;
+    }
+
+    return args;
+  }
+
+  function matchesLocalBoardQuery(t: BoardThread, raw: string): boolean {
+    const parsed = parseBoardFilterQuery(raw);
+    if (parsed.channel) {
+      const ch = parsed.channel.toLowerCase();
+      const tc = t.channel.toLowerCase();
+      if (ch.endsWith("/") ? !tc.startsWith(ch) : tc !== ch) return false;
+    }
+    if (parsed.kind && t.kind !== parsed.kind) return false;
+    if (parsed.status) {
+      if (parsed.status === "active") {
+        if (!["open", "ready", "claimed", "blocked", "held"].includes(t.status)) return false;
+      } else if (t.status !== parsed.status) {
+        return false;
+      }
+    }
+    if (parsed.author && t.author.toLowerCase() !== parsed.author.toLowerCase()) return false;
+    if (parsed.assignee && (t.assignee ?? "").toLowerCase() !== parsed.assignee.toLowerCase()) return false;
+    if (parsed.claimedBy && (t.claimedBy ?? "").toLowerCase() !== parsed.claimedBy.toLowerCase()) return false;
+    if (parsed.participant) {
+      const p = parsed.participant.toLowerCase();
+      const hit =
+        t.author.toLowerCase() === p ||
+        (t.assignee ?? "").toLowerCase() === p ||
+        (t.claimedBy ?? "").toLowerCase() === p ||
+        (t.latestMessage?.author.toLowerCase() === p);
+      if (!hit) return false;
+    }
+    if (parsed.labels) {
+      for (const [k, rawWanted] of Object.entries(parsed.labels)) {
+        const actual = t.labels[k];
+        if (actual === undefined) return false;
+        if (rawWanted !== "*") {
+          const alts = rawWanted.split("|").map((s) => s.trim()).filter(Boolean);
+          if (alts.length > 0 && !alts.includes(actual)) return false;
+        }
+      }
+    }
+    if (parsed.q) {
+      const hay = [
+        t.id,
+        t.title,
+        t.channel,
+        t.author,
+        t.assignee ?? "",
+        t.claimedBy ?? "",
+        t.resultSummary ?? "",
+        t.latestMessage?.body ?? "",
+        Object.entries(t.labels)
+          .map(([k, v]) => `${k}=${v}`)
+          .join(" "),
+      ]
+        .join(" ")
+        .toLowerCase();
+      const terms = parsed.q.toLowerCase().split(/\s+/).filter(Boolean);
+      for (const term of terms) {
+        if (!hay.includes(term)) return false;
+      }
+    }
+    return true;
+  }
+
+  function triggerBoardSearch(snap: BridgeSnapshot): void {
+    const raw = state.boardSearchQuery.trim();
+    if (!raw) {
+      clearBoardSearch(false);
+      return;
+    }
+    const seq = ++boardSearchSeq;
+    state.boardSearchResults = null;
+    state.boardSearchTotal = null;
+    if (!callbacks.onAction) {
+      state.boardSearchLoading = false;
+      return;
+    }
+    state.boardSearchLoading = true;
+    const args = buildBoardSearchArgs(raw);
+    void Promise.resolve(
+      callbacks.onAction({
+        id: "search",
+        pluginId: "board",
+        label: "Search Board",
+        args,
+      }),
+    ).then((res) => {
+      if (seq !== boardSearchSeq) return;
+      state.boardSearchLoading = false;
+      if (res.ok && res.data && typeof res.data === "object") {
+        const d = res.data as { threads?: BoardThread[]; total?: number };
+        if (Array.isArray(d.threads)) {
+          state.boardSearchResults = d.threads;
+          state.boardSearchTotal = typeof d.total === "number" ? d.total : d.threads.length;
+          if (
+            d.threads.length > 0 &&
+            (!state.boardSelectedThreadId || !d.threads.some((t) => t.id === state.boardSelectedThreadId))
+          ) {
+            state.boardSelectedThreadId = d.threads[0]!.id;
+            state.boardDetailScroll = 0;
+            hydrateBoardThread(d.threads[0]!.id, d.threads[0]!.updatedAt);
+          }
+          callbacks.onRedraw?.();
+        }
+      }
+    });
+    // Ensure selection updates immediately against local filter while Hub search is in flight
+    const localList = getFilteredBoardThreads(snap);
+    if (
+      localList.length > 0 &&
+      (!state.boardSelectedThreadId || !localList.some((t) => t.id === state.boardSelectedThreadId))
+    ) {
+      state.boardSelectedThreadId = localList[0]!.id;
+      state.boardDetailScroll = 0;
+    }
+  }
 
   function getBoardFilterIds(snap: BridgeSnapshot): string[] {
     const channels = (snap.board?.channels ?? []).map((c) => c.name);
@@ -2039,6 +2235,9 @@ export function createBridgeView(
     const nextId = ids[(curIdx + delta + ids.length) % ids.length]!;
     state.boardFilter = nextId;
     state.boardDetailScroll = 0;
+    if (state.boardSearchQuery.trim()) {
+      triggerBoardSearch(snap);
+    }
     const list = getFilteredBoardThreads(snap);
     state.boardSelectedThreadId = list[0]?.id ?? null;
     if (list[0]) hydrateBoardThread(list[0].id, list[0].updatedAt, true);
@@ -2059,21 +2258,29 @@ export function createBridgeView(
   }
 
   function getFilteredBoardThreads(snap: BridgeSnapshot): BoardThread[] {
+    const rawQuery = state.boardSearchQuery.trim();
+    if (rawQuery && state.boardSearchResults !== null) {
+      return state.boardSearchResults;
+    }
     const all = snap.board?.threads ?? [];
+    const parsed = rawQuery ? parseBoardFilterQuery(rawQuery) : null;
     const f = state.boardFilter;
     let list: BoardThread[];
     if (f === "all") {
       list = all;
     } else if (f === "proposals") {
-      list = all.filter((t) => t.kind === "proposal" && t.status === "open");
+      list = all.filter((t) => (parsed?.kind ? true : t.kind === "proposal") && (parsed?.status ? true : t.status === "open"));
     } else if (f === "held") {
-      list = all.filter((t) => t.status === "held");
+      list = parsed?.status ? all : all.filter((t) => t.status === "held");
     } else if (f === "claimed") {
-      list = all.filter((t) => t.status === "claimed");
+      list = parsed?.status ? all : all.filter((t) => t.status === "claimed");
     } else if (f === "ready") {
-      list = all.filter((t) => t.kind === "task" && t.status === "ready");
+      list = all.filter((t) => (parsed?.kind ? true : t.kind === "task") && (parsed?.status ? true : t.status === "ready"));
     } else {
-      list = all.filter((t) => t.channel === f);
+      list = parsed?.channel ? all : all.filter((t) => t.channel === f);
+    }
+    if (rawQuery) {
+      list = list.filter((t) => matchesLocalBoardQuery(t, rawQuery));
     }
     const statusOrder = (t: BoardThread): number => {
       if (t.status === "held") return 0;
@@ -2220,6 +2427,7 @@ export function createBridgeView(
           onClick: () => {
             state.boardFilter = flt.id;
             state.boardDetailScroll = 0;
+            if (state.boardSearchQuery.trim()) triggerBoardSearch(snap);
           },
         });
         y++;
@@ -2263,6 +2471,7 @@ export function createBridgeView(
           onClick: () => {
             state.boardFilter = ch.name;
             state.boardDetailScroll = 0;
+            if (state.boardSearchQuery.trim()) triggerBoardSearch(snap);
           },
         });
         y++;
@@ -2313,23 +2522,104 @@ export function createBridgeView(
                 : state.boardFilter === "ready"
                 ? "READY TASK QUEUE"
                 : `#${state.boardFilter.toUpperCase()}`;
+      const searchActive = state.boardSearchOpen || state.boardSearchQuery.trim().length > 0;
+      const countText =
+        state.boardSearchQuery.trim().length > 0
+          ? state.boardSearchLoading
+            ? "searching…"
+            : state.boardSearchTotal !== null && state.boardSearchTotal > filtered.length
+              ? `${filtered.length}/${state.boardSearchTotal}`
+              : `${filtered.length} hit${filtered.length === 1 ? "" : "s"}`
+          : `${filtered.length} · c${board.cursor}`;
       writeSplitOnPanel(
         frame,
         ix,
         listRect.y + 1,
         iw,
         heading,
-        `${filtered.length} · c${board.cursor}`,
+        countText,
         pal.white,
-        pal.muted,
+        searchActive ? pal.teal : pal.muted,
         pal.panel,
         { leftBold: true },
       );
 
-      let y = listRect.y + 3;
+      // Inline FTS5 filter bar (click or press [f])
+      const filterY = listRect.y + 2;
+      const filterBarRect: Rect = { x: ix, y: filterY, columns: iw, rows: 1 };
+      paint(frame, filterBarRect, inkOn(searchActive ? pal.white : pal.faint, pal.raised));
+      const clearPill = state.boardSearchQuery.length > 0 ? " × " : "";
+      const clearW = widthOf(clearPill);
+      const prefix = state.boardSearchOpen ? "f> " : "f: ";
+      const prefixW = widthOf(prefix);
+      text(
+        frame,
+        ix,
+        filterY,
+        prefix,
+        inkOn(state.boardSearchOpen ? pal.teal : searchActive ? pal.blue : pal.muted, pal.raised, {
+          bold: state.boardSearchOpen,
+        }),
+      );
+      const queryW = Math.max(4, iw - prefixW - clearW - (state.boardSearchOpen ? 1 : 0));
+      if (state.boardSearchQuery.length > 0) {
+        const shown =
+          state.boardSearchQuery.length > queryW
+            ? state.boardSearchQuery.slice(-queryW)
+            : state.boardSearchQuery;
+        text(
+          frame,
+          ix + prefixW,
+          filterY,
+          state.boardSearchOpen ? `${shown}█` : shown,
+          inkOn(pal.white, pal.raised, { bold: state.boardSearchOpen }),
+        );
+      } else if (state.boardSearchOpen) {
+        text(frame, ix + prefixW, filterY, "█", inkOn(pal.teal, pal.raised, { bold: true }));
+        if (queryW > 4) {
+          text(
+            frame,
+            ix + prefixW + 2,
+            filterY,
+            truncate("#chan from: status: k=v (Enter/Esc)", queryW - 2),
+            inkOn(pal.faint, pal.raised),
+          );
+        }
+      } else {
+        text(
+          frame,
+          ix + prefixW,
+          filterY,
+          truncate("filter · #chan by: status: k=v", queryW),
+          inkOn(pal.faint, pal.raised),
+        );
+      }
+      clickRegions.push({
+        rect: { x: ix, y: filterY, columns: Math.max(1, iw - clearW), rows: 1 },
+        onClick: () => {
+          state.boardSearchOpen = true;
+        },
+      });
+      if (clearW > 0) {
+        const clearX = ix + iw - clearW;
+        text(frame, clearX, filterY, clearPill, inkOn(pal.red, pal.raised, { bold: true }));
+        clickRegions.push({
+          rect: { x: clearX, y: filterY, columns: clearW, rows: 1 },
+          onClick: () => {
+            clearBoardSearch(true);
+          },
+        });
+      }
+
+      let y = listRect.y + 4;
       if (filtered.length === 0) {
-        writeOnPanel(frame, ix, y++, iw, "No threads in this view yet.", pal.muted, pal.panel);
-        writeOnPanel(frame, ix, y + 1, iw, "Press [n] for a task or [p] to post in #lounge.", pal.faint, pal.panel);
+        if (state.boardSearchQuery.trim()) {
+          writeOnPanel(frame, ix, y++, iw, "No threads match this filter.", pal.muted, pal.panel);
+          writeOnPanel(frame, ix, y + 1, iw, "Press [Esc] to clear or edit your query.", pal.faint, pal.panel);
+        } else {
+          writeOnPanel(frame, ix, y++, iw, "No threads in this view yet.", pal.muted, pal.panel);
+          writeOnPanel(frame, ix, y + 1, iw, "Press [n] for a task or [p] to post in #lounge.", pal.faint, pal.panel);
+        }
       } else {
         for (const t of filtered) {
           if (y + 2 > maxY) break;
@@ -2676,7 +2966,7 @@ export function createBridgeView(
         : state.tab === "cmd"
           ? `${tabSpan}   v lanes/split/cards   / search   t theme   m host   r sync   ? help   q quit`
           : state.tab === "board"
-            ? `${tabSpan}   [/] chan   j/k thread   r reply   y copy id   a approve   n task   p post   c chan   x done   q quit`
+            ? `${tabSpan}   [/] chan   f filter   j/k thread   r reply   y copy id   a approve   n task   p post   x done   q quit`
             : paged
             ? `${tabSpan}   [/] or h/l scroll ${isHostPaged ? "hosts" : "lanes"}   / search   t theme   m host   r sync   ? help   q quit`
             : `${tabSpan}   / search   t theme   m host   r sync   ? help   q quit`;
@@ -2904,6 +3194,38 @@ export function createBridgeView(
       return true;
     }
 
+    if (state.boardSearchOpen && currentTabSpec().kind === "board") {
+      if (key.name === "escape") {
+        clearBoardSearch(true);
+        return true;
+      }
+      if (key.name === "enter") {
+        state.boardSearchOpen = false;
+        return true;
+      }
+      if (key.name === "down") {
+        return stepBoardThread(snap, 1);
+      }
+      if (key.name === "up") {
+        return stepBoardThread(snap, -1);
+      }
+      if (key.name === "backspace") {
+        state.boardSearchQuery = state.boardSearchQuery.slice(0, -1);
+        triggerBoardSearch(snap);
+        return true;
+      }
+      if (matchesShortcut(key, "ctrl+u")) {
+        clearBoardSearch(false);
+        return true;
+      }
+      if ((key.name === "char" || key.name === "paste") && key.text && !key.ctrl && !key.alt) {
+        state.boardSearchQuery += key.text;
+        triggerBoardSearch(snap);
+        return true;
+      }
+      return true;
+    }
+
     if (state.paletteOpen) {
       if (key.name === "escape") {
         actions.closePalette();
@@ -3003,6 +3325,12 @@ export function createBridgeView(
           const pickedTab = activeTabs(snap)[Number(key.text) - 1];
           return pickedTab ? actions.setTab(pickedTab.id) : false;
         }
+        case "f":
+          if (currentTabSpec().kind === "board") {
+            state.boardSearchOpen = true;
+            return true;
+          }
+          return false;
         case "r":
           if (currentTabSpec().kind === "board" && state.boardSelectedThreadId) {
             state.boardComposerMode = "reply";
@@ -3246,6 +3574,10 @@ export function createBridgeView(
     }
 
     if (currentTabSpec().kind === "board") {
+      if (key.name === "escape" && state.boardSearchQuery.length > 0) {
+        clearBoardSearch(true);
+        return true;
+      }
       if (key.name === "down") return stepBoardThread(snap, 1);
       if (key.name === "up") return stepBoardThread(snap, -1);
       if (key.name === "left") return stepBoardFilter(snap, -1);

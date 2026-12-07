@@ -380,6 +380,37 @@ export interface ClaimTaskResult {
 
 export type SettleAction = "complete" | "fail" | "release" | "hold" | "cancel" | "reopen";
 
+export interface BoardSearchOptions {
+  q?: string;
+  channel?: string;
+  kind?: BoardThreadKind;
+  status?: BoardThreadStatus | "active";
+  author?: string;
+  assignee?: string;
+  claimedBy?: string;
+  participant?: string;
+  label?: Record<string, string>;
+  limit?: number;
+  offset?: number;
+}
+
+export interface BoardSearchResult {
+  threads: BoardThread[];
+  total: number;
+  offset: number;
+  hasMore: boolean;
+}
+
+function buildFtsMatchExpr(rawQuery: string): string {
+  const tokens = rawQuery
+    .trim()
+    .split(/\s+/)
+    .map((t) => t.replace(/"/g, "").trim())
+    .filter((t) => t.length > 0 && /[\p{L}\p{N}]/u.test(t));
+  if (tokens.length === 0) return "";
+  return tokens.map((t) => `"${t}"*`).join(" AND ");
+}
+
 export class BoardEngine {
   readonly config: BoardConfig;
   private readonly db: DatabaseSync;
@@ -387,6 +418,7 @@ export class BoardEngine {
   private readonly onChange?: (event?: BoardEvent) => void;
   private readonly onScheduleFired?: (schedule: BoardSchedule, channel: BoardChannel | null) => void;
   private backendActive: "sqlite" | "xor" = "sqlite";
+  private ftsAvailable = false;
   private xorSyncedAt?: number;
   private xorError?: string;
   private xorLastCursor = 0;
@@ -430,6 +462,7 @@ export class BoardEngine {
     for (const stmt of SCHEMA_STATEMENTS) {
       this.db.exec(stmt);
     }
+    this.initFtsIndex();
     this.seedDefaultChannels();
 
     if (opts.xorTransport) {
@@ -439,6 +472,64 @@ export class BoardEngine {
         this.config.xorBaseUrl || "https://systemofreason.com",
         this.config.xorApiKey,
       );
+    }
+  }
+
+  private initFtsIndex(): void {
+    try {
+      this.db.exec(`CREATE VIRTUAL TABLE IF NOT EXISTS board_fts USING fts5(
+        thread_id UNINDEXED,
+        title,
+        summary,
+        labels,
+        body,
+        tokenize='unicode61 remove_diacritics 2'
+      )`);
+      this.ftsAvailable = true;
+      const missing = this.db
+        .prepare(
+          `SELECT id FROM board_threads WHERE id NOT IN (SELECT thread_id FROM board_fts)`,
+        )
+        .all() as Array<{ id: string }>;
+      for (const row of missing) {
+        this.reindexThreadFts(String(row.id));
+      }
+    } catch {
+      this.ftsAvailable = false;
+    }
+  }
+
+  private reindexThreadFts(threadId: string, deleteOldId?: string): void {
+    if (!this.ftsAvailable || this.stopped) return;
+    try {
+      if (deleteOldId && deleteOldId !== threadId) {
+        this.db.prepare(`DELETE FROM board_fts WHERE thread_id = ?`).run(deleteOldId);
+      }
+      if (!threadId) return;
+      this.db.prepare(`DELETE FROM board_fts WHERE thread_id = ?`).run(threadId);
+      const th = this.db
+        .prepare(`SELECT id, title, result_summary, labels_json, author, assignee, claimed_by FROM board_threads WHERE id = ?`)
+        .get(threadId) as Record<string, unknown> | undefined;
+      if (!th) return;
+      const msgRow = this.db
+        .prepare(`SELECT COALESCE(GROUP_CONCAT(body, ' '), '') AS bodies FROM board_messages WHERE thread_id = ?`)
+        .get(threadId) as { bodies?: string } | undefined;
+      const labelsObj = safeJsonParse<Record<string, string>>(th["labels_json"], {});
+      const labelsText = Object.entries(labelsObj)
+        .map(([k, v]) => `${k}=${v} ${k} ${v}`)
+        .join(" ");
+      const actorsText = [th["author"], th["assignee"], th["claimed_by"]].filter(Boolean).join(" ");
+      this.db
+        .prepare(`INSERT INTO board_fts (thread_id, title, summary, labels, body) VALUES (?, ?, ?, ?, ?)`)
+        .run(
+          threadId,
+          String(th["title"] ?? ""),
+          `${String(th["result_summary"] ?? "")} ${actorsText}`.trim(),
+          labelsText,
+          String(msgRow?.bodies ?? ""),
+        );
+    } catch {
+      // keep writes resilient even if FTS5 update fails
     }
   }
 
@@ -622,6 +713,9 @@ export class BoardEngine {
       }
     }
     if (changed) {
+      if (remoteId && localId !== remoteId) {
+        this.reindexThreadFts(remoteId, localId);
+      }
       this.onChange?.();
     }
   }
@@ -906,6 +1000,9 @@ export class BoardEngine {
     }
 
     this.xorLastCursor = maxCursor;
+    for (const tid of threadIds) {
+      this.reindexThreadFts(tid);
+    }
     if (merged > 0 || newLocalEvents.length > 0) {
       this.xorLastActivityMs = Date.now();
       if (isInitialCatchup || newLocalEvents.length === 0) {
@@ -944,6 +1041,9 @@ export class BoardEngine {
       payload,
       createdAt,
     };
+    if (threadId) {
+      this.reindexThreadFts(threadId);
+    }
     return {
       event,
       sqlStmt: {
@@ -1987,13 +2087,7 @@ export class BoardEngine {
     };
   }
 
-  listThreads(opts: {
-    channel?: string;
-    kind?: BoardThreadKind;
-    status?: BoardThreadStatus | "active";
-    label?: Record<string, string>;
-    limit?: number;
-  } = {}): BoardThread[] {
+  searchThreads(opts: BoardSearchOptions = {}): BoardSearchResult {
     this.expireStaleLeases();
     const where: string[] = [];
     const params: (string | number)[] = [];
@@ -2019,25 +2113,110 @@ export class BoardEngine {
       where.push("status = ?");
       params.push(opts.status);
     }
+    if (opts.author?.trim()) {
+      where.push("LOWER(author) = ?");
+      params.push(opts.author.trim().toLowerCase());
+    }
+    if (opts.assignee?.trim()) {
+      where.push("LOWER(assignee) = ?");
+      params.push(opts.assignee.trim().toLowerCase());
+    }
+    if (opts.claimedBy?.trim()) {
+      where.push("LOWER(claimed_by) = ?");
+      params.push(opts.claimedBy.trim().toLowerCase());
+    }
+    if (opts.participant?.trim()) {
+      const p = opts.participant.trim().toLowerCase();
+      where.push(
+        "(LOWER(author) = ? OR LOWER(assignee) = ? OR LOWER(claimed_by) = ? OR EXISTS (SELECT 1 FROM board_messages m WHERE m.thread_id = board_threads.id AND LOWER(m.author) = ?))",
+      );
+      params.push(p, p, p, p);
+    }
+    if (opts.q?.trim()) {
+      const rawQ = opts.q.trim();
+      const escapedLike = `%${rawQ.replace(/[\\%_]/g, "\\$&")}%`;
+      const ftsExpr = this.ftsAvailable ? buildFtsMatchExpr(rawQ) : "";
+      if (ftsExpr) {
+        where.push(
+          "(id LIKE ? ESCAPE '\\' OR id IN (SELECT thread_id FROM board_fts WHERE board_fts MATCH ?))",
+        );
+        params.push(escapedLike, ftsExpr);
+      } else {
+        where.push(
+          "(id LIKE ? ESCAPE '\\' OR title LIKE ? ESCAPE '\\' OR result_summary LIKE ? ESCAPE '\\' OR labels_json LIKE ? ESCAPE '\\' OR author LIKE ? ESCAPE '\\' OR EXISTS (SELECT 1 FROM board_messages m WHERE m.thread_id = board_threads.id AND m.body LIKE ? ESCAPE '\\'))",
+        );
+        params.push(escapedLike, escapedLike, escapedLike, escapedLike, escapedLike, escapedLike);
+      }
+    }
 
     const limit = Math.max(1, Math.min(200, opts.limit ?? 60));
-    const sql = `SELECT * FROM board_threads ${where.length > 0 ? `WHERE ${where.join(" AND ")}` : ""} ORDER BY updated_at DESC LIMIT ?`;
-    const rows = this.db.prepare(sql).all(...params, limit) as Record<string, unknown>[];
+    const offset = Math.max(0, Math.floor(opts.offset ?? 0));
+    const clause = where.length > 0 ? `WHERE ${where.join(" AND ")}` : "";
+    const hasLabelFilter = Boolean(opts.label && Object.keys(opts.label).length > 0);
 
     const countStmt = this.db.prepare(`SELECT COUNT(*) AS cnt FROM board_messages WHERE thread_id = ?`);
     const latestStmt = this.db.prepare(
       `SELECT * FROM board_messages WHERE thread_id = ? ORDER BY created_at DESC LIMIT 1`,
     );
-    const out: BoardThread[] = [];
-    for (const r of rows) {
-      const parsedLabels = safeJsonParse<Record<string, string>>(r["labels_json"], {});
-      if (!matchesLabelFilter(parsedLabels, opts.label)) continue;
-      const id = String(r["id"]);
-      const cntRow = countStmt.get(id) as Record<string, unknown> | undefined;
-      const latestRow = latestStmt.get(id) as Record<string, unknown> | undefined;
-      out.push(this.rowToThread(r, Number(cntRow?.["cnt"] ?? 0), latestRow ? this.rowToMessage(latestRow) : undefined));
+    const hydrate = (rows: Record<string, unknown>[]): BoardThread[] =>
+      rows.map((r) => {
+        const id = String(r["id"]);
+        const cntRow = countStmt.get(id) as Record<string, unknown> | undefined;
+        const latestRow = latestStmt.get(id) as Record<string, unknown> | undefined;
+        return this.rowToThread(r, Number(cntRow?.["cnt"] ?? 0), latestRow ? this.rowToMessage(latestRow) : undefined);
+      });
+
+    if (!hasLabelFilter) {
+      const totalRow = this.db
+        .prepare(`SELECT COUNT(*) AS c FROM board_threads ${clause}`)
+        .get(...params) as { c?: number } | undefined;
+      const total = Number(totalRow?.c ?? 0);
+      const rows = this.db
+        .prepare(`SELECT * FROM board_threads ${clause} ORDER BY updated_at DESC LIMIT ? OFFSET ?`)
+        .all(...params, limit, offset) as Record<string, unknown>[];
+      const threads = hydrate(rows);
+      return {
+        threads,
+        total,
+        offset,
+        hasMore: offset + threads.length < total,
+      };
     }
-    return out;
+
+    // Label filter present: scan only compact (id, labels_json) pairs in order, then hydrate the exact page
+    const candidates = this.db
+      .prepare(`SELECT id, labels_json FROM board_threads ${clause} ORDER BY updated_at DESC`)
+      .all(...params) as Array<{ id: string; labels_json: string }>;
+    const matchedIds: string[] = [];
+    for (const c of candidates) {
+      const parsedLabels = safeJsonParse<Record<string, string>>(c.labels_json, {});
+      if (matchesLabelFilter(parsedLabels, opts.label)) {
+        matchedIds.push(String(c.id));
+      }
+    }
+    const total = matchedIds.length;
+    const pageIds = matchedIds.slice(offset, offset + limit);
+    if (pageIds.length === 0) {
+      return { threads: [], total, offset, hasMore: false };
+    }
+    const placeholders = pageIds.map(() => "?").join(",");
+    const rowMap = new Map<string, Record<string, unknown>>();
+    const fetched = this.db
+      .prepare(`SELECT * FROM board_threads WHERE id IN (${placeholders})`)
+      .all(...pageIds) as Record<string, unknown>[];
+    for (const r of fetched) rowMap.set(String(r["id"]), r);
+    const orderedRows = pageIds.map((id) => rowMap.get(id)).filter((r): r is Record<string, unknown> => Boolean(r));
+    const threads = hydrate(orderedRows);
+    return {
+      threads,
+      total,
+      offset,
+      hasMore: offset + threads.length < total,
+    };
+  }
+
+  listThreads(opts: BoardSearchOptions = {}): BoardThread[] {
+    return this.searchThreads(opts).threads;
   }
 
   readEvents(opts: { sinceCursor?: number; channel?: string; limit?: number } = {}): BoardEvent[] {

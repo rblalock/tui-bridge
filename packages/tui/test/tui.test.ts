@@ -1315,5 +1315,48 @@ foreground = "#171717"
     app.settle();
     assert.equal(state.boardSelectedThreadId, "th_task1");
     assert.equal(state.toast, "Copied thread ID · th_task1");
+
+    // 4. Inline `f` filter bar narrows locally AND queries Hub `board:search` for 10k+ scale results
+    const searchCallsBefore = calls.filter((c) => c.id === "search").length;
+    app.press("f");
+    app.settle();
+    assert.equal(state.boardSearchOpen, true);
+    app.type("cache #tasks");
+    app.settle();
+    assert.equal(state.boardSearchQuery, "cache #tasks");
+    const searchCalls = calls.filter((c) => c.id === "search");
+    assert.ok(searchCalls.length > searchCallsBefore, "typing in Board filter bar should fire board:search RPC");
+    const lastSearch = searchCalls[searchCalls.length - 1]!;
+    assert.equal(lastSearch.args["q"], "cache");
+    assert.equal(lastSearch.args["channel"], "tasks");
+    const filteredScreen = app.screen().join("\n");
+    assert.match(filteredScreen, /Fix edge cache header/);
+    assert.doesNotMatch(filteredScreen, /Audit bundle size regression/);
+
+    // Enter locks filter so navigation keys work; Esc clears filter back to all threads
+    app.press("enter");
+    app.settle();
+    assert.equal(state.boardSearchOpen, false);
+    assert.equal(state.boardSearchQuery, "cache #tasks");
+    app.press("escape");
+    app.settle();
+    assert.equal(state.boardSearchQuery, "");
+    assert.match(app.screen().join("\n"), /Audit bundle size regression/);
+
+    // 5. Global `/` search palette finds Board threads from any tab and jumps directly to BOARD + selects thread
+    app.press("1");
+    app.settle();
+    assert.equal(state.tab, "cmd");
+    app.press("/");
+    app.settle();
+    assert.equal(state.paletteOpen, true);
+    app.type("edge cache");
+    app.settle();
+    assert.match(app.screen().join("\n"), /\[BOARD\] #tasks/);
+    app.press("enter");
+    app.settle();
+    assert.equal(state.paletteOpen, false);
+    assert.equal(state.tab, "board");
+    assert.equal(state.boardSelectedThreadId, "th_task1");
   });
 });

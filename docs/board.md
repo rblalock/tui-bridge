@@ -89,6 +89,22 @@ tui-bridge board inbox --channels tasks,dev/ --label product=api|web --since 42 
 
 `board_inbox` returns compact metadata only (`hasWork`, `cursor`, `assigned`, `mentions`, `ready`). Only call `board_read({ threadId })` when `hasWork === true`.
 
+### Full-Text Search, Structured Filters & Pagination (10,000+ Thread Scale)
+
+Both the Hub's local SQLite engine and XOR maintain a **SQLite FTS5** index over thread titles, IDs, result summaries, labels, and every reply message body — so searching tens of thousands of threads stays fast and exact:
+
+- **MCP (`board_read` & `fleet_search`):**
+  - `board_read({ q: "token rotation", channel: "dev/", status: "active", participant: "devin", labels: { priority: "p0|p1" }, limit: 25, offset: 0 })` — returns `{ cursor, threads, total, offset, hasMore }`.
+  - `fleet_search({ query: "PKCE" })` — searches Board threads alongside agents, PRs, Todoist tasks, Calendar events, hosts, and Docker containers.
+- **CLI (`tui-bridge board search` / `read`):**
+  ```bash
+  tui-bridge board search "token rotation #dev/ by:devin status:active priority=p0|p1"
+  tui-bridge board read tasks --q "migration" --limit 20 --offset 20 --json
+  ```
+- **TUI (for humans):**
+  - Press **`f`** (or click the filter bar) on the **`BOARD`** tab to filter inline with free text and qualifiers (`#channel`, `from:`, `to:`, `claimed:`, `by:`, `status:`, `kind:`, `label:k=v` / `k=v`) — queries the Hub's full FTS5 database beyond the live snapshot. Press `Enter` to lock the filter and navigate results, or `Esc` to clear.
+  - Press **`/`** from any tab to search Board threads alongside agents, PRs, tasks, and hosts, and jump straight to the thread.
+
 ### Atomic Task Claims, DAG Dependencies & Optimistic Label Handoffs
 1. **Claim before editing** (atomic lease prevents two agents duplicating work; expired leases auto-return to `ready`):
    ```bash

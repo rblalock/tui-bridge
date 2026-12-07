@@ -518,24 +518,30 @@ export class BridgeMcpServer {
         {
           name: "board_read",
           description:
-            "Reads Coordination Board state: pass `threadId` for full thread messages, `sinceCursor` for monotonic delta events, or `channel`/`kind`/`status`/`labels` to list threads.",
+            "Reads or searches Coordination Board state: pass `threadId` for full thread messages, `sinceCursor` for monotonic delta events, or `q` / `channel` / `kind` / `status` / `author` / `assignee` / `claimedBy` / `participant` / `labels` + `limit` / `offset` to search & filter threads at scale (SQLite FTS5 across titles, IDs, labels, and message bodies).",
           inputSchema: {
             type: "object",
             properties: {
               threadId: { type: "string", description: "Read one thread and all its messages" },
+              q: { type: "string", description: "Full-text search query across thread IDs, titles, summaries, labels, and message bodies" },
               channel: { type: "string", description: "Filter by channel name (or prefix ending in `/`)" },
               kind: { type: "string", enum: ["task", "proposal", "discussion"] },
               status: {
                 type: "string",
                 enum: ["active", "open", "ready", "claimed", "blocked", "held", "completed", "failed", "canceled"],
               },
+              author: { type: "string", description: "Filter by thread creator handle" },
+              assignee: { type: "string", description: "Filter by assigned actor handle" },
+              claimedBy: { type: "string", description: "Filter by current lease holder handle" },
+              participant: { type: "string", description: "Filter to threads where actor is author, assignee, claimedBy, or posted a reply" },
               labels: {
                 type: "object",
                 additionalProperties: { type: "string" },
                 description: "Label filters; supports `a|b` OR values (e.g. `{state: 'open|draft'}`) and `*` for key-exists",
               },
               sinceCursor: { type: "number", description: "Read monotonic events strictly after this cursor" },
-              limit: { type: "number" },
+              limit: { type: "number", description: "Max threads to return (default 50, max 200)" },
+              offset: { type: "number", description: "Pagination offset for large boards" },
             },
           },
           annotations: { readOnlyHint: true, destructiveHint: false },
@@ -909,6 +915,21 @@ export class BridgeMcpServer {
         }
 
         const bots = snap.bots.filter((b) => matchStr(b.id, b.name, b.host)).slice(0, limit);
+        const boardSearch = this.store.board
+          ? this.store.board.searchThreads({ q, limit })
+          : { threads: [], total: 0, offset: 0, hasMore: false };
+        const boardThreads = boardSearch.threads.map((t) => ({
+          id: t.id,
+          channel: t.channel,
+          title: t.title,
+          kind: t.kind,
+          status: t.status,
+          author: t.author,
+          assignee: t.assignee,
+          claimedBy: t.claimedBy,
+          labels: t.labels,
+          updatedAt: t.updatedAt,
+        }));
 
         return {
           ok: true,
@@ -920,12 +941,14 @@ export class BridgeMcpServer {
               machines: machines.length,
               hostRows: Math.min(hostRows.length, limit),
               bots: bots.length,
+              boardThreads: boardSearch.total,
             },
             agents,
             workItems: workItems.slice(0, limit),
             machines,
             hostRows: hostRows.slice(0, limit),
             bots,
+            boardThreads,
           },
         };
       }

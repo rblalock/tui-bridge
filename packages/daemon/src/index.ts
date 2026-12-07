@@ -9,6 +9,8 @@ export {
   matchesChannelPatterns,
   type XorBoardOpResult,
   type XorSqlTransport,
+  type BoardSearchOptions,
+  type BoardSearchResult,
   type CreateThreadInput,
   type ClaimTaskInput,
   type ClaimTaskResult,

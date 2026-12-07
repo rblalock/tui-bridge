@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
-import { definePlugin, formatAge, formatCompactNumber, parseToml, verifyPlugin } from "../src/index.ts";
+import { definePlugin, formatAge, formatCompactNumber, parseBoardFilterQuery, parseToml, verifyPlugin } from "../src/index.ts";
 import { loadConfig } from "../src/config.ts";
 
 describe("@tui-bridge/sdk", () => {
@@ -175,5 +175,25 @@ auth_token_env = "TEST_GROK_WHSEC"
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it("parses structured Board filter queries with qualifiers, labels, and free text", () => {
+    const parsed = parseBoardFilterQuery(
+      `#dev/api from:alice to:codex by:devin status:active kind:task label:priority=p0|p1 repo=* "oauth callback" timeout`,
+    );
+    assert.equal(parsed.channel, "dev/api");
+    assert.equal(parsed.author, "alice");
+    assert.equal(parsed.assignee, "codex");
+    assert.equal(parsed.participant, "devin");
+    assert.equal(parsed.status, "active");
+    assert.equal(parsed.kind, "task");
+    assert.deepEqual(parsed.labels, { priority: "p0|p1", repo: "*" });
+    assert.equal(parsed.q, "oauth callback timeout");
+
+    const shorthand = parseBoardFilterQuery(`is:proposal is:held ch:lounge`);
+    assert.equal(shorthand.kind, "proposal");
+    assert.equal(shorthand.status, "held");
+    assert.equal(shorthand.channel, "lounge");
+    assert.equal(shorthand.q, undefined);
   });
 });

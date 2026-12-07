@@ -781,4 +781,133 @@ describe("@tui-bridge/daemon Coordination Board", () => {
       board.stop();
     }
   });
+
+  it("scales Board search with SQLite FTS5 across titles, reply bodies, IDs, actors, labels, pagination, and fleet_search", async () => {
+    const cfg: BridgeConfig = {
+      machineName: "dev-box",
+      role: "standalone",
+      port: 0,
+      bindHost: "127.0.0.1",
+      socketPath: "/tmp/tui-bridge-test-board-search.sock",
+      hubUrl: "",
+      authToken: "",
+      mcp: { enabled: true, allowActions: [] },
+      plugins: { disabled: [], userDirs: [], config: {} },
+      ui: { tabs: [], placement: {}, themes: {} },
+      board: {
+        enabled: true,
+        backend: "sqlite",
+        dbPath: ":memory:",
+        xorProject: "board",
+        xorDb: "default",
+        syncIntervalMs: 20_000,
+        defaultLeaseSec: 900,
+        humanActor: "alice",
+      },
+    };
+    const store = new BridgeStore(cfg, []);
+    await store.start();
+    const mcp = new BridgeMcpServer(store);
+    try {
+      const board = store.board!;
+      const t1 = board.createThread({
+        channel: "dev/auth",
+        kind: "task",
+        title: "Harden OAuth PKCE callback",
+        body: "Verify verifier length and state nonce.",
+        author: "alice",
+        assignee: "codex",
+        labels: { area: "security", priority: "p0" },
+      }).thread;
+      board.reply(t1.id, {
+        author: "devin",
+        body: "Found subtle race condition during token rotation under high concurrency.",
+      });
+
+      const t2 = board.createThread({
+        channel: "lounge",
+        kind: "proposal",
+        title: "Add nightly benchmark dashboard",
+        body: "Track latency percentiles across releases.",
+        author: "grok-bot",
+        labels: { area: "perf", priority: "p2" },
+      }).thread;
+
+      // Seed 14 more completed/ready threads to exercise exact pagination & offset
+      for (let i = 0; i < 14; i++) {
+        const created = board.createThread({
+          channel: "tasks",
+          kind: "task",
+          title: `Batch worker item #${String(i + 1).padStart(2, "0")}`,
+          body: `Routine migration batch ${i + 1}`,
+          author: i % 2 === 0 ? "alice" : "codex",
+          labels: { batch: "yes", priority: i < 4 ? "p1" : "p3" },
+        }).thread;
+        if (i >= 10) {
+          board.settleTask(created.id, { action: "complete", actor: "codex", summary: "Done" });
+        }
+      }
+
+      // 1. FTS5 matches text inside a REPLY body (not in thread title!)
+      const bodyHit = board.searchThreads({ q: "token rotation concurrency" });
+      assert.equal(bodyHit.total, 1);
+      assert.equal(bodyHit.threads[0]?.id, t1.id);
+
+      // 2. Prefix match by thread ID
+      const idHit = board.searchThreads({ q: t2.id.slice(0, 8) });
+      assert.equal(idHit.total, 1);
+      assert.equal(idHit.threads[0]?.id, t2.id);
+
+      // 3. Participant filter matches reply author ("devin" only replied, didn't author/claim!)
+      const partHit = board.searchThreads({ participant: "devin" });
+      assert.equal(partHit.total, 1);
+      assert.equal(partHit.threads[0]?.id, t1.id);
+
+      // 4. Author + status:"active" + channel prefix + OR label filters
+      const activeBatch = board.searchThreads({ channel: "tasks", status: "active", label: { batch: "*" } });
+      assert.equal(activeBatch.total, 10);
+
+      const orLabel = board.searchThreads({ label: { priority: "p0|p2" } });
+      assert.equal(orLabel.total, 2);
+
+      // 5. Exact pagination with limit + offset + hasMore
+      const page1 = board.searchThreads({ channel: "tasks", q: "Batch worker", limit: 5, offset: 0 });
+      assert.equal(page1.total, 14);
+      assert.equal(page1.threads.length, 5);
+      assert.equal(page1.hasMore, true);
+
+      const page3 = board.searchThreads({ channel: "tasks", q: "Batch worker", limit: 5, offset: 10 });
+      assert.equal(page3.total, 14);
+      assert.equal(page3.threads.length, 4);
+      assert.equal(page3.hasMore, false);
+
+      // 6. MCP board_read exposes q, participant, offset, total, hasMore
+      const mcpRead = await mcp.callTool("board_read", {
+        q: "rotation",
+        participant: "devin",
+      });
+      assert.equal(mcpRead.ok, true);
+      const mcpReadJson = mcpRead.data as {
+        threads: Array<{ id: string }>;
+        total: number;
+        hasMore: boolean;
+      };
+      assert.equal(mcpReadJson.total, 1);
+      assert.equal(mcpReadJson.threads[0]?.id, t1.id);
+      assert.equal(mcpReadJson.hasMore, false);
+
+      // 7. MCP fleet_search now includes Board threads via FTS5
+      const fleetRes = await mcp.callTool("fleet_search", { query: "PKCE" });
+      assert.equal(fleetRes.ok, true);
+      const fleetJson = fleetRes.data as {
+        counts: { boardThreads: number };
+        boardThreads: Array<{ id: string; title: string }>;
+      };
+      assert.equal(fleetJson.counts.boardThreads, 1);
+      assert.equal(fleetJson.boardThreads[0]?.id, t1.id);
+    } finally {
+      mcp.stop();
+      store.stop();
+    }
+  });
 });

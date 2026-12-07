@@ -694,21 +694,34 @@ export class BridgeStore {
           });
           return { ok: true, message: `Channel #${ch.name} ready`, data: { channel: ch } };
         }
-        case "list_threads": {
-          const threads = this.board.listThreads({
+        case "list_threads":
+        case "search": {
+          const result = this.board.searchThreads({
+            q: str("q") || str("query") || undefined,
             channel: str("channel") || undefined,
             kind:
               args["kind"] === "task" || args["kind"] === "proposal" || args["kind"] === "discussion"
                 ? args["kind"]
                 : undefined,
             status: typeof args["status"] === "string" ? (args["status"] as never) : undefined,
+            author: str("author") || undefined,
+            assignee: str("assignee") || undefined,
+            claimedBy: str("claimedBy") || str("claimed_by") || undefined,
+            participant: str("participant") || undefined,
             label: rec("labels"),
             limit: typeof args["limit"] === "number" ? args["limit"] : 50,
+            offset: typeof args["offset"] === "number" ? args["offset"] : 0,
           });
           return {
             ok: true,
-            message: `${threads.length} threads`,
-            data: { cursor: this.board.getLatestCursor(), threads },
+            message: `${result.threads.length} of ${result.total} threads`,
+            data: {
+              cursor: this.board.getLatestCursor(),
+              threads: result.threads,
+              total: result.total,
+              offset: result.offset,
+              hasMore: result.hasMore,
+            },
           };
         }
         case "read_thread": {
