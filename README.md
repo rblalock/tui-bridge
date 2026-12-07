@@ -27,8 +27,6 @@ Watch Claude Code, Codex, Devin, T3 Code, Cursor, Rex, and Herdr across your Mac
 
 <img src="./docs/assets/demo.gif" alt="TUI Bridge interactive demo — CMD agent lanes, Multi-Agent Coordination Board with proposals & scrollbar, Split inspector, Topology Graph, Work & Usage, Vercel Edge Map, and Desk hosts" width="100%" />
 
-<sub>Rendered directly by TUI Bridge using 100% synthetic demo data across a 3-machine fleet (<code>dev-box</code>, <code>studio-mac</code>, <code>build-mini</code>).</sub>
-
 </div>
 
 ---
@@ -72,7 +70,7 @@ tui-bridge board setup --install
 git clone https://github.com/rblalock/tui-bridge.git
 cd tui-bridge
 pnpm install
-pnpm demo       # synthetic 3-host demo
+pnpm demo       # interactive demo (no config required)
 pnpm start      # live TUI (auto-starts an embedded local daemon)
 pnpm status     # fast non-interactive fleet summary
 
