@@ -678,9 +678,21 @@ foreground = "#171717"
     reporter.report(snap);
     reporter.report(snap); // deduplicated!
     assert.equal(written.length, 1);
-    assert.match(written[0]!, /^\x1b\]7501;state=blocked:kind=question:app=tui-bridge:msg=/);
+    // Sample snapshot has 1 working + 1 review agent (0 blocked) -> emits `working`, never false `blocked`!
+    assert.match(written[0]!, /^\x1b\]7501;state=working:app=tui-bridge:msg=/);
     reporter.clear();
     assert.equal(written[1], "\x1b]7501;clear\x1b\\");
+
+    // Review-only agents (waiting for human whenever convenient) emit `idle` instead of false `blocked`
+    const reviewOnlySnap = { ...snap, agents: snap.agents.filter((a) => a.status === "review") };
+    assert.match(buildFleetOsc7501(reviewOnlySnap), /^\x1b\]7501;state=idle:app=tui-bridge:msg=/);
+
+    // Genuinely blocked agent (permission/auth prompt) emits `blocked:kind=permission`
+    const realBlockedSnap = {
+      ...snap,
+      agents: [{ ...snap.agents[0]!, status: "blocked" as const }],
+    };
+    assert.match(buildFleetOsc7501(realBlockedSnap), /^\x1b\]7501;state=blocked:kind=permission:app=tui-bridge:msg=/);
 
     const idleSnap = { ...snap, agents: [], attention: [] };
     assert.match(buildFleetOsc7501(idleSnap), /state=idle:app=tui-bridge/);

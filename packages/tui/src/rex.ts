@@ -57,26 +57,23 @@ export function buildFleetOsc7501(snap: BridgeSnapshot): string {
     });
   }
 
-  const review = snap.agents.filter((a) => a.status === "review");
-  const criticalAttn = snap.attention.filter((a) => a.severity === "critical");
-  if (review.length > 0 || criticalAttn.length > 0) {
-    const count = review.length + criticalAttn.length;
-    const label = review[0]?.name || criticalAttn[0]?.title || "Needs attention";
-    return formatOsc7501({
-      state: "blocked",
-      kind: "question",
-      app: "tui-bridge",
-      msg: `${count} ready · ${label}`,
-    });
-  }
-
   const working = snap.agents.filter((a) => a.status === "working");
+  const review = snap.agents.filter((a) => a.status === "review");
   if (working.length > 0) {
     const hosts = snap.machines.filter((m) => m.online).length;
+    const suffix = review.length > 0 ? ` · ${review.length} ready` : hosts > 1 ? ` · ${hosts} hosts` : "";
     return formatOsc7501({
       state: "working",
       app: "tui-bridge",
-      msg: `${working.length} working${hosts > 1 ? ` · ${hosts} hosts` : ""}`,
+      msg: `${working.length} working${suffix}`,
+    });
+  }
+
+  if (review.length > 0) {
+    return formatOsc7501({
+      state: "idle",
+      app: "tui-bridge",
+      msg: `${review.length} ready · ${review[0]!.name}`,
     });
   }
 
