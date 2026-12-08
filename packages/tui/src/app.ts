@@ -109,6 +109,7 @@ export interface BridgeUiState {
   boardSearchTotal: number | null;
   boardSearchLoading: boolean;
   boardSelectedThreadId: string | null;
+  boardListScroll: number;
   boardThreadMessages: Record<string, BoardMessage[]>;
   boardComposerMode: "reply" | "new_task" | "new_post" | "new_channel" | null;
   boardComposerText: string;
@@ -155,6 +156,7 @@ export function createInitialUiState(
     boardSearchTotal: null,
     boardSearchLoading: false,
     boardSelectedThreadId: null,
+    boardListScroll: 0,
     boardThreadMessages: {},
     boardComposerMode: null,
     boardComposerText: "",
@@ -2234,6 +2236,7 @@ export function createBridgeView(
     const curIdx = Math.max(0, ids.indexOf(state.boardFilter));
     const nextId = ids[(curIdx + delta + ids.length) % ids.length]!;
     state.boardFilter = nextId;
+    state.boardListScroll = 0;
     state.boardDetailScroll = 0;
     if (state.boardSearchQuery.trim()) {
       triggerBoardSearch(snap);
@@ -2245,12 +2248,15 @@ export function createBridgeView(
     return true;
   }
 
-  function stepBoardThread(snap: BridgeSnapshot, delta: number): boolean {
+  function stepBoardThread(snap: BridgeSnapshot, delta: number, wrap = true): boolean {
     const list = getFilteredBoardThreads(snap);
     if (list.length === 0) return false;
     const curIdx = list.findIndex((t) => t.id === state.boardSelectedThreadId);
     const start = curIdx < 0 ? 0 : curIdx;
-    const next = list[(start + delta + list.length) % list.length]!;
+    const nextIdx = wrap
+      ? (start + delta + list.length) % list.length
+      : Math.max(0, Math.min(list.length - 1, start + delta));
+    const next = list[nextIdx]!;
     state.boardSelectedThreadId = next.id;
     state.boardDetailScroll = 0;
     hydrateBoardThread(next.id, next.updatedAt, true);
@@ -2426,6 +2432,7 @@ export function createBridgeView(
           rect: rowRect,
           onClick: () => {
             state.boardFilter = flt.id;
+            state.boardListScroll = 0;
             state.boardDetailScroll = 0;
             if (state.boardSearchQuery.trim()) triggerBoardSearch(snap);
           },
@@ -2470,6 +2477,7 @@ export function createBridgeView(
           rect: rowRect,
           onClick: () => {
             state.boardFilter = ch.name;
+            state.boardListScroll = 0;
             state.boardDetailScroll = 0;
             if (state.boardSearchQuery.trim()) triggerBoardSearch(snap);
           },
@@ -2504,12 +2512,26 @@ export function createBridgeView(
       scrollRegions.push({
         rect: listRect,
         onScroll: (delta) => {
-          stepBoardThread(snap, delta > 0 ? 1 : -1);
+          stepBoardThread(snap, delta > 0 ? 1 : -1, false);
         },
       });
       const ix = listRect.x + 2;
       const iw = Math.max(8, listRect.columns - 4);
       const maxY = listRect.y + listRect.rows - 1;
+      const listTopY = listRect.y + 4;
+      const availListRows = Math.max(2, maxY - listTopY);
+      const visibleSlots = Math.max(1, Math.floor((availListRows + 1) / 3));
+      const maxListScroll = Math.max(0, filtered.length - visibleSlots);
+      const selIdx = selected ? filtered.findIndex((t) => t.id === selected.id) : -1;
+      if (selIdx >= 0) {
+        if (selIdx < state.boardListScroll) {
+          state.boardListScroll = selIdx;
+        } else if (selIdx >= state.boardListScroll + visibleSlots) {
+          state.boardListScroll = selIdx - visibleSlots + 1;
+        }
+      }
+      state.boardListScroll = Math.max(0, Math.min(state.boardListScroll, maxListScroll));
+
       const heading =
         state.boardFilter === "all"
           ? "THREADS & TASKS"
@@ -2523,14 +2545,18 @@ export function createBridgeView(
                 ? "READY TASK QUEUE"
                 : `#${state.boardFilter.toUpperCase()}`;
       const searchActive = state.boardSearchOpen || state.boardSearchQuery.trim().length > 0;
+      const rangeSuffix =
+        maxListScroll > 0 && filtered.length > 0
+          ? `${state.boardListScroll + 1}-${Math.min(filtered.length, state.boardListScroll + visibleSlots)}/${filtered.length}`
+          : `${filtered.length}`;
       const countText =
         state.boardSearchQuery.trim().length > 0
           ? state.boardSearchLoading
             ? "searching…"
             : state.boardSearchTotal !== null && state.boardSearchTotal > filtered.length
-              ? `${filtered.length}/${state.boardSearchTotal}`
-              : `${filtered.length} hit${filtered.length === 1 ? "" : "s"}`
-          : `${filtered.length} · c${board.cursor}`;
+              ? `${rangeSuffix} of ${state.boardSearchTotal}`
+              : `${rangeSuffix} hit${filtered.length === 1 ? "" : "s"}`
+          : `${rangeSuffix} · c${board.cursor}`;
       writeSplitOnPanel(
         frame,
         ix,
@@ -2611,7 +2637,7 @@ export function createBridgeView(
         });
       }
 
-      let y = listRect.y + 4;
+      let y = listTopY;
       if (filtered.length === 0) {
         if (state.boardSearchQuery.trim()) {
           writeOnPanel(frame, ix, y++, iw, "No threads match this filter.", pal.muted, pal.panel);
@@ -2621,11 +2647,19 @@ export function createBridgeView(
           writeOnPanel(frame, ix, y + 1, iw, "Press [n] for a task or [p] to post in #lounge.", pal.faint, pal.panel);
         }
       } else {
-        for (const t of filtered) {
+        const hasScrollbar = maxListScroll > 0 && listRect.columns >= 12;
+        const cardW = hasScrollbar ? Math.max(8, iw - 2) : iw;
+        const visibleThreads = filtered.slice(state.boardListScroll, state.boardListScroll + visibleSlots);
+        for (const t of visibleThreads) {
           if (y + 2 > maxY) break;
           const isSel = selected?.id === t.id;
           const rowBg = isSel ? pal.raised : pal.panel;
-          const rowRect: Rect = { x: listRect.x + 1, y, columns: Math.max(4, listRect.columns - 2), rows: 2 };
+          const rowRect: Rect = {
+            x: listRect.x + 1,
+            y,
+            columns: Math.max(4, listRect.columns - (hasScrollbar ? 4 : 2)),
+            rows: 2,
+          };
           if (isSel) paint(frame, rowRect, inkOn(pal.white, rowBg));
 
           const glyph =
@@ -2661,7 +2695,7 @@ export function createBridgeView(
             frame,
             ix,
             y,
-            iw,
+            cardW,
             `${glyph} ${t.title}`,
             formatAge(t.updatedAt),
             isSel ? pal.white : glyphTone,
@@ -2685,7 +2719,7 @@ export function createBridgeView(
             .join(" ");
           const metaLeft = `#${t.channel} · ${who}${labelBits ? ` · ${labelBits}` : ""}`;
           const metaRight = `${t.status.toUpperCase()}${t.messageCount && t.messageCount > 1 ? ` · ${t.messageCount}m` : ""}`;
-          writeSplitOnPanel(frame, ix + 2, y + 1, Math.max(4, iw - 2), metaLeft, metaRight, pal.muted, glyphTone, rowBg);
+          writeSplitOnPanel(frame, ix + 2, y + 1, Math.max(4, cardW - 2), metaLeft, metaRight, pal.muted, glyphTone, rowBg);
 
           clickRegions.push({
             rect: rowRect,
@@ -2703,6 +2737,37 @@ export function createBridgeView(
             },
           });
           y += 3;
+        }
+
+        if (hasScrollbar) {
+          const barX = listRect.x + listRect.columns - 2;
+          const barRows = Math.max(1, maxY - listTopY);
+          const thumb = Math.max(1, Math.round((visibleSlots / filtered.length) * barRows));
+          const top = Math.round(((barRows - thumb) * state.boardListScroll) / maxListScroll);
+          for (let row = 0; row < barRows; row++) {
+            const inThumb = row >= top && row < top + thumb;
+            text(
+              frame,
+              barX,
+              listTopY + row,
+              inThumb ? "┃" : "│",
+              inkOn(inThumb ? pal.teal : pal.grid, pal.panel),
+            );
+            const targetOffset =
+              barRows <= 1 ? 0 : Math.round((row / (barRows - 1)) * maxListScroll);
+            clickRegions.push({
+              rect: { x: barX, y: listTopY + row, columns: 1, rows: 1 },
+              onClick: () => {
+                state.boardListScroll = targetOffset;
+                const targetThread = filtered[targetOffset];
+                if (targetThread) {
+                  state.boardSelectedThreadId = targetThread.id;
+                  state.boardDetailScroll = 0;
+                  hydrateBoardThread(targetThread.id, targetThread.updatedAt, true);
+                }
+              },
+            });
+          }
         }
       }
     }

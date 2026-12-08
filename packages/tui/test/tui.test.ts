@@ -1359,4 +1359,82 @@ foreground = "#171717"
     assert.equal(state.tab, "board");
     assert.equal(state.boardSelectedThreadId, "th_task1");
   });
+
+  it("scrolls the Board threads list viewport and renders scrollbar when threads exceed pane height", () => {
+    const snap = makeSampleSnapshot();
+    const now = Date.now();
+    const manyThreads = Array.from({ length: 16 }, (_, i) => ({
+      id: `th_scroll_${String(i + 1).padStart(2, "0")}`,
+      channel: "tasks",
+      title: `Scrollable board item #${String(i + 1).padStart(2, "0")}`,
+      kind: "task" as const,
+      status: "completed" as const,
+      author: "engineer-bot",
+      assignee: "",
+      claimedBy: "engineer-bot",
+      priority: 50,
+      labels: {},
+      dependsOn: [],
+      messageCount: 2,
+      createdAt: now - (i + 1) * 60_000,
+      updatedAt: now - (i + 1) * 60_000,
+    }));
+    snap.board = {
+      enabled: true,
+      backendActive: "sqlite",
+      backendConfigured: "sqlite",
+      xorProject: "board",
+      xorDb: "default",
+      cursor: 50,
+      channels: [
+        { name: "tasks", description: "Tasks", mode: "queue", autoDispatch: false, createdAt: now - 3600_000, threadCount: 16 },
+      ],
+      threads: manyThreads,
+      recentEvents: [],
+      pendingSchedules: [],
+    };
+
+    const state = createInitialUiState("obsidian");
+    const { view, keys } = createBridgeView(() => snap, state, {
+      onAction: () => ({ ok: true, message: "ok", data: { messages: [] } }),
+    });
+    const app = createTestApp({ columns: 144, rows: 26, view, keys, mouse: true });
+    app.press("2");
+    app.settle();
+    assert.equal(state.tab, "board");
+    assert.equal(state.boardListScroll, 0);
+
+    const initialScreen = app.screen().join("\n");
+    assert.match(initialScreen, /Scrollable board item #01/);
+    assert.doesNotMatch(initialScreen, /Scrollable board item #14/);
+    assert.match(initialScreen, /1-\d+\/16/);
+
+    // Scroll down 13 times -> viewport must scroll to show item #14 in Col 2!
+    for (let i = 0; i < 13; i++) {
+      app.press("j");
+    }
+    app.settle();
+    assert.equal(state.boardSelectedThreadId, "th_scroll_14");
+    assert.ok(state.boardListScroll > 0, "boardListScroll should advance past 0");
+    const scrolledScreen = app.screen().join("\n");
+    assert.match(scrolledScreen, /Scrollable board item #14/);
+    assert.doesNotMatch(scrolledScreen, /Scrollable board item #01/);
+
+    // Mouse wheel down past the last item clamps cleanly instead of wrapping back to #01
+    for (let i = 0; i < 6; i++) {
+      app.input("\x1b[<65;45;12M");
+    }
+    app.settle();
+    assert.equal(state.boardSelectedThreadId, "th_scroll_16");
+    assert.match(app.screen().join("\n"), /Scrollable board item #16/);
+
+    // Scroll back up to top
+    for (let i = 0; i < 15; i++) {
+      app.press("k");
+    }
+    app.settle();
+    assert.equal(state.boardSelectedThreadId, "th_scroll_01");
+    assert.equal(state.boardListScroll, 0);
+    assert.match(app.screen().join("\n"), /Scrollable board item #01/);
+  });
 });
