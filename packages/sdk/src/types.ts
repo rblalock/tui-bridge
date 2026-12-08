@@ -557,6 +557,8 @@ export interface BoardWatcherConfig {
   unassignedOnly?: boolean;
   labels?: Record<string, string>;
   mention?: string;
+  /** Optional allowlist of event authors (case-insensitive) that trigger this watcher (e.g. human actor). */
+  actors?: string[];
   ignoreActors?: string[];
   targetKind: "rex" | "herdr" | "xor_agent" | "webhook" | "attention";
   target: string;

@@ -161,17 +161,26 @@ teal = "#94e2d5"
 [[board.watchers]]
 name = "grok-test"
 mention = "@grok-bot"
+actors = ["alice", "bob"]
 target_kind = "webhook"
 target = "https://example.com/hook"
 signing = "standard-webhooks"
 auth_token_env = "TEST_GROK_WHSEC"
+
+[[board.watchers]]
+name = "human-singular"
+actor = "alice"
+target_kind = "attention"
+target = "cmd"
 `,
         "utf8",
       );
       const cfg = loadConfig(cfgPath);
-      assert.equal(cfg.board?.watchers?.length, 1);
+      assert.equal(cfg.board?.watchers?.length, 2);
       assert.equal(cfg.board?.watchers?.[0]?.signing, "standard-webhooks");
       assert.equal(cfg.board?.watchers?.[0]?.authToken, "whsec_dGVzdGtleQ==");
+      assert.deepEqual(cfg.board?.watchers?.[0]?.actors, ["alice", "bob"]);
+      assert.deepEqual(cfg.board?.watchers?.[1]?.actors, ["alice"]);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

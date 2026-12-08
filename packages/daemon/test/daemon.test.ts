@@ -27,6 +27,16 @@ function makeTestConfig(overrides: Partial<BridgeConfig> = {}): BridgeConfig {
       placement: {},
       themes: {},
     },
+    board: {
+      enabled: true,
+      backend: "sqlite",
+      dbPath: ":memory:",
+      xorProject: "board",
+      xorDb: "default",
+      syncIntervalMs: 60_000,
+      defaultLeaseSec: 900,
+      humanActor: "alice",
+    },
     ...overrides,
   };
 }

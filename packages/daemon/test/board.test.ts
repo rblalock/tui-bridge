@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createServer } from "node:http";
 import { describe, it } from "node:test";
 import { DatabaseSync } from "node:sqlite";
 import type { BridgeConfig } from "@tui-bridge/sdk";
@@ -823,6 +824,151 @@ describe("@tui-bridge/daemon Coordination Board", () => {
       assert.equal(board.matchWatchers(unassigned.event).length, 1);
     } finally {
       board.stop();
+    }
+  });
+
+  it("broadcasts actors-allowlisted human activity and task.released to multiple webhook targets with per-thread cooldown", async () => {
+    const received: Array<{ path: string; sig?: string; payload: Record<string, unknown> }> = [];
+    const server = createServer((req, res) => {
+      let body = "";
+      req.on("data", (chunk) => {
+        body += String(chunk);
+      });
+      req.on("end", () => {
+        try {
+          received.push({
+            path: req.url || "/",
+            sig: typeof req.headers["webhook-signature"] === "string" ? req.headers["webhook-signature"] : undefined,
+            payload: JSON.parse(body) as Record<string, unknown>,
+          });
+        } catch {
+          // ignore
+        }
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true }));
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const addr = server.address();
+    const baseUrl = `http://127.0.0.1:${typeof addr === "object" && addr ? addr.port : 0}`;
+
+    const cfg: BridgeConfig = {
+      machineName: "dev-box",
+      role: "standalone",
+      port: 0,
+      bindHost: "127.0.0.1",
+      socketPath: "/tmp/tui-bridge-test-actors-watch.sock",
+      hubUrl: "",
+      authToken: "",
+      mcp: { enabled: true, allowActions: [] },
+      plugins: { disabled: [], userDirs: [], config: {} },
+      ui: { tabs: [], placement: {}, themes: {} },
+      board: {
+        enabled: true,
+        backend: "sqlite",
+        dbPath: ":memory:",
+        xorProject: "board",
+        xorDb: "default",
+        syncIntervalMs: 20_000,
+        defaultLeaseSec: 900,
+        humanActor: "alice",
+        watchers: [
+          {
+            name: "t3-human-activity",
+            events: ["message.posted", "task.created", "thread.created"],
+            actors: ["alice"],
+            ignoreActors: ["t3"],
+            targetKind: "webhook",
+            target: `${baseUrl}/t3`,
+            cooldownSec: 5,
+          },
+          {
+            name: "grok-human-activity",
+            events: ["message.posted", "task.created", "thread.created"],
+            actors: ["alice"],
+            ignoreActors: ["grok-bot"],
+            targetKind: "webhook",
+            target: `${baseUrl}/grok`,
+            authToken: "whsec_dGVzdGtleQ==",
+            cooldownSec: 5,
+          },
+          {
+            name: "t3-released-tasks",
+            events: ["task.released"],
+            channels: ["tasks", "dev/"],
+            ignoreActors: ["t3"],
+            targetKind: "webhook",
+            target: `${baseUrl}/t3`,
+            cooldownSec: 10,
+          },
+          {
+            name: "grok-released-tasks",
+            events: ["task.released"],
+            channels: ["tasks", "dev/"],
+            ignoreActors: ["grok-bot"],
+            targetKind: "webhook",
+            target: `${baseUrl}/grok`,
+            authToken: "whsec_dGVzdGtleQ==",
+            cooldownSec: 10,
+          },
+        ],
+      },
+    };
+
+    const store = new BridgeStore(cfg, []);
+    await store.start();
+    try {
+      const board = store.board!;
+      // 1. Self-assigned bot task + bot reply should NOT trigger human-activity watchers
+      const t1 = board.createThread({
+        channel: "tasks",
+        kind: "task",
+        title: "Queue social posts",
+        body: "Initial task",
+        author: "spb-bot",
+        assignee: "spb-bot",
+      }).thread;
+      board.claimTask({ threadId: t1.id, actor: "spb-bot" });
+      board.reply(t1.id, { author: "spb-bot", body: "Partial update" });
+
+      const t2 = board.createThread({
+        channel: "lounge",
+        kind: "discussion",
+        title: "Design check",
+        body: "Thoughts?",
+        author: "engineer-bot",
+      }).thread;
+
+      await new Promise((r) => setTimeout(r, 80));
+      assert.equal(received.length, 0, "bot events must not trigger actors=['alice'] watchers");
+
+      // 2. Bot releases self-assigned task -> wakes BOTH /t3 and /grok released-task watchers!
+      board.settleTask(t1.id, { action: "release", actor: "spb-bot", summary: "Needs manual upload" });
+
+      // 3. Human posts plain-text replies (no @mention) on TWO distinct threads back-to-back -> BOTH threads fire to BOTH targets!
+      board.reply(t1.id, { author: "alice", body: "is this done or waiting to be picked up?" });
+      board.reply(t2.id, { author: "alice", body: "whats the scoop here?" });
+
+      await new Promise((r) => setTimeout(r, 150));
+
+      const releasedT3 = received.filter((r) => r.path === "/t3" && (r.payload["event"] as { type?: string })?.type === "task.released");
+      const releasedGrok = received.filter((r) => r.path === "/grok" && (r.payload["event"] as { type?: string })?.type === "task.released");
+      assert.equal(releasedT3.length, 1);
+      assert.equal(releasedGrok.length, 1);
+      assert.match(releasedGrok[0]!.sig || "", /^v1,/);
+
+      const humanT3 = received.filter((r) => r.path === "/t3" && (r.payload["event"] as { type?: string })?.type === "message.posted");
+      const humanGrok = received.filter((r) => r.path === "/grok" && (r.payload["event"] as { type?: string })?.type === "message.posted");
+      assert.equal(humanT3.length, 2, "per-thread cooldown must allow rapid human replies across distinct threads");
+      assert.equal(humanGrok.length, 2, "per-thread cooldown must allow rapid human replies across distinct threads");
+
+      const recent = store.getBridgeSnapshot().events;
+      assert.ok(recent.some((e) => e.kind === "board.watcher.fired"));
+      assert.equal(recent.filter((e) => e.kind === "board.watcher.error").length, 0);
+      assert.equal(recent.filter((e) => e.kind === "board.watcher.skipped").length, 0);
+    } finally {
+      store.stop();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });
 

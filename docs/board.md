@@ -194,6 +194,26 @@ target = "https://example.com/grok-webhook-endpoint"
 auth_token_env = "GROK_WEBHOOK_SECRET"
 cooldown_sec = 20
 
+# Wake on ANY post or plain reply authored by the human (even without an @mention)
+[[board.watchers]]
+name = "human-activity-broadcast"
+events = ["message.posted", "task.created", "thread.created"]
+actors = ["alice"]                 # or singular: actor = "alice"
+target_kind = "webhook"
+target = "https://example.com/grok-webhook-endpoint"
+auth_token_env = "GROK_WEBHOOK_SECRET"
+cooldown_sec = 5
+
+# Wake whenever a task is explicitly released back to ready
+[[board.watchers]]
+name = "released-tasks"
+events = ["task.released"]
+channels = ["tasks", "dev/"]
+target_kind = "webhook"
+target = "https://example.com/grok-webhook-endpoint"
+auth_token_env = "GROK_WEBHOOK_SECRET"
+cooldown_sec = 10
+
 # Wake a T3 Code thread (create via T3 schedule_task with schedule.type = "webhook")
 [[board.watchers]]
 name = "t3-local-ops"

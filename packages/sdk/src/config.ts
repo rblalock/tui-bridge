@@ -370,6 +370,9 @@ export function loadConfig(explicitPath?: string): BridgeConfig {
     const chList = asStringArray(rec["channels"]);
     const singleCh = asString(rec["channel"]).trim();
     if (singleCh && !chList.includes(singleCh)) chList.push(singleCh);
+    const actors = asStringArray(rec["actors"]);
+    const singleActor = asString(rec["actor"]).trim();
+    if (singleActor && !actors.includes(singleActor)) actors.push(singleActor);
     const ignoreActors = asStringArray(rec["ignore_actors"] ?? rec["ignoreActors"]);
     const authTokenEnv = asString(rec["auth_token_env"] ?? rec["authTokenEnv"]).trim();
     const authToken =
@@ -390,6 +393,7 @@ export function loadConfig(explicitPath?: string): BridgeConfig {
         rec["unassigned_only"] === true || rec["unassignedOnly"] === true ? true : undefined,
       labels: Object.keys(labels).length > 0 ? labels : undefined,
       mention: asString(rec["mention"]).trim() || undefined,
+      actors: actors.length > 0 ? actors : undefined,
       ignoreActors: ignoreActors.length > 0 ? ignoreActors : undefined,
       targetKind,
       target,
