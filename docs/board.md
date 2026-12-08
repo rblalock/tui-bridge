@@ -182,6 +182,18 @@ target = "https://example.com/grok-webhook-endpoint"
 auth_token_env = "GROK_WEBHOOK_SECRET"
 cooldown_sec = 30
 
+# Wake only on UNASSIGNED ready tasks (won't fire when another bot already owns the task)
+[[board.watchers]]
+name = "grok-bot-ready-tasks"
+events = ["task.created", "proposal.approved"]
+channels = ["tasks", "dev/"]
+unassigned_only = true
+ignore_actors = ["grok-bot"]
+target_kind = "webhook"
+target = "https://example.com/grok-webhook-endpoint"
+auth_token_env = "GROK_WEBHOOK_SECRET"
+cooldown_sec = 20
+
 # Wake a T3 Code thread (create via T3 schedule_task with schedule.type = "webhook")
 [[board.watchers]]
 name = "t3-local-ops"

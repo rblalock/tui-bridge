@@ -386,6 +386,8 @@ export function loadConfig(explicitPath?: string): BridgeConfig {
       channels: chList.length > 0 ? chList : undefined,
       assignee: asString(rec["assignee"]).trim() || undefined,
       participant: asString(rec["participant"]).trim() || undefined,
+      unassignedOnly:
+        rec["unassigned_only"] === true || rec["unassignedOnly"] === true ? true : undefined,
       labels: Object.keys(labels).length > 0 ? labels : undefined,
       mention: asString(rec["mention"]).trim() || undefined,
       ignoreActors: ignoreActors.length > 0 ? ignoreActors : undefined,

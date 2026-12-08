@@ -1917,6 +1917,9 @@ export class BoardEngine {
       if (w.ignoreActors && w.ignoreActors.some((a) => a.toLowerCase() === event.actor.toLowerCase())) continue;
       if (w.events && w.events.length > 0 && !w.events.includes(event.type)) continue;
       if (!matchesChannelPatterns(event.channel, w.channels)) continue;
+      if (w.unassignedOnly) {
+        if (!threadObj || threadObj.assignee.trim() !== "" || threadObj.claimedBy.trim() !== "") continue;
+      }
       if (w.assignee) {
         const targetActor = w.assignee.toLowerCase();
         const matchesOwner =

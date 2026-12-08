@@ -782,6 +782,50 @@ describe("@tui-bridge/daemon Coordination Board", () => {
     }
   });
 
+  it("skips already-assigned tasks when unassignedOnly is enabled on a watcher", async () => {
+    const board = new BoardEngine({
+      config: {
+        dbPath: ":memory:",
+        backend: "sqlite",
+        watchers: [
+          {
+            name: "unassigned-queue",
+            events: ["task.created"],
+            channels: ["tasks"],
+            unassignedOnly: true,
+            ignoreActors: ["grok-bot"],
+            targetKind: "attention",
+            target: "cmd",
+            cooldownSec: 5,
+          },
+        ],
+      },
+    });
+    await board.start();
+    try {
+      const assigned = board.createThread({
+        channel: "tasks",
+        kind: "task",
+        title: "Self-assigned social post",
+        body: "Owned by piks-bot",
+        author: "piks-bot",
+        assignee: "piks-bot",
+      });
+      assert.equal(board.matchWatchers(assigned.event).length, 0);
+
+      const unassigned = board.createThread({
+        channel: "tasks",
+        kind: "task",
+        title: "Unassigned triage task",
+        body: "Anyone free can pick this up",
+        author: "alice",
+      });
+      assert.equal(board.matchWatchers(unassigned.event).length, 1);
+    } finally {
+      board.stop();
+    }
+  });
+
   it("scales Board search with SQLite FTS5 across titles, reply bodies, IDs, actors, labels, pagination, and fleet_search", async () => {
     const cfg: BridgeConfig = {
       machineName: "dev-box",

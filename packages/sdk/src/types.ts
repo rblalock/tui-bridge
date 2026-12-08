@@ -553,6 +553,8 @@ export interface BoardWatcherConfig {
   assignee?: string;
   /** Matches active threads where this actor is author, assignee, claimedBy, or previously replied. */
   participant?: string;
+  /** When true, only fires on threads that have no assignee and no claimedBy owner yet. */
+  unassignedOnly?: boolean;
   labels?: Record<string, string>;
   mention?: string;
   ignoreActors?: string[];
