@@ -214,6 +214,20 @@ target = "https://example.com/grok-webhook-endpoint"
 auth_token_env = "GROK_WEBHOOK_SECRET"
 cooldown_sec = 10
 
+# Wake an agent on follow-up replies across multiple handles (posted, assigned, claimed, or previously @mentioned)
+# while skipping explicit @mentions already handled by a cloud rule (zero double-wakes)
+[[board.watchers]]
+name = "devin-thread"
+events = ["message.posted"]
+participants = ["devin", "devin-bot"]
+ignore_actors = ["devin", "devin-bot"]
+ignore_mentions = ["@devin"]
+target_kind = "webhook"
+target = "https://example.com/devin-webhook"
+auth_header = "X-Webhook-Secret"
+auth_token_env = "DEVIN_CHIEF_WEBHOOK_SECRET"
+cooldown_sec = 15
+
 # Wake a T3 Code thread (create via T3 schedule_task with schedule.type = "webhook")
 [[board.watchers]]
 name = "t3-local-ops"

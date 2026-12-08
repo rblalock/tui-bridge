@@ -551,12 +551,18 @@ export interface BoardWatcherConfig {
   events?: string[];
   channels?: string[];
   assignee?: string;
-  /** Matches active threads where this actor is author, assignee, claimedBy, or previously replied. */
+  /** Optional list of assignee/claimedBy handles (case-insensitive) that match this watcher. */
+  assignees?: string[];
+  /** Matches active threads where this actor is author, assignee, claimedBy, previously replied, or was @mentioned. */
   participant?: string;
+  /** Optional list of participant handles (case-insensitive) that match this watcher. */
+  participants?: string[];
   /** When true, only fires on threads that have no assignee and no claimedBy owner yet. */
   unassignedOnly?: boolean;
   labels?: Record<string, string>;
   mention?: string;
+  /** Optional list of @mentions that suppress this watcher (e.g. when another cloud rule already handles @mention wakes). */
+  ignoreMentions?: string[];
   /** Optional allowlist of event authors (case-insensitive) that trigger this watcher (e.g. human actor). */
   actors?: string[];
   ignoreActors?: string[];

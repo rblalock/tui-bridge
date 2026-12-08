@@ -1011,12 +1011,12 @@ export class BridgeStore {
         }
       } else if (watcher.targetKind === "webhook") {
         if (/^https?:\/\//i.test(watcher.target)) {
-          if (watcher.signing === "standard-webhooks" && !watcher.authToken) {
+          if ((watcher.signing === "standard-webhooks" || watcher.authHeader) && !watcher.authToken) {
             this.pushEvent(
               this.hostname,
               "high",
               "board.watcher.skipped",
-              `Watcher "${watcher.name}" skipped (missing signing secret)`,
+              `Watcher "${watcher.name}" skipped (missing webhook secret)`,
               `Set auth_token_env in ~/.config/tui-bridge/env and restart the daemon`,
             );
             continue;

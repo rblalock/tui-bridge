@@ -80,6 +80,14 @@ function parseXorSqlRows(payload: Record<string, unknown>): Record<string, unkno
   });
 }
 
+export function mentionsHandle(text: string, handle: string): boolean {
+  const clean = handle.trim().replace(/^@+/, "");
+  if (!clean || !text) return false;
+  const escaped = clean.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const re = new RegExp(`(?:^|[^A-Za-z0-9_.-])@${escaped}(?=$|[^A-Za-z0-9_.-])`, "i");
+  return re.test(text);
+}
+
 export function createHttpXorSqlTransport(baseUrl: string, apiKey: string): XorSqlTransport {
   const cleanBase = baseUrl.replace(/\/$/, "");
   const call = async (
@@ -1921,28 +1929,48 @@ export class BoardEngine {
       if (w.unassignedOnly) {
         if (!threadObj || threadObj.assignee.trim() !== "" || threadObj.claimedBy.trim() !== "") continue;
       }
-      if (w.assignee) {
-        const targetActor = w.assignee.toLowerCase();
-        const matchesOwner =
-          threadObj?.assignee.toLowerCase() === targetActor ||
-          threadObj?.claimedBy.toLowerCase() === targetActor;
+      const assigneeTargets = [
+        ...(w.assignees ?? []),
+        ...(w.assignee ? [w.assignee] : []),
+      ]
+        .map((a) => a.trim().toLowerCase())
+        .filter(Boolean);
+      if (assigneeTargets.length > 0) {
+        const matchesOwner = assigneeTargets.some(
+          (targetActor) =>
+            threadObj?.assignee.toLowerCase() === targetActor ||
+            threadObj?.claimedBy.toLowerCase() === targetActor,
+        );
         if (!matchesOwner) continue;
       }
-      if (w.participant) {
+      const participantTargets = [
+        ...(w.participants ?? []),
+        ...(w.participant ? [w.participant] : []),
+      ]
+        .map((a) => a.trim().toLowerCase())
+        .filter(Boolean);
+      if (participantTargets.length > 0) {
         if (!threadObj || threadObj.status === "completed" || threadObj.status === "canceled") continue;
-        const targetActor = w.participant.toLowerCase();
-        const participated =
-          threadObj.author.toLowerCase() === targetActor ||
-          threadObj.assignee.toLowerCase() === targetActor ||
-          threadObj.claimedBy.toLowerCase() === targetActor ||
-          Boolean(fullThread?.messages.some((m) => m.author.toLowerCase() === targetActor));
+        const participated = participantTargets.some(
+          (targetActor) =>
+            threadObj.author.toLowerCase() === targetActor ||
+            threadObj.assignee.toLowerCase() === targetActor ||
+            threadObj.claimedBy.toLowerCase() === targetActor ||
+            Boolean(
+              fullThread?.messages.some(
+                (m) => m.author.toLowerCase() === targetActor || mentionsHandle(m.body, targetActor),
+              ),
+            ),
+        );
         if (!participated) continue;
       }
       if (w.labels && (!threadObj || !matchesLabelFilter(threadObj.labels, w.labels))) continue;
+      const incomingText = `${msgPreview}\n${threadObj?.latestMessage?.body ?? ""}`;
       if (w.mention) {
-        const needle = w.mention.startsWith("@") ? w.mention.toLowerCase() : `@${w.mention.toLowerCase()}`;
-        const haystack = `${msgPreview}\n${threadObj?.latestMessage?.body ?? ""}`.toLowerCase();
-        if (!haystack.includes(needle)) continue;
+        if (!mentionsHandle(incomingText, w.mention)) continue;
+      }
+      if (w.ignoreMentions && w.ignoreMentions.length > 0) {
+        if (w.ignoreMentions.some((m) => mentionsHandle(incomingText, m))) continue;
       }
       const key = `${w.name}:${event.threadId || event.channel}`;
       const cooldownMs = Math.max(5, w.cooldownSec ?? 30) * 1000;

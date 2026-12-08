@@ -170,6 +170,9 @@ auth_token_env = "TEST_GROK_WHSEC"
 [[board.watchers]]
 name = "human-singular"
 actor = "alice"
+participants = ["devin", "devin-bot"]
+assignees = ["devin", "devin-bot"]
+ignore_mentions = ["@devin"]
 target_kind = "attention"
 target = "cmd"
 `,
@@ -181,6 +184,9 @@ target = "cmd"
       assert.equal(cfg.board?.watchers?.[0]?.authToken, "whsec_dGVzdGtleQ==");
       assert.deepEqual(cfg.board?.watchers?.[0]?.actors, ["alice", "bob"]);
       assert.deepEqual(cfg.board?.watchers?.[1]?.actors, ["alice"]);
+      assert.deepEqual(cfg.board?.watchers?.[1]?.participants, ["devin", "devin-bot"]);
+      assert.deepEqual(cfg.board?.watchers?.[1]?.assignees, ["devin", "devin-bot"]);
+      assert.deepEqual(cfg.board?.watchers?.[1]?.ignoreMentions, ["@devin"]);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

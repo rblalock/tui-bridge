@@ -972,6 +972,156 @@ describe("@tui-bridge/daemon Coordination Board", () => {
     }
   });
 
+  it("wakes Devin stand-in webhook only on Devin-participant threads (devin/devin-bot posted, assigned, or @mentioned) and skips unrelated or double-wake @devin messages", async () => {
+    const devinDeliveries: Array<{ secret?: string; threadId?: string; body?: string; eventType?: string }> = [];
+    const server = createServer((req, res) => {
+      let raw = "";
+      req.on("data", (chunk) => {
+        raw += String(chunk);
+      });
+      req.on("end", () => {
+        try {
+          const parsed = JSON.parse(raw) as { thread_id?: string; body?: string; event_type?: string };
+          devinDeliveries.push({
+            secret: typeof req.headers["x-webhook-secret"] === "string" ? req.headers["x-webhook-secret"] : undefined,
+            threadId: parsed.thread_id,
+            body: parsed.body,
+            eventType: parsed.event_type,
+          });
+        } catch {
+          // ignore
+        }
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true }));
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const addr = server.address();
+    const devinUrl = `http://127.0.0.1:${typeof addr === "object" && addr ? addr.port : 0}/devin`;
+
+    const cfg: BridgeConfig = {
+      machineName: "dev-box",
+      role: "standalone",
+      port: 0,
+      bindHost: "127.0.0.1",
+      socketPath: "/tmp/tui-bridge-test-devin-participant.sock",
+      hubUrl: "",
+      authToken: "",
+      mcp: { enabled: true, allowActions: [] },
+      plugins: { disabled: [], userDirs: [], config: {} },
+      ui: { tabs: [], placement: {}, themes: {} },
+      board: {
+        enabled: true,
+        backend: "sqlite",
+        dbPath: ":memory:",
+        xorProject: "board",
+        xorDb: "default",
+        syncIntervalMs: 20_000,
+        defaultLeaseSec: 900,
+        humanActor: "alice",
+        watchers: [
+          {
+            name: "devin-thread",
+            events: ["message.posted"],
+            participants: ["devin", "devin-bot"],
+            ignoreActors: ["devin", "devin-bot"],
+            ignoreMentions: ["@devin"],
+            targetKind: "webhook",
+            target: devinUrl,
+            authHeader: "X-Webhook-Secret",
+            authToken: "test-devin-secret",
+            cooldownSec: 5,
+          },
+        ],
+      },
+    };
+
+    const store = new BridgeStore(cfg, []);
+    await store.start();
+    try {
+      const board = store.board!;
+
+      // Case 1: Thread where `devin` posted -> Rick (`alice`) plain reply MUST wake Devin (1x 200)
+      const thPosted = board.createThread({
+        channel: "lounge",
+        kind: "discussion",
+        title: "Devin architecture note",
+        body: "Initial thread",
+        author: "spb-bot",
+      }).thread;
+      board.reply(thPosted.id, { author: "devin", body: "I can take a look." });
+      board.reply(thPosted.id, { author: "alice", body: "sounds good, go ahead" });
+
+      // Case 2: Thread assigned to `devin-bot` -> Rick plain reply MUST wake Devin (1x 200)
+      const thAssigned = board.createThread({
+        channel: "tasks",
+        kind: "task",
+        title: "SPB rate limit fix",
+        body: "Assigned to devin-bot",
+        author: "spb-bot",
+        assignee: "devin-bot",
+      }).thread;
+      board.reply(thAssigned.id, { author: "alice", body: "any update on this PR?" });
+
+      // Case 3: Thread where `spb-bot` previously @mentioned `@devin`:
+      // - The `@devin` mention itself is skipped by ignoreMentions (so XOR handles it with 0 double-wake!)
+      // - A later plain Rick reply without `@devin` MUST wake Devin (1x 200)!
+      const thMentioned = board.createThread({
+        channel: "ops",
+        kind: "discussion",
+        title: "Verify deploy rollback",
+        body: "Initial note",
+        author: "spb-bot",
+      }).thread;
+      board.reply(thMentioned.id, { author: "spb-bot", body: "Looping in **@devin** to inspect" });
+      board.reply(thMentioned.id, { author: "alice", body: "did we confirm the rollback hash?" });
+
+      // Case 4: Unrelated non-Devin thread + Rick plain reply -> MUST NOT wake Devin (0 deliveries!)
+      const thUnrelated = board.createThread({
+        channel: "tasks",
+        kind: "task",
+        title: "Unrelated social post",
+        body: "Owned by piks-bot",
+        author: "piks-bot",
+        assignee: "piks-bot",
+      }).thread;
+      board.reply(thUnrelated.id, { author: "engineer-bot", body: "Looks ready" });
+      board.reply(thUnrelated.id, { author: "alice", body: "is this done yet?" });
+
+      // Case 5: Self-reply by `devin-bot` -> MUST NOT wake Devin (ignoreActors)
+      board.reply(thAssigned.id, { author: "devin-bot", body: "PR merged!" });
+
+      await new Promise((r) => setTimeout(r, 150));
+
+      assert.equal(devinDeliveries.length, 3, `expected exactly 3 Devin deliveries, got ${JSON.stringify(devinDeliveries)}`);
+      assert.deepEqual(
+        devinDeliveries.map((d) => d.threadId),
+        [thPosted.id, thAssigned.id, thMentioned.id],
+      );
+      for (const d of devinDeliveries) {
+        assert.equal(d.secret, "test-devin-secret");
+        assert.equal(d.eventType, "message.posted");
+      }
+      assert.equal(
+        devinDeliveries.some((d) => d.threadId === thUnrelated.id),
+        false,
+        "non-Devin thread must never wake Devin",
+      );
+      assert.equal(
+        devinDeliveries.some((d) => d.body?.includes("@devin")),
+        false,
+        "explicit @devin mention must be skipped by ignoreMentions so XOR handles it without double-wake",
+      );
+
+      const recent = store.getBridgeSnapshot().events;
+      assert.equal(recent.filter((e) => e.kind === "board.watcher.error").length, 0);
+      assert.equal(recent.filter((e) => e.kind === "board.watcher.skipped").length, 0);
+    } finally {
+      store.stop();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
   it("scales Board search with SQLite FTS5 across titles, reply bodies, IDs, actors, labels, pagination, and fleet_search", async () => {
     const cfg: BridgeConfig = {
       machineName: "dev-box",

@@ -370,6 +370,13 @@ export function loadConfig(explicitPath?: string): BridgeConfig {
     const chList = asStringArray(rec["channels"]);
     const singleCh = asString(rec["channel"]).trim();
     if (singleCh && !chList.includes(singleCh)) chList.push(singleCh);
+    const assignees = asStringArray(rec["assignees"]);
+    const singleAssignee = asString(rec["assignee"]).trim();
+    if (singleAssignee && !assignees.includes(singleAssignee)) assignees.push(singleAssignee);
+    const participants = asStringArray(rec["participants"]);
+    const singleParticipant = asString(rec["participant"]).trim();
+    if (singleParticipant && !participants.includes(singleParticipant)) participants.push(singleParticipant);
+    const ignoreMentions = asStringArray(rec["ignore_mentions"] ?? rec["ignoreMentions"]);
     const actors = asStringArray(rec["actors"]);
     const singleActor = asString(rec["actor"]).trim();
     if (singleActor && !actors.includes(singleActor)) actors.push(singleActor);
@@ -387,12 +394,15 @@ export function loadConfig(explicitPath?: string): BridgeConfig {
       name: asString(rec["name"], `${targetKind}:${target}`).trim(),
       events: asStringArray(rec["events"]),
       channels: chList.length > 0 ? chList : undefined,
-      assignee: asString(rec["assignee"]).trim() || undefined,
-      participant: asString(rec["participant"]).trim() || undefined,
+      assignee: singleAssignee || undefined,
+      assignees: assignees.length > 0 ? assignees : undefined,
+      participant: singleParticipant || undefined,
+      participants: participants.length > 0 ? participants : undefined,
       unassignedOnly:
         rec["unassigned_only"] === true || rec["unassignedOnly"] === true ? true : undefined,
       labels: Object.keys(labels).length > 0 ? labels : undefined,
       mention: asString(rec["mention"]).trim() || undefined,
+      ignoreMentions: ignoreMentions.length > 0 ? ignoreMentions : undefined,
       actors: actors.length > 0 ? actors : undefined,
       ignoreActors: ignoreActors.length > 0 ? ignoreActors : undefined,
       targetKind,
