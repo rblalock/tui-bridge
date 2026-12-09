@@ -3,9 +3,11 @@
 # Runs `tui-bridge update`, which is a no-op when origin/main has not moved, never
 # touches a dirty or diverged checkout, and leaves the running daemon alone on failure.
 set -u
-export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:${PATH:-}"
+# Keep the caller's PATH (the launchd plist puts the right node first); only append fallbacks.
+export PATH="${PATH:+$PATH:}$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 export CI=true
-REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# Works both from the repo (scripts/) and from a stable copy in ~/.local/bin.
+REPO="${TUI_BRIDGE_REPO:-$HOME/repos/tui-bridge}"
 LOG_DIR="$HOME/Library/Logs"
 [ "$(uname -s)" = "Darwin" ] || LOG_DIR="$HOME/.local/state/tui-bridge"
 mkdir -p "$LOG_DIR"
