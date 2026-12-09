@@ -30,6 +30,7 @@ import {
   serveTuiAgentMcp,
 } from "@tui-bridge/tui";
 import { runInitCommand, runOnboardCommand } from "./onboard.ts";
+import { acquireUpdateLock, describeVersion, performUpdate } from "./update.ts";
 import { runBoardCommand } from "./board-cli.ts";
 import { runHerdrCommand } from "./herdr-cli.ts";
 import {
@@ -162,7 +163,8 @@ Usage:
   tui-bridge service restart         Restart background daemon (loads new/updated plugins)
   tui-bridge service status          Check background daemon service status
   tui-bridge service uninstall       Stop and remove background daemon service
-  tui-bridge update                  Pull latest main, install deps, and restart service if active
+  tui-bridge update                  Fast-forward to origin/main, install deps only if they changed, restart service
+  tui-bridge --version               Print version and git commit
 
 Options:
   --config <path>   Explicit config.toml path
@@ -1088,44 +1090,36 @@ WantedBy=default.target
 async function runUpdateCommand(): Promise<void> {
   const cliEntry = fileURLToPath(import.meta.url);
   const repoRoot = resolve(dirname(cliEntry), "..", "..", "..");
-  process.stdout.write(`Updating TUI Bridge in ${repoRoot}...\n`);
-  const pull = await safeExec("git", ["-C", repoRoot, "pull", "--ff-only", "origin", "main"], { timeoutMs: 20_000 });
-  if (!pull.ok) {
-    process.stderr.write(`git pull failed: ${pull.stderr || pull.stdout}\n`);
-    process.exit(1);
+  const ts = () => new Date().toISOString();
+  const release = acquireUpdateLock();
+  if (!release) {
+    process.stderr.write(`[${ts()}] update skipped: another update is already running\n`);
+    process.exitCode = 75;
+    return;
   }
-  process.stdout.write(pull.stdout);
-  const pnpmCheck = await safeExec("which", ["pnpm"], { timeoutMs: 2000 });
-  const install = pnpmCheck.ok
-    ? await safeExec("pnpm", ["--dir", repoRoot, "install"], { timeoutMs: 45_000 })
-    : await safeExec("npx", ["-y", "pnpm@10", "--dir", repoRoot, "install"], { timeoutMs: 60_000 });
-  if (!install.ok) {
-    process.stderr.write(`Dependency install failed: ${install.stderr}\n`);
-    process.exit(1);
+  try {
+    process.stdout.write(`[${ts()}] updating TUI Bridge in ${repoRoot}...\n`);
+    const outcome = await performUpdate({
+      repoRoot,
+      log: (line) => process.stdout.write(`[${ts()}] ${line}\n`),
+      logError: (line) => process.stderr.write(`[${ts()}] ${line}\n`),
+    });
+    if (!outcome.ok) process.exitCode = 1;
+  } finally {
+    release();
   }
-
-  // Restart background daemon service if installed
-  if (process.platform === "linux") {
-    const active = await safeExec("systemctl", ["--user", "is-active", "tui-bridge.service"], { timeoutMs: 3000 });
-    if (active.ok) {
-      await safeExec("systemctl", ["--user", "restart", "tui-bridge.service"], { timeoutMs: 6000 });
-      process.stdout.write("Restarted tui-bridge.service\n");
-    }
-  } else if (process.platform === "darwin") {
-    const plistPath = join(homedir(), "Library", "LaunchAgents", "dev.tuibridge.daemon.plist");
-    if (existsSync(plistPath)) {
-      await safeExec("launchctl", ["unload", plistPath], { timeoutMs: 4000 });
-      await safeExec("launchctl", ["load", "-w", plistPath], { timeoutMs: 5000 });
-      process.stdout.write("Restarted dev.tuibridge.daemon\n");
-    }
-  }
-  process.stdout.write("TUI Bridge is up to date.\n");
 }
 
 async function main(): Promise<void> {
   const { cmd, rest, flags } = parseArgs(process.argv.slice(2));
   if (flags["help"] || cmd === "help") {
     printHelp();
+    return;
+  }
+
+  if (flags["version"] || cmd === "version" || process.argv.slice(2).includes("-v")) {
+    const cliEntry = fileURLToPath(import.meta.url);
+    process.stdout.write(`${await describeVersion(resolve(dirname(cliEntry), "..", "..", ".."))}\n`);
     return;
   }
 
