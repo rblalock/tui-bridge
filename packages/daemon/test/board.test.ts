@@ -1122,6 +1122,206 @@ describe("@tui-bridge/daemon Coordination Board", () => {
     }
   });
 
+  it("auto-reconnects to XOR after boot-time outage, drains durable outbox with retry/rekey, dedupes cleanly, and paginates >200 remote events", async () => {
+    const { transport: baseTransport, remoteDb } = makeInMemoryXorTransport();
+    let offline = true;
+    let failNextBoardOp = false;
+    let remoteSeq = 0;
+
+    // Seed remote schema + an existing thread created remotely before local boot
+    const initStmts = [
+      `CREATE TABLE IF NOT EXISTS board_channels (name TEXT PRIMARY KEY, description TEXT NOT NULL DEFAULT '', mode TEXT NOT NULL DEFAULT 'queue', auto_dispatch INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL)`,
+      `CREATE TABLE IF NOT EXISTS board_threads (id TEXT PRIMARY KEY, channel TEXT NOT NULL, title TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'discussion', status TEXT NOT NULL DEFAULT 'open', author TEXT NOT NULL, assignee TEXT NOT NULL DEFAULT '', claimed_by TEXT NOT NULL DEFAULT '', lease_until_ms INTEGER, priority INTEGER NOT NULL DEFAULT 50, labels_json TEXT NOT NULL DEFAULT '{}', depends_on_json TEXT NOT NULL DEFAULT '[]', external_ref TEXT NOT NULL DEFAULT '', result_summary TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)`,
+      `CREATE TABLE IF NOT EXISTS board_messages (id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, author TEXT NOT NULL, body TEXT NOT NULL, data_json TEXT NOT NULL DEFAULT '{}', no_sync INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL)`,
+      `CREATE TABLE IF NOT EXISTS board_events (cursor INTEGER PRIMARY KEY AUTOINCREMENT, type TEXT NOT NULL, channel TEXT NOT NULL, thread_id TEXT NOT NULL DEFAULT '', message_id TEXT NOT NULL DEFAULT '', actor TEXT NOT NULL, payload_json TEXT NOT NULL DEFAULT '{}', created_at INTEGER NOT NULL)`,
+      `CREATE TABLE IF NOT EXISTS board_schedules (id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, channel TEXT NOT NULL, actor TEXT NOT NULL, prompt TEXT NOT NULL, wake_target TEXT NOT NULL DEFAULT '', run_at_ms INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'pending', created_at INTEGER NOT NULL)`,
+    ];
+    for (const s of initStmts) remoteDb.exec(s);
+    const seedNow = Date.now() - 10_000;
+    remoteDb.prepare(`INSERT INTO board_channels VALUES ('tasks','Tasks','queue',0,?)`).run(seedNow);
+    remoteDb
+      .prepare(`INSERT INTO board_threads VALUES ('thr_remote_seed','tasks','Remote task','task','claimed','devin','devin','devin',?,20,'{}','[]','','',?,?)`)
+      .run(seedNow + 600_000, seedNow, seedNow);
+    remoteDb
+      .prepare(`INSERT INTO board_messages VALUES ('msg_remote_seed_1','thr_remote_seed','devin','Devin started remote task','{}',0,?)`)
+      .run(seedNow);
+    remoteDb
+      .prepare(`INSERT INTO board_events (type,channel,thread_id,message_id,actor,payload_json,created_at) VALUES ('task.created','tasks','thr_remote_seed','msg_remote_seed_1','devin','{}',?)`)
+      .run(seedNow);
+
+    const flakyTransport: XorSqlTransport = {
+      async ensureDatabase(project, db, purpose) {
+        if (offline) return { ok: false, error: "fetch failed" };
+        return baseTransport.ensureDatabase(project, db, purpose);
+      },
+      async sqlRead(project, db, sql, params) {
+        if (offline) return { ok: false, rows: [], error: "fetch failed" };
+        return baseTransport.sqlRead(project, db, sql, params);
+      },
+      async sqlWriteBatch(project, db, statements) {
+        if (offline) return { ok: false, error: "fetch failed" };
+        return baseTransport.sqlWriteBatch(project, db, statements);
+      },
+      async boardOp(_project, _db, op, params) {
+        if (offline || failNextBoardOp) {
+          failNextBoardOp = false;
+          return { ok: false, error: "fetch failed" };
+        }
+        const now = Date.now() + 50;
+        if (op === "board_channel_create") {
+          remoteDb
+            .prepare(`INSERT OR IGNORE INTO board_channels VALUES (?, ?, ?, ?, ?)`)
+            .run(String(params["name"]), String(params["description"] ?? ""), String(params["mode"] ?? "queue"), 0, now);
+          const ev = remoteDb
+            .prepare(`INSERT INTO board_events (type,channel,thread_id,message_id,actor,payload_json,created_at) VALUES ('channel.created',?,'','',?,'{}',?)`)
+            .run(String(params["name"]), String(params["actor"] ?? "agent"), now);
+          return { ok: true, fields: { cursor: Number(ev.lastInsertRowid) } };
+        }
+        if (op === "board_post") {
+          const thrId = `thr_rec_${++remoteSeq}`;
+          const msgId = `msg_rec_${++remoteSeq}`;
+          remoteDb
+            .prepare(`INSERT INTO board_threads VALUES (?,?,?,?,?,?,?,'',NULL,?,?,?,?, '',?,?)`)
+            .run(
+              thrId,
+              String(params["channel"]),
+              String(params["title"]),
+              String(params["kind"] ?? "task"),
+              String(params["status"] ?? "ready"),
+              String(params["actor"] ?? "agent"),
+              String(params["assignee"] ?? ""),
+              Number(params["priority"] ?? 50),
+              JSON.stringify(params["labels"] ?? {}),
+              JSON.stringify(params["depends_on"] ?? []),
+              String(params["external_ref"] ?? ""),
+              now,
+              now,
+            );
+          remoteDb
+            .prepare(`INSERT INTO board_messages VALUES (?,?,?,?,'{}',0,?)`)
+            .run(msgId, thrId, String(params["actor"] ?? "agent"), String(params["body"] ?? ""), now);
+          const ev = remoteDb
+            .prepare(`INSERT INTO board_events (type,channel,thread_id,message_id,actor,payload_json,created_at) VALUES ('task.created',?,?,?,?, '{}',?)`)
+            .run(String(params["channel"]), thrId, msgId, String(params["actor"] ?? "agent"), now);
+          return { ok: true, data: { thread: { id: thrId }, message: { id: msgId } }, fields: { thread_id: thrId, cursor: Number(ev.lastInsertRowid) } };
+        }
+        if (op === "board_reply") {
+          const tid = String(params["thread_id"]);
+          const msgId = `msg_rec_${++remoteSeq}`;
+          const th = remoteDb.prepare(`SELECT channel FROM board_threads WHERE id = ?`).get(tid) as Record<string, unknown> | undefined;
+          if (!th) return { ok: false, code: "not_found", error: "thread not found" };
+          remoteDb
+            .prepare(`INSERT INTO board_messages VALUES (?,?,?,?,'{}',0,?)`)
+            .run(msgId, tid, String(params["actor"] ?? "agent"), String(params["body"] ?? ""), now);
+          remoteDb.prepare(`UPDATE board_threads SET updated_at = ? WHERE id = ?`).run(now, tid);
+          const ev = remoteDb
+            .prepare(`INSERT INTO board_events (type,channel,thread_id,message_id,actor,payload_json,created_at) VALUES ('message.posted',?,?,?,?,'{}',?)`)
+            .run(String(th["channel"]), tid, msgId, String(params["actor"] ?? "agent"), now);
+          return { ok: true, data: { message: { id: msgId } }, fields: { message_id: msgId, cursor: Number(ev.lastInsertRowid) } };
+        }
+        if (op === "board_claim") {
+          const tid = String(params["thread_id"]);
+          const th = remoteDb.prepare(`SELECT channel FROM board_threads WHERE id = ?`).get(tid) as Record<string, unknown> | undefined;
+          if (!th) return { ok: false, code: "not_found", error: "thread not found" };
+          remoteDb
+            .prepare(`UPDATE board_threads SET status = 'claimed', claimed_by = ?, lease_until_ms = ?, updated_at = ? WHERE id = ?`)
+            .run(String(params["actor"]), now + Number(params["lease_ms"] ?? 600_000), now, tid);
+          const ev = remoteDb
+            .prepare(`INSERT INTO board_events (type,channel,thread_id,message_id,actor,payload_json,created_at) VALUES ('task.claimed',?,?,'',?,'{}',?)`)
+            .run(String(th["channel"]), tid, String(params["actor"]), now);
+          return { ok: true, fields: { cursor: Number(ev.lastInsertRowid) } };
+        }
+        return { ok: false, code: "unknown_action", error: "unsupported" };
+      },
+    };
+
+    const echoedEvents: string[] = [];
+    const board = new BoardEngine({
+      config: { dbPath: ":memory:", backend: "auto", xorProject: "board", xorDb: "default", syncIntervalMs: 60_000 },
+      xorTransport: flakyTransport,
+      onChange: (ev) => {
+        if (ev) echoedEvents.push(`${ev.type}:${ev.actor}:${ev.threadId}`);
+      },
+    });
+    await board.start();
+    try {
+      // 1. Boot-time outage latched to sqlite initially
+      assert.equal(board.getSnapshot().backendActive, "sqlite");
+      assert.match(board.getSnapshot().xorError || "", /fetch failed/i);
+
+      // 2. Writes while offline are durably queued in board_xor_outbox
+      const created = board.createThread({
+        channel: "tasks",
+        kind: "task",
+        title: "Offline-created repair task",
+        body: "Created while XOR was unreachable",
+        author: "grok-bot",
+        assignee: "grok-bot",
+      });
+      board.claimTask({ threadId: created.thread.id, actor: "grok-bot" });
+      board.reply(created.thread.id, { author: "grok-bot", body: "Follow-up queued offline" });
+      assert.ok(board.getPendingOutboxCount() >= 3, "offline mutations must be durably queued");
+
+      // 3. XOR comes back online -> syncFromXor() auto-reconnects, drains outbox with ID rekey, and pulls remote thread!
+      offline = false;
+      echoedEvents.length = 0;
+      await board.syncFromXor();
+
+      assert.equal(board.getSnapshot().backendActive, "xor");
+      assert.equal(board.getPendingOutboxCount(), 0, "all queued outbox entries should drain cleanly");
+
+      // Local thread was rekeyed to remote thr_rec_* and all 2 messages + claimed status exist on BOTH sides with 0 duplicates!
+      const remoteThreads = remoteDb.prepare(`SELECT id, status, claimed_by FROM board_threads WHERE title = ?`).all("Offline-created repair task") as Array<{ id: string; status: string; claimed_by: string }>;
+      assert.equal(remoteThreads.length, 1);
+      const canonicalId = remoteThreads[0]!.id;
+      assert.match(canonicalId, /^thr_rec_/);
+      assert.equal(remoteThreads[0]!.status, "claimed");
+      assert.equal(remoteThreads[0]!.claimed_by, "grok-bot");
+
+      const remoteMsgs = remoteDb.prepare(`SELECT id, body FROM board_messages WHERE thread_id = ?`).all(canonicalId);
+      assert.equal(remoteMsgs.length, 2);
+      const localFull = board.getThread(canonicalId);
+      assert.ok(localFull, "local thread should be rekeyed to canonical remote ID");
+      assert.equal(localFull.messages.length, 2, "no duplicate messages after rekey + sync");
+
+      // Remote-created thread from XOR also merged locally
+      const pulledRemote = board.getThread("thr_remote_seed");
+      assert.ok(pulledRemote, "remote thread created before reconnect must be pulled locally");
+      assert.equal(pulledRemote.thread.claimedBy, "devin");
+      assert.equal(pulledRemote.messages.length, 1);
+
+      // 4. Transient error mid-run stays in outbox and retries cleanly on flushXor()
+      failNextBoardOp = true;
+      board.reply(canonicalId, { author: "grok-bot", body: "Transient retry reply" });
+      await new Promise((r) => setTimeout(r, 30));
+      assert.equal(board.getPendingOutboxCount(), 1, "failed transient write must remain in outbox for retry");
+      await board.flushXor();
+      assert.equal(board.getPendingOutboxCount(), 0, "transient write should succeed on retry");
+      assert.equal(remoteDb.prepare(`SELECT COUNT(*) AS c FROM board_messages WHERE thread_id = ?`).get(canonicalId)?.["c"], 3);
+
+      // 5. Pagination past >200 remote events drains all pages cleanly
+      for (let i = 0; i < 205; i++) {
+        remoteDb
+          .prepare(`INSERT INTO board_events (type,channel,thread_id,message_id,actor,payload_json,created_at) VALUES ('task.renewed','tasks','thr_remote_seed','','devin','{}',?)`)
+          .run(Date.now() + 1000 + i);
+      }
+      const tailMsgAt = Date.now() + 5000;
+      remoteDb
+        .prepare(`INSERT INTO board_messages VALUES ('msg_after_205','thr_remote_seed','devin','Message past event 205','{}',0,?)`)
+        .run(tailMsgAt);
+      remoteDb.prepare(`UPDATE board_threads SET updated_at = ? WHERE id = 'thr_remote_seed'`).run(tailMsgAt);
+      remoteDb
+        .prepare(`INSERT INTO board_events (type,channel,thread_id,message_id,actor,payload_json,created_at) VALUES ('message.posted','tasks','thr_remote_seed','msg_after_205','devin','{}',?)`)
+        .run(tailMsgAt);
+
+      await board.syncFromXor();
+      const after205 = board.getThread("thr_remote_seed");
+      assert.equal(after205?.messages.some((m) => m.id === "msg_after_205"), true, "syncFromXor must paginate past 200 events");
+    } finally {
+      board.stop();
+    }
+  });
+
   it("scales Board search with SQLite FTS5 across titles, reply bodies, IDs, actors, labels, pagination, and fleet_search", async () => {
     const cfg: BridgeConfig = {
       machineName: "dev-box",

@@ -426,12 +426,15 @@ export class BoardEngine {
   private readonly onChange?: (event?: BoardEvent) => void;
   private readonly onScheduleFired?: (schedule: BoardSchedule, channel: BoardChannel | null) => void;
   private backendActive: "sqlite" | "xor" = "sqlite";
+  private xorPermanentReadOnly = false;
+  private xorReconnectAttempts = 0;
   private ftsAvailable = false;
   private xorSyncedAt?: number;
   private xorError?: string;
   private xorLastCursor = 0;
   private xorLastActivityMs = Date.now();
   private xorWriteQueue: Promise<void> = Promise.resolve();
+  private readonly outboxCallbacks = new Map<number, (res: XorBoardOpResult) => void>();
   private readonly idAliases = new Map<string, string>();
   private readonly ownXorCursors = new Set<number>();
   private readonly pendingMsgReconcile = new Map<string, { threadId: string; author: string; body: string }>();
@@ -470,6 +473,7 @@ export class BoardEngine {
     for (const stmt of SCHEMA_STATEMENTS) {
       this.db.exec(stmt);
     }
+    this.initLocalSyncTables();
     this.initFtsIndex();
     this.seedDefaultChannels();
 
@@ -481,6 +485,61 @@ export class BoardEngine {
         this.config.xorApiKey,
       );
     }
+  }
+
+  private initLocalSyncTables(): void {
+    this.db.exec(`CREATE TABLE IF NOT EXISTS board_xor_outbox (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      kind TEXT NOT NULL,
+      op TEXT NOT NULL DEFAULT '',
+      local_thread_id TEXT NOT NULL DEFAULT '',
+      local_msg_id TEXT NOT NULL DEFAULT '',
+      params_json TEXT NOT NULL DEFAULT '{}',
+      fallback_sql_json TEXT NOT NULL DEFAULT '[]',
+      attempts INTEGER NOT NULL DEFAULT 0,
+      next_retry_at INTEGER NOT NULL DEFAULT 0,
+      last_error TEXT NOT NULL DEFAULT '',
+      created_at INTEGER NOT NULL
+    )`);
+    this.db.exec(`CREATE INDEX IF NOT EXISTS idx_board_xor_outbox_retry ON board_xor_outbox(next_retry_at, id)`);
+    this.db.exec(`CREATE TABLE IF NOT EXISTS board_sync_meta (
+      key TEXT PRIMARY KEY,
+      value TEXT NOT NULL
+    )`);
+    try {
+      const curRow = this.db.prepare(`SELECT value FROM board_sync_meta WHERE key = 'xor_last_cursor'`).get() as
+        | { value?: string }
+        | undefined;
+      const saved = Number(curRow?.value ?? 0);
+      if (Number.isFinite(saved) && saved > 0) this.xorLastCursor = saved;
+      const aliasRows = this.db
+        .prepare(`SELECT key, value FROM board_sync_meta WHERE key LIKE 'alias:%'`)
+        .all() as Array<{ key?: string; value?: string }>;
+      for (const r of aliasRows) {
+        if (r.key && r.value) this.idAliases.set(r.key.slice(6), r.value);
+      }
+    } catch {
+      // ignore meta load errors
+    }
+  }
+
+  private setSyncMeta(key: string, value: string): void {
+    if (this.stopped) return;
+    try {
+      this.db
+        .prepare(`INSERT INTO board_sync_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`)
+        .run(key, value);
+    } catch {
+      // ignore meta write errors
+    }
+  }
+
+  private isXorConfigured(): boolean {
+    return Boolean(
+      this.xorTransport &&
+        (this.config.backend === "xor" || this.config.backend === "auto") &&
+        !this.xorPermanentReadOnly,
+    );
   }
 
   private initFtsIndex(): void {
@@ -584,27 +643,46 @@ export class BoardEngine {
     }, 5_000);
     this.sweepTimer.unref?.();
 
-    if (this.backendActive === "xor") {
+    // Always schedule XOR sync/reconnect loop when XOR is configured (never permanently latch offline after a boot-time fetch failure!)
+    if (this.isXorConfigured()) {
       this.scheduleNextXorSync();
     }
   }
 
   private scheduleNextXorSync(): void {
-    if (this.stopped || this.backendActive !== "xor") return;
+    if (this.stopped || !this.isXorConfigured()) return;
     if (this.xorSyncTimer) clearTimeout(this.xorSyncTimer);
-    // Adaptive backoff: 4s when recently active, smoothly backing off to config.syncIntervalMs (default 20s) or 30s idle
-    const idleMs = Date.now() - this.xorLastActivityMs;
-    const delayMs =
-      idleMs < 60_000
-        ? Math.min(4_000, this.config.syncIntervalMs)
-        : idleMs < 300_000
-          ? this.config.syncIntervalMs
-          : Math.max(this.config.syncIntervalMs, 30_000);
+    let delayMs: number;
+    if (this.backendActive !== "xor") {
+      // Fast capped exponential backoff while reconnecting after boot/network outage: 5s -> 10s -> 20s -> 30s
+      delayMs = Math.min(30_000, 5_000 * Math.pow(2, Math.min(this.xorReconnectAttempts, 3)));
+    } else {
+      // Adaptive backoff: 4s when recently active or outbox has pending retries, smoothly backing off when idle
+      const hasPending = this.getPendingOutboxCount() > 0;
+      const idleMs = Date.now() - this.xorLastActivityMs;
+      delayMs = hasPending
+        ? Math.min(3_000, this.config.syncIntervalMs)
+        : idleMs < 60_000
+          ? Math.min(4_000, this.config.syncIntervalMs)
+          : idleMs < 300_000
+            ? this.config.syncIntervalMs
+            : Math.max(this.config.syncIntervalMs, 30_000);
+    }
     this.xorSyncTimer = setTimeout(() => {
       if (this.stopped) return;
       void this.syncFromXor().finally(() => this.scheduleNextXorSync());
     }, delayMs);
     this.xorSyncTimer.unref?.();
+  }
+
+  getPendingOutboxCount(): number {
+    if (this.stopped) return 0;
+    try {
+      const row = this.db.prepare(`SELECT COUNT(*) AS cnt FROM board_xor_outbox`).get() as { cnt?: number } | undefined;
+      return Number(row?.cnt ?? 0);
+    } catch {
+      return 0;
+    }
   }
 
   stop(): void {
@@ -618,8 +696,8 @@ export class BoardEngine {
     }
   }
 
-  private async initXorBackend(): Promise<void> {
-    if (!this.xorTransport) return;
+  private async initXorBackend(): Promise<boolean> {
+    if (!this.xorTransport || this.xorPermanentReadOnly) return false;
     const ensure = await this.xorTransport.ensureDatabase(
       this.config.xorProject,
       this.config.xorDb,
@@ -627,8 +705,13 @@ export class BoardEngine {
     );
     if (!ensure.ok) {
       this.backendActive = "sqlite";
-      this.xorError = `XOR unavailable (${ensure.error || "init failed"}); using local sqlite`;
-      return;
+      this.xorReconnectAttempts += 1;
+      const errText = ensure.error || "init failed";
+      if (/read-only|unauthorized|forbidden|invalid.?key|http 40[13]/i.test(errText)) {
+        this.xorPermanentReadOnly = true;
+      }
+      this.xorError = `XOR unavailable (${errText}); using local sqlite`;
+      return false;
     }
     const ddl = await this.xorTransport.sqlWriteBatch(
       this.config.xorProject,
@@ -642,14 +725,22 @@ export class BoardEngine {
       ],
     );
     if (!ddl.ok) {
-      // Read-only XOR key or write denied: gracefully fall back to local sqlite
+      // Read-only XOR key or write denied: permanently fall back to local sqlite; transient failures retry automatically.
       this.backendActive = "sqlite";
-      this.xorError = `XOR write unavailable (${ddl.error || "read-only key"}); using local sqlite`;
-      return;
+      this.xorReconnectAttempts += 1;
+      const errText = ddl.error || "read-only key";
+      if (/read-only|permission|denied|unauthorized|forbidden|http 40[13]/i.test(errText)) {
+        this.xorPermanentReadOnly = true;
+      }
+      this.xorError = `XOR write unavailable (${errText}); using local sqlite`;
+      return false;
     }
     this.backendActive = "xor";
+    this.xorReconnectAttempts = 0;
     this.xorError = undefined;
-    await this.syncFromXor();
+    await this.enqueueDrainXorOutbox();
+    await this.pullRemoteXorEvents();
+    return true;
   }
 
   private resolveThreadId(id: string): string {
@@ -665,12 +756,39 @@ export class BoardEngine {
   private rememberIdAlias(localId: string, remoteId: string): void {
     if (!localId || !remoteId || localId === remoteId) return;
     this.idAliases.set(localId, remoteId);
+    this.setSyncMeta(`alias:${localId}`, remoteId);
     if (this.idAliases.size > 500) {
       const firstKey = this.idAliases.keys().next().value;
       if (firstKey !== undefined) this.idAliases.delete(firstKey);
     }
     for (const entry of this.pendingMsgReconcile.values()) {
       if (entry.threadId === localId) entry.threadId = remoteId;
+    }
+    // Rewrite any queued outbox entries still pointing at the pre-rekey local thread ID
+    if (!this.stopped) {
+      try {
+        const queued = this.db
+          .prepare(`SELECT id, local_thread_id, params_json, fallback_sql_json FROM board_xor_outbox WHERE local_thread_id = ? OR params_json LIKE ? OR fallback_sql_json LIKE ?`)
+          .all(localId, `%${localId}%`, `%${localId}%`) as Array<{
+            id: number;
+            local_thread_id: string;
+            params_json: string;
+            fallback_sql_json: string;
+          }>;
+        const upd = this.db.prepare(
+          `UPDATE board_xor_outbox SET local_thread_id = ?, params_json = ?, fallback_sql_json = ? WHERE id = ?`,
+        );
+        for (const r of queued) {
+          upd.run(
+            r.local_thread_id === localId ? remoteId : r.local_thread_id,
+            r.params_json.replaceAll(localId, remoteId),
+            r.fallback_sql_json.replaceAll(localId, remoteId),
+            r.id,
+          );
+        }
+      } catch {
+        // ignore outbox rewrite errors
+      }
     }
   }
 
@@ -751,24 +869,21 @@ export class BoardEngine {
   }
 
   private mirrorToXor(statements: Array<{ sql: string; params?: unknown[] }>): void {
-    if (this.backendActive !== "xor" || !this.xorTransport || statements.length === 0) return;
+    if (!this.isXorConfigured() || statements.length === 0) return;
     this.xorLastActivityMs = Date.now();
-    const transport = this.xorTransport;
-    const project = this.config.xorProject;
-    const dbName = this.config.xorDb;
-    this.xorWriteQueue = this.xorWriteQueue
-      .then(async () => {
-        const res = await transport.sqlWriteBatch(project, dbName, statements);
-        if (!res.ok) {
-          this.xorError = res.error || "XOR mirror failed";
-        } else {
-          this.xorSyncedAt = Date.now();
-          this.xorError = undefined;
-        }
-      })
-      .catch((err) => {
-        this.xorError = err instanceof Error ? err.message : String(err);
-      });
+    try {
+      this.db
+        .prepare(
+          `INSERT INTO board_xor_outbox (kind, op, local_thread_id, local_msg_id, params_json, fallback_sql_json, attempts, next_retry_at, last_error, created_at)
+           VALUES ('sql_batch', '', '', '', '{}', ?, 0, 0, '', ?)`,
+        )
+        .run(JSON.stringify(statements), Date.now());
+    } catch {
+      // ignore outbox enqueue failure
+    }
+    if (this.backendActive === "xor") {
+      void this.enqueueDrainXorOutbox();
+    }
   }
 
   private mirrorBoardOpToXor(
@@ -776,252 +891,444 @@ export class BoardEngine {
     buildParams: () => Record<string, unknown>,
     fallbackStatements: () => Array<{ sql: string; params?: unknown[] }>,
     onSuccess?: (res: XorBoardOpResult) => void,
+    meta?: { localThreadId?: string; localMsgId?: string },
   ): void {
-    if (this.backendActive !== "xor" || !this.xorTransport) return;
-    const transport = this.xorTransport;
-    if (!transport.boardOp) {
-      this.mirrorToXor(fallbackStatements());
-      return;
-    }
+    if (!this.isXorConfigured()) return;
     this.xorLastActivityMs = Date.now();
-    const project = this.config.xorProject;
-    const dbName = this.config.xorDb;
+    const kind = this.xorTransport?.boardOp ? "board_op" : "sql_batch";
+    const params = kind === "board_op" ? buildParams() : {};
+    const fallbackSql = fallbackStatements();
+    const localThreadId =
+      meta?.localThreadId ||
+      (typeof params["thread_id"] === "string" ? params["thread_id"] : "");
+    const localMsgId = meta?.localMsgId || "";
+    try {
+      const info = this.db
+        .prepare(
+          `INSERT INTO board_xor_outbox (kind, op, local_thread_id, local_msg_id, params_json, fallback_sql_json, attempts, next_retry_at, last_error, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, 0, 0, '', ?)`,
+        )
+        .run(kind, op, localThreadId, localMsgId, JSON.stringify(params), JSON.stringify(fallbackSql), Date.now());
+      const rowId = Number(info.lastInsertRowid);
+      if (onSuccess && rowId > 0) {
+        this.outboxCallbacks.set(rowId, onSuccess);
+      }
+    } catch {
+      // ignore outbox enqueue failure
+    }
+    if (this.backendActive === "xor") {
+      void this.enqueueDrainXorOutbox();
+    }
+  }
+
+  private isTransientXorError(code?: string, err?: string): boolean {
+    if (code === "unknown_action" || code === "not_found") return false;
+    if (
+      code &&
+      /^(already_claimed|not_claimed|invalid_state|invalid_inputs|label_mismatch|validation_error|forbidden|unauthorized)$/i.test(
+        code,
+      )
+    ) {
+      return false;
+    }
+    if (!code) return true;
+    return /fetch failed|timeout|abort|network|econn|enotfound|http 5\d\d|http 429|rate.?limit|unavailable|temporar/i.test(
+      err || "",
+    );
+  }
+
+  private enqueueDrainXorOutbox(forceDue = false): Promise<void> {
+    if (!this.isXorConfigured() || this.backendActive !== "xor" || !this.xorTransport) {
+      return Promise.resolve();
+    }
     this.xorWriteQueue = this.xorWriteQueue
-      .then(async () => {
-        const res = await transport.boardOp!(project, dbName, op, buildParams());
-        if (res.ok) {
-          this.rememberOwnXorCursor(res.fields?.["cursor"]);
-          onSuccess?.(res);
-          this.xorSyncedAt = Date.now();
-          this.xorError = undefined;
-          return;
-        }
-        // Gracefully fall back to raw SQL batch on older XOR servers or threads not yet created remotely.
-        if (res.code === "unknown_action" || res.code === "not_found") {
-          const stmts = fallbackStatements();
-          if (stmts.length > 0) {
-            const fb = await transport.sqlWriteBatch(project, dbName, stmts);
-            if (!fb.ok) {
-              this.xorError = fb.error || res.error || `XOR ${op} failed`;
-            } else {
-              this.xorSyncedAt = Date.now();
-              this.xorError = undefined;
-            }
-            return;
-          }
-        }
-        this.xorError = res.error || `XOR ${op} failed`;
-      })
+      .then(() => this.drainXorOutboxInternal(forceDue))
       .catch((err) => {
         this.xorError = err instanceof Error ? err.message : String(err);
       });
+    return this.xorWriteQueue;
+  }
+
+  private async drainXorOutboxInternal(forceDue = false): Promise<void> {
+    if (this.stopped || this.backendActive !== "xor" || !this.xorTransport) return;
+    const transport = this.xorTransport;
+    const project = this.config.xorProject;
+    const dbName = this.config.xorDb;
+
+    for (let step = 0; step < 200; step++) {
+      if (this.stopped) return;
+      const now = Date.now();
+      const row = this.db
+        .prepare(
+          forceDue
+            ? `SELECT * FROM board_xor_outbox ORDER BY id ASC LIMIT 1`
+            : `SELECT * FROM board_xor_outbox WHERE next_retry_at <= ? ORDER BY id ASC LIMIT 1`,
+        )
+        .get(...(forceDue ? [] : [now])) as Record<string, unknown> | undefined;
+      if (!row) return;
+
+      const rowId = Number(row["id"]);
+      const kind = String(row["kind"]);
+      const op = String(row["op"] ?? "");
+      const localThreadId = String(row["local_thread_id"] ?? "");
+      const localMsgId = String(row["local_msg_id"] ?? "");
+      const attempts = Number(row["attempts"] ?? 0);
+      const params = safeJsonParse<Record<string, unknown>>(row["params_json"], {});
+      const fallbackSql = safeJsonParse<Array<{ sql: string; params?: unknown[] }>>(row["fallback_sql_json"], []);
+
+      // Re-resolve any thread_id / depends_on aliases just before dispatch
+      if (typeof params["thread_id"] === "string" && params["thread_id"]) {
+        params["thread_id"] = this.resolveThreadId(params["thread_id"]);
+      }
+      if (Array.isArray(params["depends_on"])) {
+        params["depends_on"] = params["depends_on"].map((d) => this.resolveThreadId(String(d)));
+      }
+
+      const completeRow = () => {
+        this.outboxCallbacks.delete(rowId);
+        if (!this.stopped) {
+          this.db.prepare(`DELETE FROM board_xor_outbox WHERE id = ?`).run(rowId);
+        }
+        this.xorSyncedAt = Date.now();
+        this.xorError = undefined;
+      };
+
+      const failRow = (errText: string, code?: string) => {
+        if (this.isTransientXorError(code, errText)) {
+          const nextAttempts = attempts + 1;
+          const backoffMs = Math.min(60_000, 2_000 * Math.pow(2, Math.min(nextAttempts - 1, 5)));
+          if (!this.stopped) {
+            this.db
+              .prepare(`UPDATE board_xor_outbox SET attempts = ?, next_retry_at = ?, last_error = ? WHERE id = ?`)
+              .run(nextAttempts, Date.now() + backoffMs, errText.slice(0, 400), rowId);
+          }
+          this.xorError = errText;
+          return "stop" as const;
+        }
+        // Non-retriable conflict (e.g. stale offline claim rejected by remote): drop so later queued ops aren't blocked.
+        this.outboxCallbacks.delete(rowId);
+        if (!this.stopped) {
+          this.db.prepare(`DELETE FROM board_xor_outbox WHERE id = ?`).run(rowId);
+        }
+        this.xorError = errText;
+        return "continue" as const;
+      };
+
+      try {
+        if (kind === "board_op" && transport.boardOp) {
+          const res = await transport.boardOp(project, dbName, op, params);
+          if (res.ok) {
+            this.rememberOwnXorCursor(res.fields?.["cursor"]);
+            const threadRec = res.data?.["thread"] as Record<string, unknown> | undefined;
+            const msgRec = res.data?.["message"] as Record<string, unknown> | undefined;
+            const remoteThreadId =
+              typeof res.fields?.["thread_id"] === "string"
+                ? res.fields["thread_id"]
+                : typeof threadRec?.["id"] === "string"
+                  ? threadRec["id"]
+                  : undefined;
+            const remoteMsgId =
+              typeof res.fields?.["message_id"] === "string"
+                ? res.fields["message_id"]
+                : typeof msgRec?.["id"] === "string"
+                  ? msgRec["id"]
+                  : undefined;
+
+            const cb = this.outboxCallbacks.get(rowId);
+            if (cb) {
+              cb(res);
+            } else if (op === "board_post" && localThreadId && remoteThreadId) {
+              this.rekeyLocalThread(localThreadId, remoteThreadId, localMsgId || undefined, remoteMsgId);
+            } else if ((op === "board_reply" || op === "board_settle" || op === "board_approve") && localMsgId && remoteMsgId) {
+              this.rekeyLocalMessage(localMsgId, remoteMsgId);
+            }
+            completeRow();
+            continue;
+          }
+
+          if ((res.code === "unknown_action" || res.code === "not_found") && fallbackSql.length > 0) {
+            const fb = await transport.sqlWriteBatch(project, dbName, fallbackSql);
+            if (fb.ok) {
+              completeRow();
+              continue;
+            }
+            if (failRow(fb.error || res.error || `XOR ${op} fallback failed`) === "stop") return;
+            continue;
+          }
+
+          if (failRow(res.error || `XOR ${op} failed`, res.code) === "stop") return;
+          continue;
+        }
+
+        // sql_batch path
+        if (fallbackSql.length === 0) {
+          completeRow();
+          continue;
+        }
+        const fb = await transport.sqlWriteBatch(project, dbName, fallbackSql);
+        if (fb.ok) {
+          completeRow();
+          continue;
+        }
+        if (failRow(fb.error || "XOR mirror failed") === "stop") return;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (failRow(msg) === "stop") return;
+      }
+    }
   }
 
   /** Wait for any pending XOR background mirror writes (useful in tests & graceful shutdown). */
   async flushXor(): Promise<void> {
+    if (this.backendActive === "xor") {
+      await this.enqueueDrainXorOutbox(true);
+    }
     await this.xorWriteQueue;
   }
 
   /** Pull remote rows created by cloud/mobile agents in XOR SQLite and merge into local hot cache. */
   async syncFromXor(): Promise<{ merged: number; error?: string }> {
-    if (this.backendActive !== "xor" || !this.xorTransport) return { merged: 0 };
-    const evRes = await this.xorTransport.sqlRead(
-      this.config.xorProject,
-      this.config.xorDb,
-      `SELECT cursor, type, channel, thread_id, message_id, actor, payload_json, created_at
-       FROM board_events WHERE cursor > ? ORDER BY cursor ASC LIMIT 200`,
-      [this.xorLastCursor],
-    );
-    if (!evRes.ok) {
-      this.xorError = evRes.error;
-      return { merged: 0, error: evRes.error };
+    if (!this.isXorConfigured() || !this.xorTransport) return { merged: 0 };
+    if (this.backendActive !== "xor") {
+      const ok = await this.initXorBackend();
+      if (!ok) return { merged: 0, error: this.xorError };
+      // initXorBackend already drained outbox and pulled remote events
+      return { merged: 0 };
     }
-    this.xorSyncedAt = Date.now();
-    this.xorError = undefined;
-    if (evRes.rows.length === 0) return { merged: 0 };
+    await this.enqueueDrainXorOutbox();
+    return this.pullRemoteXorEvents();
+  }
 
-    const threadIds = new Set<string>();
-    const channelNames = new Set<string>();
-    let maxCursor = this.xorLastCursor;
-    for (const r of evRes.rows) {
-      const c = Number(r["cursor"] ?? 0);
-      if (c > maxCursor) maxCursor = c;
-      if (typeof r["thread_id"] === "string" && r["thread_id"]) threadIds.add(r["thread_id"]);
-      if (typeof r["channel"] === "string" && r["channel"]) channelNames.add(r["channel"]);
-    }
+  private async pullRemoteXorEvents(): Promise<{ merged: number; error?: string }> {
+    if (this.stopped || this.backendActive !== "xor" || !this.xorTransport) return { merged: 0 };
+    const isInitialCatchup = this.xorLastCursor === 0;
+    let totalMerged = 0;
+    const allNewLocalEvents: BoardEvent[] = [];
+    const allTouchedThreadIds = new Set<string>();
 
-    let merged = 0;
-
-    if (channelNames.size > 0) {
-      const names = [...channelNames];
-      const placeholders = names.map(() => "?").join(",");
-      const chRes = await this.xorTransport.sqlRead(
+    // Paginate through all remote events (>200) so large backlogs or restarts never stall!
+    for (let page = 0; page < 25; page++) {
+      if (this.stopped) break;
+      const evRes = await this.xorTransport.sqlRead(
         this.config.xorProject,
         this.config.xorDb,
-        `SELECT name, description, mode, auto_dispatch, created_at FROM board_channels WHERE name IN (${placeholders})`,
-        names,
+        `SELECT cursor, type, channel, thread_id, message_id, actor, payload_json, created_at
+         FROM board_events WHERE cursor > ? ORDER BY cursor ASC LIMIT 200`,
+        [this.xorLastCursor],
       );
-      if (chRes.ok) {
-        const upCh = this.db.prepare(
-          `INSERT INTO board_channels (name, description, mode, auto_dispatch, created_at)
-           VALUES (?, ?, ?, ?, ?)
-           ON CONFLICT(name) DO UPDATE SET description=excluded.description, mode=excluded.mode, auto_dispatch=excluded.auto_dispatch`,
+      if (!evRes.ok) {
+        this.xorError = evRes.error;
+        return { merged: totalMerged, error: evRes.error };
+      }
+      this.xorSyncedAt = Date.now();
+      if (this.getPendingOutboxCount() === 0) this.xorError = undefined;
+      if (evRes.rows.length === 0) break;
+
+      const threadIds = new Set<string>();
+      const channelNames = new Set<string>();
+      let maxCursor = this.xorLastCursor;
+      for (const r of evRes.rows) {
+        const c = Number(r["cursor"] ?? 0);
+        if (c > maxCursor) maxCursor = c;
+        if (typeof r["thread_id"] === "string" && r["thread_id"]) {
+          threadIds.add(r["thread_id"]);
+          allTouchedThreadIds.add(r["thread_id"]);
+        }
+        if (typeof r["channel"] === "string" && r["channel"]) channelNames.add(r["channel"]);
+      }
+
+      if (channelNames.size > 0) {
+        const names = [...channelNames];
+        const placeholders = names.map(() => "?").join(",");
+        const chRes = await this.xorTransport.sqlRead(
+          this.config.xorProject,
+          this.config.xorDb,
+          `SELECT name, description, mode, auto_dispatch, created_at FROM board_channels WHERE name IN (${placeholders})`,
+          names,
         );
-        for (const ch of chRes.rows) {
-          upCh.run(
-            String(ch["name"]),
-            String(ch["description"] ?? ""),
-            String(ch["mode"] ?? "queue"),
-            Number(ch["auto_dispatch"] ?? 0),
-            Number(ch["created_at"] ?? Date.now()),
+        if (chRes.ok) {
+          const upCh = this.db.prepare(
+            `INSERT INTO board_channels (name, description, mode, auto_dispatch, created_at)
+             VALUES (?, ?, ?, ?, ?)
+             ON CONFLICT(name) DO UPDATE SET description=excluded.description, mode=excluded.mode, auto_dispatch=excluded.auto_dispatch`,
           );
+          for (const ch of chRes.rows) {
+            upCh.run(
+              String(ch["name"]),
+              String(ch["description"] ?? ""),
+              String(ch["mode"] ?? "queue"),
+              Number(ch["auto_dispatch"] ?? 0),
+              Number(ch["created_at"] ?? Date.now()),
+            );
+          }
         }
       }
-    }
 
-    if (threadIds.size > 0) {
-      const ids = [...threadIds];
-      const placeholders = ids.map(() => "?").join(",");
-      const [thRes, msgRes] = await Promise.all([
-        this.xorTransport.sqlRead(
+      if (threadIds.size > 0) {
+        const ids = [...threadIds];
+        const placeholders = ids.map(() => "?").join(",");
+        const thRes = await this.xorTransport.sqlRead(
           this.config.xorProject,
           this.config.xorDb,
           `SELECT * FROM board_threads WHERE id IN (${placeholders})`,
           ids,
-        ),
-        this.xorTransport.sqlRead(
-          this.config.xorProject,
-          this.config.xorDb,
-          `SELECT * FROM board_messages WHERE thread_id IN (${placeholders}) ORDER BY created_at ASC`,
-          ids,
-        ),
-      ]);
-
-      if (thRes.ok) {
-        const upTh = this.db.prepare(
-          `INSERT INTO board_threads
-           (id, channel, title, kind, status, author, assignee, claimed_by, lease_until_ms, priority, labels_json, depends_on_json, external_ref, result_summary, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-           ON CONFLICT(id) DO UPDATE SET
-             channel=excluded.channel, title=excluded.title, kind=excluded.kind, status=excluded.status,
-             assignee=excluded.assignee, claimed_by=excluded.claimed_by, lease_until_ms=excluded.lease_until_ms,
-             priority=excluded.priority, labels_json=excluded.labels_json, depends_on_json=excluded.depends_on_json,
-             external_ref=excluded.external_ref, result_summary=excluded.result_summary, updated_at=excluded.updated_at
-           WHERE excluded.updated_at >= board_threads.updated_at`,
         );
-        for (const t of thRes.rows) {
-          upTh.run(
-            String(t["id"]),
-            String(t["channel"]),
-            String(t["title"]),
-            String(t["kind"] ?? "discussion"),
-            String(t["status"] ?? "open"),
-            String(t["author"] ?? "remote"),
-            String(t["assignee"] ?? ""),
-            String(t["claimed_by"] ?? ""),
-            t["lease_until_ms"] === null || t["lease_until_ms"] === undefined ? null : Number(t["lease_until_ms"]),
-            Number(t["priority"] ?? 50),
-            String(t["labels_json"] ?? "{}"),
-            String(t["depends_on_json"] ?? "[]"),
-            String(t["external_ref"] ?? ""),
-            String(t["result_summary"] ?? ""),
-            Number(t["created_at"] ?? Date.now()),
-            Number(t["updated_at"] ?? Date.now()),
-          );
-          merged++;
-        }
-      }
 
-      if (msgRes.ok) {
+        if (thRes.ok) {
+          const upTh = this.db.prepare(
+            `INSERT INTO board_threads
+             (id, channel, title, kind, status, author, assignee, claimed_by, lease_until_ms, priority, labels_json, depends_on_json, external_ref, result_summary, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(id) DO UPDATE SET
+               channel=excluded.channel, title=excluded.title, kind=excluded.kind, status=excluded.status,
+               assignee=excluded.assignee, claimed_by=excluded.claimed_by, lease_until_ms=excluded.lease_until_ms,
+               priority=excluded.priority, labels_json=excluded.labels_json, depends_on_json=excluded.depends_on_json,
+               external_ref=excluded.external_ref, result_summary=excluded.result_summary, updated_at=excluded.updated_at
+             WHERE excluded.updated_at >= board_threads.updated_at`,
+          );
+          for (const t of thRes.rows) {
+            upTh.run(
+              String(t["id"]),
+              String(t["channel"]),
+              String(t["title"]),
+              String(t["kind"] ?? "discussion"),
+              String(t["status"] ?? "open"),
+              String(t["author"] ?? "remote"),
+              String(t["assignee"] ?? ""),
+              String(t["claimed_by"] ?? ""),
+              t["lease_until_ms"] === null || t["lease_until_ms"] === undefined ? null : Number(t["lease_until_ms"]),
+              Number(t["priority"] ?? 50),
+              String(t["labels_json"] ?? "{}"),
+              String(t["depends_on_json"] ?? "[]"),
+              String(t["external_ref"] ?? ""),
+              String(t["result_summary"] ?? ""),
+              Number(t["created_at"] ?? Date.now()),
+              Number(t["updated_at"] ?? Date.now()),
+            );
+            totalMerged++;
+          }
+        }
+
+        // Fetch messages in small thread chunks (5 at a time) so XOR's 500-row sql_read cap never truncates messages!
         const hasMsg = this.db.prepare(`SELECT 1 FROM board_messages WHERE id = ? LIMIT 1`);
+        const findLocalDup = this.db.prepare(
+          `SELECT id FROM board_messages
+           WHERE thread_id = ? AND author = ? AND body = ? AND ABS(created_at - ?) <= 120000
+           LIMIT 1`,
+        );
         const upMsg = this.db.prepare(
           `INSERT OR IGNORE INTO board_messages (id, thread_id, author, body, data_json, no_sync, created_at)
            VALUES (?, ?, ?, ?, ?, ?, ?)`,
         );
-        for (const m of msgRes.rows) {
-          const remoteId = String(m["id"]);
-          const remoteThreadId = String(m["thread_id"]);
-          const remoteAuthor = String(m["author"] ?? "remote");
-          const remoteBody = String(m["body"] ?? "");
-          if (!hasMsg.get(remoteId) && this.pendingMsgReconcile.size > 0) {
-            let matchedLocalId: string | undefined;
-            for (const [localMsgId, pending] of this.pendingMsgReconcile.entries()) {
-              if (
-                this.resolveThreadId(pending.threadId) === remoteThreadId &&
-                pending.author === remoteAuthor &&
-                pending.body === remoteBody
-              ) {
-                matchedLocalId = localMsgId;
-                break;
+        for (let i = 0; i < ids.length; i += 5) {
+          const chunk = ids.slice(i, i + 5);
+          const chunkPh = chunk.map(() => "?").join(",");
+          const msgRes = await this.xorTransport.sqlRead(
+            this.config.xorProject,
+            this.config.xorDb,
+            `SELECT * FROM board_messages WHERE thread_id IN (${chunkPh}) ORDER BY created_at ASC`,
+            chunk,
+          );
+          if (!msgRes.ok) continue;
+          for (const m of msgRes.rows) {
+            const remoteId = String(m["id"]);
+            const remoteThreadId = String(m["thread_id"]);
+            const remoteAuthor = String(m["author"] ?? "remote");
+            const remoteBody = String(m["body"] ?? "");
+            const remoteCreatedAt = Number(m["created_at"] ?? Date.now());
+            if (hasMsg.get(remoteId)) continue;
+
+            if (this.pendingMsgReconcile.size > 0) {
+              let matchedLocalId: string | undefined;
+              for (const [localMsgId, pending] of this.pendingMsgReconcile.entries()) {
+                if (
+                  this.resolveThreadId(pending.threadId) === remoteThreadId &&
+                  pending.author === remoteAuthor &&
+                  pending.body === remoteBody
+                ) {
+                  matchedLocalId = localMsgId;
+                  break;
+                }
+              }
+              if (matchedLocalId) {
+                this.rekeyLocalMessage(matchedLocalId, remoteId);
+                continue;
               }
             }
-            if (matchedLocalId) {
-              this.rekeyLocalMessage(matchedLocalId, remoteId);
+
+            // Restart-safe content+timestamp dedupe for pre-rekey local msg_ rows (10-char hex)
+            const dup = findLocalDup.get(remoteThreadId, remoteAuthor, remoteBody, remoteCreatedAt) as
+              | { id?: string }
+              | undefined;
+            if (dup?.id && dup.id !== remoteId) {
+              this.rekeyLocalMessage(dup.id, remoteId);
               continue;
             }
+
+            upMsg.run(
+              remoteId,
+              remoteThreadId,
+              remoteAuthor,
+              remoteBody,
+              String(m["data_json"] ?? "{}"),
+              Number(m["no_sync"] ?? 0),
+              remoteCreatedAt,
+            );
           }
-          upMsg.run(
-            remoteId,
-            remoteThreadId,
-            remoteAuthor,
-            remoteBody,
-            String(m["data_json"] ?? "{}"),
-            Number(m["no_sync"] ?? 0),
-            Number(m["created_at"] ?? Date.now()),
-          );
         }
       }
-    }
 
-    // Record any remote events we haven't already stored locally
-    const checkEv = this.db.prepare(
-      `SELECT 1 FROM board_events WHERE type = ? AND thread_id = ? AND message_id = ? AND created_at = ? LIMIT 1`,
-    );
-    const insEv = this.db.prepare(
-      `INSERT INTO board_events (type, channel, thread_id, message_id, actor, payload_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-    );
-    const isInitialCatchup = this.xorLastCursor === 0;
-    const newLocalEvents: BoardEvent[] = [];
-    for (const r of evRes.rows) {
-      const remoteCursor = Number(r["cursor"] ?? 0);
-      if (this.ownXorCursors.delete(remoteCursor)) continue;
-      const type = String(r["type"]);
-      const channel = String(r["channel"]);
-      const threadId = String(r["thread_id"] ?? "");
-      const messageId = String(r["message_id"] ?? "");
-      const actor = String(r["actor"] ?? "remote");
-      const payloadJson = String(r["payload_json"] ?? "{}");
-      const createdAt = Number(r["created_at"] ?? Date.now());
-      if (!checkEv.get(type, threadId, messageId, createdAt)) {
-        const info = insEv.run(type, channel, threadId, messageId, actor, payloadJson, createdAt);
-        newLocalEvents.push({
-          cursor: Number(info.lastInsertRowid),
-          type,
-          channel,
-          threadId,
-          messageId,
-          actor,
-          payload: safeJsonParse(payloadJson, {}),
-          createdAt,
-        });
+      // Record any remote events we haven't already stored locally
+      const checkEv = this.db.prepare(
+        `SELECT 1 FROM board_events WHERE type = ? AND thread_id = ? AND message_id = ? AND created_at = ? LIMIT 1`,
+      );
+      const insEv = this.db.prepare(
+        `INSERT INTO board_events (type, channel, thread_id, message_id, actor, payload_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      );
+      for (const r of evRes.rows) {
+        const remoteCursor = Number(r["cursor"] ?? 0);
+        if (this.ownXorCursors.delete(remoteCursor)) continue;
+        const type = String(r["type"]);
+        const channel = String(r["channel"]);
+        const threadId = String(r["thread_id"] ?? "");
+        const messageId = String(r["message_id"] ?? "");
+        const actor = String(r["actor"] ?? "remote");
+        const payloadJson = String(r["payload_json"] ?? "{}");
+        const createdAt = Number(r["created_at"] ?? Date.now());
+        if (!checkEv.get(type, threadId, messageId, createdAt)) {
+          const info = insEv.run(type, channel, threadId, messageId, actor, payloadJson, createdAt);
+          allNewLocalEvents.push({
+            cursor: Number(info.lastInsertRowid),
+            type,
+            channel,
+            threadId,
+            messageId,
+            actor,
+            payload: safeJsonParse(payloadJson, {}),
+            createdAt,
+          });
+        }
       }
+
+      this.xorLastCursor = maxCursor;
+      this.setSyncMeta("xor_last_cursor", String(maxCursor));
+      if (evRes.rows.length < 200) break;
     }
 
-    this.xorLastCursor = maxCursor;
-    for (const tid of threadIds) {
+    for (const tid of allTouchedThreadIds) {
       this.reindexThreadFts(tid);
     }
-    if (merged > 0 || newLocalEvents.length > 0) {
+    if (totalMerged > 0 || allNewLocalEvents.length > 0) {
       this.xorLastActivityMs = Date.now();
-      if (isInitialCatchup || newLocalEvents.length === 0) {
+      if (isInitialCatchup || allNewLocalEvents.length === 0) {
         this.onChange?.();
       } else {
-        for (const ev of newLocalEvents) {
+        for (const ev of allNewLocalEvents) {
           this.onChange?.(ev);
         }
       }
     }
-    return { merged };
+    return { merged: totalMerged };
   }
 
   private appendEvent(
@@ -1307,6 +1614,7 @@ export class BoardEngine {
           this.rekeyLocalThread(id, remoteThreadId, msgId, remoteMsgId);
         }
       },
+      { localThreadId: id, localMsgId: msgId },
     );
     this.onChange?.(ev.event);
 
@@ -1400,6 +1708,7 @@ export class BoardEngine {
           this.rekeyLocalMessage(msgId, remoteMsgId);
         }
       },
+      { localThreadId: threadId, localMsgId: msgId },
     );
     this.onChange?.(ev.event);
 
@@ -1680,6 +1989,8 @@ export class BoardEngine {
         ...(summary ? { summary: summary.slice(0, 2000), body: summary } : {}),
       }),
       () => xorStmts,
+      undefined,
+      { localThreadId: threadId, localMsgId: msgId || undefined },
     );
     this.onChange?.(ev.event);
 
@@ -1733,6 +2044,8 @@ export class BoardEngine {
         note,
       }),
       () => xorStmts,
+      undefined,
+      { localThreadId: threadId, localMsgId: msgId },
     );
     if (assigneeChanged) {
       this.mirrorBoardOpToXor(
