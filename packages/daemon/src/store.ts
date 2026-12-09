@@ -6,6 +6,7 @@ import {
   stableMachineId,
   stateDir,
   type AgentItem,
+  type AgentStatus,
   type AttentionItem,
   type BoardEvent,
   type BotItem,
@@ -25,6 +26,7 @@ import {
 } from "@tui-bridge/sdk";
 import type { LoadedPlugin } from "./loader.ts";
 import { BoardEngine, type SettleAction } from "./board.ts";
+import { BoardProgressMirror, extractSessionRefs } from "./mirror.ts";
 
 const STATUS_RANK: Record<string, number> = {
   blocked: 0,
@@ -88,9 +90,11 @@ export class BridgeStore {
   readonly machineId: string;
   readonly hostname: string;
   readonly board?: BoardEngine;
+  readonly boardMirror?: BoardProgressMirror;
   private readonly pluginStates = new Map<string, PluginState>();
   private readonly remoteNodes = new Map<string, { snapshot: NodeSnapshot; online: boolean; lastSeenMs: number }>();
-  private readonly prevAgentStatuses = new Map<string, string>();
+  private readonly prevAgentStatuses = new Map<string, AgentStatus>();
+  private readonly prevAgentLastTurnAt = new Map<string, number>();
   private readonly events: BridgeEvent[] = [];
   private readonly watcherAttention: Array<AttentionItem & { expiresAt: number }> = [];
   private readonly listeners = new Set<(snap: BridgeSnapshot) => void>();
@@ -154,6 +158,7 @@ export class BridgeStore {
           }
         },
       });
+      this.boardMirror = new BoardProgressMirror(this.board, config.board?.mirror);
     }
   }
 
@@ -228,6 +233,7 @@ export class BridgeStore {
   }
 
   stop(): void {
+    this.boardMirror?.stop();
     this.board?.stop();
     for (const st of this.pluginStates.values()) {
       if (st.timer) {
@@ -357,6 +363,7 @@ export class BridgeStore {
   private trackAgentTransitions(agents: AgentItem[]): void {
     for (const a of agents) {
       const prev = this.prevAgentStatuses.get(a.id);
+      const prevTurnAt = this.prevAgentLastTurnAt.get(a.id);
       if (prev && prev !== a.status) {
         if (a.status === "blocked") {
           this.pushEvent(a.host, "critical", "agent.blocked", `${a.name} needs approval`, a.workspace);
@@ -364,7 +371,13 @@ export class BridgeStore {
           this.pushEvent(a.host, "high", "agent.review", `${a.name} is ready for review`, a.workspace);
         }
       }
+      if (this.boardMirror) {
+        this.boardMirror.observeAgent(a, prev, prevTurnAt);
+      }
       this.prevAgentStatuses.set(a.id, a.status);
+      if (typeof a.lastTurnAt === "number" && a.lastTurnAt > 0) {
+        this.prevAgentLastTurnAt.set(a.id, a.lastTurnAt);
+      }
     }
   }
 
@@ -774,6 +787,8 @@ export class BridgeStore {
             args["kind"] === "task" || args["kind"] === "proposal" || args["kind"] === "discussion"
               ? args["kind"]
               : "discussion";
+          const labels = rec("labels");
+          const externalRef = str("externalRef");
           const created = this.board.createThread({
             channel,
             title,
@@ -782,27 +797,56 @@ export class BridgeStore {
             author: actor,
             assignee: str("assignee"),
             priority: typeof args["priority"] === "number" ? args["priority"] : 50,
-            labels: rec("labels"),
+            labels,
             dependsOn: Array.isArray(args["dependsOn"]) ? args["dependsOn"].map(String) : undefined,
-            externalRef: str("externalRef"),
+            externalRef,
           });
+          // When XOR is active, briefly await outbox flush so callers immediately get the canonical `thr_...` ID.
+          if (this.board.isXorActive()) {
+            await Promise.race([
+              this.board.flushXor(),
+              new Promise<void>((resolve) => {
+                const t = setTimeout(resolve, 2500);
+                t.unref?.();
+              }),
+            ]);
+          }
+          const canonicalId = this.board.resolveThreadId(created.thread.id);
+          const aliasId = canonicalId !== created.thread.id ? created.thread.id : undefined;
+          const refreshed = aliasId ? this.board.getThread(canonicalId) : null;
+          const thread = refreshed?.thread ?? (aliasId ? { ...created.thread, id: canonicalId } : created.thread);
+          const message =
+            refreshed?.messages[0] ?? (aliasId ? { ...created.message, threadId: canonicalId } : created.message);
+          for (const sid of extractSessionRefs({ externalRef, labels, body })) {
+            this.board.setSessionLink(sid, thread.id, actor);
+          }
           return {
             ok: true,
-            message: `Posted ${created.thread.kind} ${created.thread.id} in #${created.thread.channel}`,
-            data: { thread: created.thread, message: created.message, cursor: created.event.cursor },
+            message: `Posted ${thread.kind} ${thread.id} in #${thread.channel}`,
+            data: {
+              thread,
+              message,
+              cursor: created.event.cursor,
+              ...(aliasId ? { aliasId } : {}),
+            },
           };
         }
         case "reply": {
+          const body = str("body");
           const res = this.board.reply(str("threadId"), {
             author: actor,
-            body: str("body"),
+            body,
             noSync: Boolean(args["noSync"]),
           });
           if (!res.ok) return { ok: false, message: res.error || "Reply failed" };
+          const canonicalId = res.message!.threadId;
+          for (const sid of extractSessionRefs({ body })) {
+            this.board.setSessionLink(sid, canonicalId, actor);
+          }
           return {
             ok: true,
-            message: `Replied to ${str("threadId")}`,
-            data: { message: res.message, cursor: res.event?.cursor },
+            message: `Replied to ${canonicalId}`,
+            data: { threadId: canonicalId, message: res.message, cursor: res.event?.cursor },
           };
         }
         case "claim": {
@@ -825,6 +869,12 @@ export class BridgeStore {
               data: { reason: res.reason, claimedBy: res.claimedBy },
             };
           }
+          for (const sid of extractSessionRefs({
+            externalRef: res.thread!.externalRef,
+            labels: res.thread!.labels,
+          })) {
+            this.board.setSessionLink(sid, res.thread!.id, actor);
+          }
           return {
             ok: true,
             message: `Claimed ${res.thread!.id} (${res.thread!.title})`,
@@ -838,7 +888,11 @@ export class BridgeStore {
             typeof args["leaseSec"] === "number" ? args["leaseSec"] : undefined,
           );
           return res.ok
-            ? { ok: true, message: `Lease renewed for ${str("threadId")}`, data: { leaseUntilMs: res.leaseUntilMs } }
+            ? {
+                ok: true,
+                message: `Lease renewed for ${res.threadId}`,
+                data: { threadId: res.threadId, leaseUntilMs: res.leaseUntilMs },
+              }
             : { ok: false, message: res.error || "Renew failed" };
         }
         case "complete":
@@ -853,7 +907,7 @@ export class BridgeStore {
             summary: str("summary") || str("reason") || str("body"),
           });
           return res.ok
-            ? { ok: true, message: `Task ${str("threadId")} → ${res.thread!.status}`, data: { thread: res.thread } }
+            ? { ok: true, message: `Task ${res.thread!.id} → ${res.thread!.status}`, data: { thread: res.thread } }
             : { ok: false, message: res.error || "Settle failed" };
         }
         case "approve": {
@@ -864,7 +918,7 @@ export class BridgeStore {
             priority: typeof args["priority"] === "number" ? args["priority"] : undefined,
           });
           return res.ok
-            ? { ok: true, message: `Approved proposal ${str("threadId")} → ready task`, data: { thread: res.thread } }
+            ? { ok: true, message: `Approved proposal ${res.thread!.id} → ready task`, data: { thread: res.thread } }
             : { ok: false, message: res.error || "Approve failed" };
         }
         case "labels": {
@@ -875,11 +929,15 @@ export class BridgeStore {
             actor,
           });
           return res.ok
-            ? { ok: true, message: `Updated labels on ${str("threadId")}`, data: { labels: res.labels } }
+            ? {
+                ok: true,
+                message: `Updated labels on ${res.threadId}`,
+                data: { threadId: res.threadId, labels: res.labels },
+              }
             : {
                 ok: false,
                 message: res.error || "Labels update failed",
-                data: { reason: res.reason, labels: res.labels },
+                data: { reason: res.reason, threadId: res.threadId, labels: res.labels },
               };
         }
         case "schedule": {

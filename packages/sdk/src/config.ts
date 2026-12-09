@@ -7,6 +7,7 @@ import type {
   BoardBackendKind,
   BoardChannelConfig,
   BoardChannelMode,
+  BoardMirrorConfig,
   BoardWatcherConfig,
   BridgeConfig,
   CustomThemeConfig,
@@ -415,6 +416,19 @@ export function loadConfig(explicitPath?: string): BridgeConfig {
     });
   }
 
+  const mirrorSection = asRecord(boardSection["mirror"]);
+  const boardMirror: BoardMirrorConfig = {
+    enabled: mirrorSection["enabled"] !== false,
+    minIntervalSec: Math.max(
+      0,
+      asNumber(mirrorSection["min_interval_sec"] ?? mirrorSection["minIntervalSec"], 600),
+    ),
+    maxChars: Math.max(
+      80,
+      Math.min(4000, asNumber(mirrorSection["max_chars"] ?? mirrorSection["maxChars"], 600)),
+    ),
+  };
+
   return {
     machineName,
     role,
@@ -481,6 +495,7 @@ export function loadConfig(explicitPath?: string): BridgeConfig {
       ).trim(),
       channels: boardChannels.length > 0 ? boardChannels : undefined,
       watchers: boardWatchers.length > 0 ? boardWatchers : undefined,
+      mirror: boardMirror,
     },
   };
 }

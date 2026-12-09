@@ -16,3 +16,12 @@ export {
   type ClaimTaskResult,
   type SettleAction,
 } from "./board.ts";
+export {
+  BoardProgressMirror,
+  redactSecrets,
+  isTrivialTurnSummary,
+  formatMirroredSummary,
+  extractSessionRefs,
+  normalizeWorkspaceSlug,
+  type MirrorObserveResult,
+} from "./mirror.ts";

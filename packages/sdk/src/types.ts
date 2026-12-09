@@ -55,6 +55,10 @@ export interface AgentItem {
   statusLabel: string;
   activity: string;
   latest: string;
+  /** Final non-streaming assistant summary from the most recent completed turn, when available. */
+  lastTurnSummary?: string;
+  /** Timestamp (ms) of `lastTurnSummary`, when available. */
+  lastTurnAt?: number;
   sinceMs: number;
   focused?: boolean;
   isRecent?: boolean;
@@ -603,6 +607,15 @@ export interface BoardInboxResult {
   ready: BoardInboxItem[];
 }
 
+export interface BoardMirrorConfig {
+  /** Automatically mirror completed agent turns onto linked active Board threads (default true). */
+  enabled: boolean;
+  /** Minimum interval in seconds between auto-mirrored updates per Board thread (default 600). */
+  minIntervalSec: number;
+  /** Maximum character length of each auto-mirrored update body (default 600). */
+  maxChars: number;
+}
+
 export interface BoardConfig {
   enabled: boolean;
   backend: BoardBackendKind;
@@ -616,6 +629,7 @@ export interface BoardConfig {
   humanActor: string;
   channels?: BoardChannelConfig[];
   watchers?: BoardWatcherConfig[];
+  mirror?: BoardMirrorConfig;
 }
 
 export type TabLayoutMode = "auto" | "columns" | "grid" | "rows";

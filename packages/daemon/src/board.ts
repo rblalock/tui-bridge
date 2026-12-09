@@ -586,12 +586,13 @@ export class BoardEngine {
         .map(([k, v]) => `${k}=${v} ${k} ${v}`)
         .join(" ");
       const actorsText = [th["author"], th["assignee"], th["claimed_by"]].filter(Boolean).join(" ");
+      const aliasesText = this.getAliasesForThread(threadId).join(" ");
       this.db
         .prepare(`INSERT INTO board_fts (thread_id, title, summary, labels, body) VALUES (?, ?, ?, ?, ?)`)
         .run(
           threadId,
           String(th["title"] ?? ""),
-          `${String(th["result_summary"] ?? "")} ${actorsText}`.trim(),
+          `${String(th["result_summary"] ?? "")} ${actorsText} ${aliasesText}`.trim(),
           labelsText,
           String(msgRow?.bodies ?? ""),
         );
@@ -743,14 +744,64 @@ export class BoardEngine {
     return true;
   }
 
-  private resolveThreadId(id: string): string {
-    let cur = id;
+  isXorActive(): boolean {
+    return this.backendActive === "xor" && Boolean(this.xorTransport) && !this.stopped;
+  }
+
+  resolveThreadId(id: string): string {
+    let cur = id.trim();
     for (let i = 0; i < 4; i++) {
       const next = this.idAliases.get(cur);
       if (!next || next === cur) break;
       cur = next;
     }
     return cur;
+  }
+
+  getAliasesForThread(canonicalId: string): string[] {
+    const target = this.resolveThreadId(canonicalId);
+    const out: string[] = [];
+    for (const [alias] of this.idAliases.entries()) {
+      if (alias !== target && this.resolveThreadId(alias) === target) {
+        out.push(alias);
+      }
+    }
+    return out;
+  }
+
+  registerIdAlias(localId: string, remoteId: string): void {
+    this.rememberIdAlias(localId, remoteId);
+    this.reindexThreadFts(this.resolveThreadId(remoteId), localId);
+  }
+
+  getSessionLink(sessionId: string): { boardThreadId: string; actor: string; updatedAt: number } | null {
+    if (this.stopped || !sessionId.trim()) return null;
+    try {
+      const row = this.db
+        .prepare(`SELECT value FROM board_sync_meta WHERE key = ?`)
+        .get(`session_link:${sessionId.trim()}`) as { value?: string } | undefined;
+      if (!row?.value) return null;
+      const parsed = safeJsonParse<{ boardThreadId?: string; actor?: string; updatedAt?: number }>(row.value, {});
+      if (!parsed.boardThreadId || !parsed.actor) return null;
+      return {
+        boardThreadId: this.resolveThreadId(parsed.boardThreadId),
+        actor: parsed.actor,
+        updatedAt: Number(parsed.updatedAt ?? 0),
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  setSessionLink(sessionId: string, boardThreadId: string, actor: string): void {
+    const cleanSession = sessionId.trim();
+    const cleanActor = actor.trim();
+    if (!cleanSession || !boardThreadId.trim() || !cleanActor) return;
+    const canonical = this.resolveThreadId(boardThreadId);
+    this.setSyncMeta(
+      `session_link:${cleanSession}`,
+      JSON.stringify({ boardThreadId: canonical, actor: cleanActor, updatedAt: Date.now() }),
+    );
   }
 
   private rememberIdAlias(localId: string, remoteId: string): void {
@@ -1864,7 +1915,7 @@ export class BoardEngine {
     return { ok: true, reason: "claimed", thread: this.rowToThread(updated) };
   }
 
-  renewLease(rawThreadId: string, actor: string, leaseSec?: number): { ok: boolean; error?: string; leaseUntilMs?: number } {
+  renewLease(rawThreadId: string, actor: string, leaseSec?: number): { ok: boolean; error?: string; threadId?: string; leaseUntilMs?: number } {
     const threadId = this.resolveThreadId(rawThreadId);
     const now = Date.now();
     const row = this.db.prepare(`SELECT * FROM board_threads WHERE id = ?`).get(threadId) as
@@ -1899,7 +1950,7 @@ export class BoardEngine {
       },
     );
     this.onChange?.(ev.event);
-    return { ok: true, leaseUntilMs: leaseUntil };
+    return { ok: true, threadId, leaseUntilMs: leaseUntil };
   }
 
   private unblockDependents(completedThreadId: string, now: number, xorStmts: Array<{ sql: string; params: unknown[] }>): void {
@@ -2067,7 +2118,7 @@ export class BoardEngine {
   updateLabels(
     rawThreadId: string,
     input: { set?: Record<string, string>; unset?: string[]; ifMatch?: Record<string, string>; actor: string },
-  ): { ok: boolean; reason?: "not_found" | "label_mismatch"; error?: string; labels?: Record<string, string> } {
+  ): { ok: boolean; reason?: "not_found" | "label_mismatch"; error?: string; threadId?: string; labels?: Record<string, string> } {
     const threadId = this.resolveThreadId(rawThreadId);
     const row = this.db.prepare(`SELECT channel, labels_json FROM board_threads WHERE id = ?`).get(threadId) as
       | Record<string, unknown>
@@ -2080,6 +2131,7 @@ export class BoardEngine {
         ok: false,
         reason: "label_mismatch",
         error: `Label precondition failed on ${threadId}`,
+        threadId,
         labels,
       };
     }
@@ -2111,7 +2163,7 @@ export class BoardEngine {
       () => [{ sql: updSql, params: [labelsJson, now, this.resolveThreadId(threadId)] }, ev.sqlStmt],
     );
     this.onChange?.(ev.event);
-    return { ok: true, labels };
+    return { ok: true, threadId, labels };
   }
 
   /**
@@ -2195,7 +2247,8 @@ export class BoardEngine {
 
     for (const r of evRows) {
       if (mentions.length >= limit) break;
-      const tid = String(r["thread_id"] ?? "");
+      const rawTid = String(r["thread_id"] ?? "");
+      const tid = rawTid ? this.resolveThreadId(rawTid) : "";
       const body = String(r["body"] ?? "");
       const author = String(r["actor"] ?? "");
       if (!tid || mentionSeen.has(tid) || author.toLowerCase() === actorLower) continue;
@@ -2481,16 +2534,38 @@ export class BoardEngine {
       const rawQ = opts.q.trim();
       const escapedLike = `%${rawQ.replace(/[\\%_]/g, "\\$&")}%`;
       const ftsExpr = this.ftsAvailable ? buildFtsMatchExpr(rawQ) : "";
+
+      // Resolve legacy `th_...` aliases (exact, token, or prefix match) to canonical thread IDs
+      const aliasTargets = new Set<string>();
+      const directResolved = this.resolveThreadId(rawQ);
+      if (directResolved !== rawQ) aliasTargets.add(directResolved);
+      const qLower = rawQ.toLowerCase();
+      const tokens = rawQ.split(/\s+/).filter(Boolean);
+      for (const tok of tokens) {
+        const res = this.resolveThreadId(tok);
+        if (res !== tok) aliasTargets.add(res);
+      }
+      if (qLower.startsWith("th_") || qLower.startsWith("thr_")) {
+        for (const [alias] of this.idAliases.entries()) {
+          if (alias.toLowerCase().includes(qLower)) {
+            aliasTargets.add(this.resolveThreadId(alias));
+          }
+        }
+      }
+      const aliasIds = [...aliasTargets];
+      const aliasClause =
+        aliasIds.length > 0 ? ` OR id IN (${aliasIds.map(() => "?").join(",")})` : "";
+
       if (ftsExpr) {
         where.push(
-          "(id LIKE ? ESCAPE '\\' OR id IN (SELECT thread_id FROM board_fts WHERE board_fts MATCH ?))",
+          `(id LIKE ? ESCAPE '\\' OR id IN (SELECT thread_id FROM board_fts WHERE board_fts MATCH ?)${aliasClause})`,
         );
-        params.push(escapedLike, ftsExpr);
+        params.push(escapedLike, ftsExpr, ...aliasIds);
       } else {
         where.push(
-          "(id LIKE ? ESCAPE '\\' OR title LIKE ? ESCAPE '\\' OR result_summary LIKE ? ESCAPE '\\' OR labels_json LIKE ? ESCAPE '\\' OR author LIKE ? ESCAPE '\\' OR EXISTS (SELECT 1 FROM board_messages m WHERE m.thread_id = board_threads.id AND m.body LIKE ? ESCAPE '\\'))",
+          `(id LIKE ? ESCAPE '\\' OR title LIKE ? ESCAPE '\\' OR result_summary LIKE ? ESCAPE '\\' OR labels_json LIKE ? ESCAPE '\\' OR author LIKE ? ESCAPE '\\' OR EXISTS (SELECT 1 FROM board_messages m WHERE m.thread_id = board_threads.id AND m.body LIKE ? ESCAPE '\\')${aliasClause})`,
         );
-        params.push(escapedLike, escapedLike, escapedLike, escapedLike, escapedLike, escapedLike);
+        params.push(escapedLike, escapedLike, escapedLike, escapedLike, escapedLike, escapedLike, ...aliasIds);
       }
     }
 
@@ -2578,16 +2653,19 @@ export class BoardEngine {
         .prepare(`SELECT * FROM board_events WHERE cursor > ? ORDER BY cursor ASC LIMIT ?`)
         .all(since, limit) as Record<string, unknown>[];
     }
-    return rows.map((r) => ({
-      cursor: Number(r["cursor"]),
-      type: String(r["type"]),
-      channel: String(r["channel"]),
-      threadId: String(r["thread_id"] ?? ""),
-      messageId: String(r["message_id"] ?? ""),
-      actor: String(r["actor"]),
-      payload: safeJsonParse<Record<string, unknown>>(r["payload_json"], {}),
-      createdAt: Number(r["created_at"]),
-    }));
+    return rows.map((r) => {
+      const rawTid = String(r["thread_id"] ?? "");
+      return {
+        cursor: Number(r["cursor"]),
+        type: String(r["type"]),
+        channel: String(r["channel"]),
+        threadId: rawTid ? this.resolveThreadId(rawTid) : "",
+        messageId: String(r["message_id"] ?? ""),
+        actor: String(r["actor"]),
+        payload: safeJsonParse<Record<string, unknown>>(r["payload_json"], {}),
+        createdAt: Number(r["created_at"]),
+      };
+    });
   }
 
   getLatestCursor(): number {

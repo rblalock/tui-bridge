@@ -298,8 +298,12 @@ describe("@tui-bridge/daemon", () => {
         }),
       });
       assert.equal(initResp.status, 200);
-      const initJson = (await initResp.json()) as { result?: { serverInfo?: { name?: string } } };
+      const initJson = (await initResp.json()) as {
+        result?: { serverInfo?: { name?: string }; instructions?: string };
+      };
       assert.equal(initJson.result?.serverInfo?.name, "tui-bridge");
+      assert.match(initJson.result?.instructions ?? "", /board_task_claim/);
+      assert.match(initJson.result?.instructions ?? "", /canonical thread ID/i);
 
       const callResp = await fetch(`http://127.0.0.1:${port}/mcp`, {
         method: "POST",

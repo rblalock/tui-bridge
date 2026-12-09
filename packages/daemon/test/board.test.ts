@@ -2,13 +2,19 @@ import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { describe, it } from "node:test";
 import { DatabaseSync } from "node:sqlite";
-import type { BridgeConfig } from "@tui-bridge/sdk";
+import type { AgentItem, BridgeConfig } from "@tui-bridge/sdk";
 import {
   BoardEngine,
+  BoardProgressMirror,
   BridgeMcpServer,
   BridgeStore,
+  extractSessionRefs,
+  formatMirroredSummary,
+  isTrivialTurnSummary,
   matchesChannelPatterns,
   matchesLabelFilter,
+  normalizeWorkspaceSlug,
+  redactSecrets,
   signStandardWebhook,
   type XorSqlTransport,
 } from "../src/index.ts";
@@ -1447,6 +1453,483 @@ describe("@tui-bridge/daemon Coordination Board", () => {
       assert.equal(fleetJson.boardThreads[0]?.id, t1.id);
     } finally {
       mcp.stop();
+      store.stop();
+    }
+  });
+
+  it("returns canonical thr_ IDs from board_post and resolves legacy th_ aliases across all Board tools & search", async () => {
+    const xor = makeInMemoryXorTransport();
+    let remoteSeq = 1;
+    // Simulate XOR board_op returning canonical `thr_...` IDs when local created `th_...`
+    const transport: XorSqlTransport = {
+      ...xor.transport,
+      async boardOp(_project, _db, op, params) {
+        if (op === "board_post") {
+          const remoteId = `thr_canonical_${String(remoteSeq++).padStart(4, "0")}`;
+          const remoteMsgId = `msg_canonical_${remoteSeq}`;
+          return {
+            ok: true,
+            fields: { thread_id: remoteId, message_id: remoteMsgId, cursor: remoteSeq },
+            data: { thread: { id: remoteId }, message: { id: remoteMsgId } },
+          };
+        }
+        return { ok: true, fields: { thread_id: String(params["thread_id"] ?? "") } };
+      },
+    };
+
+    const cfg: BridgeConfig = {
+      machineName: "dev-box",
+      role: "standalone",
+      port: 0,
+      bindHost: "127.0.0.1",
+      socketPath: "/tmp/tui-bridge-test-canonical-ids.sock",
+      hubUrl: "",
+      authToken: "",
+      mcp: { enabled: true, allowActions: ["*"] },
+      plugins: { disabled: [], userDirs: [], config: {} },
+      ui: { tabs: [], placement: {}, themes: {} },
+      board: {
+        enabled: true,
+        backend: "xor",
+        dbPath: ":memory:",
+        xorProject: "board",
+        xorDb: "default",
+        syncIntervalMs: 60_000,
+        defaultLeaseSec: 900,
+        humanActor: "alice",
+      },
+    };
+
+    const store = new BridgeStore(cfg, []);
+    // Inject custom XOR transport directly onto the board engine for deterministic rekey test
+    (store.board as unknown as { xorTransport: XorSqlTransport }).xorTransport = transport;
+    await store.start();
+    const mcp = new BridgeMcpServer(store);
+    try {
+      // 1. board_post waits for XOR rekey and returns canonical `thr_...` ID + `aliasId`
+      const postRes = await mcp.callTool("board_post", {
+        channel: "tasks",
+        kind: "task",
+        title: "Verify canonical ID round-trip",
+        body: "Created on Hub and synced to XOR.",
+        actor: "t3-spb-app",
+      });
+      assert.equal(postRes.ok, true);
+      const postData = postRes.data as {
+        thread: { id: string };
+        message: { threadId: string };
+        aliasId?: string;
+      };
+      assert.equal(postData.thread.id, "thr_canonical_0001");
+      assert.equal(postData.message.threadId, "thr_canonical_0001");
+      assert.ok(postData.aliasId && postData.aliasId.startsWith("th_"), "should expose original th_ aliasId");
+      const legacyId = postData.aliasId!;
+
+      // 2. board_read by legacy `th_` threadId AND by `q: "th_..."` both resolve to canonical `thr_...`
+      const readByAlias = await mcp.callTool("board_read", { threadId: legacyId });
+      assert.equal(readByAlias.ok, true);
+      assert.equal((readByAlias.data as { thread: { id: string } }).thread.id, "thr_canonical_0001");
+
+      const searchByAlias = await mcp.callTool("board_read", { q: legacyId });
+      assert.equal(searchByAlias.ok, true);
+      const searchData = searchByAlias.data as { total: number; threads: Array<{ id: string }> };
+      assert.equal(searchData.total, 1);
+      assert.equal(searchData.threads[0]?.id, "thr_canonical_0001");
+
+      const searchByPrefix = await mcp.callTool("board_read", { q: legacyId.slice(0, 8) });
+      assert.equal(searchByPrefix.ok, true);
+      assert.equal((searchByPrefix.data as { threads: Array<{ id: string }> }).threads[0]?.id, "thr_canonical_0001");
+
+      // 3. reply, claim, renew, labels, schedule, settle all accept legacy `th_` and return canonical `thr_...`
+      const replyRes = await mcp.callTool("board_reply", {
+        threadId: legacyId,
+        actor: "t3-spb-app",
+        body: "Replying via legacy alias",
+      });
+      assert.equal(replyRes.ok, true);
+      assert.equal((replyRes.data as { threadId: string; message: { threadId: string } }).threadId, "thr_canonical_0001");
+      assert.equal((replyRes.data as { message: { threadId: string } }).message.threadId, "thr_canonical_0001");
+
+      const claimRes = await mcp.callTool("board_task_claim", { threadId: legacyId, actor: "t3-spb-app" });
+      assert.equal(claimRes.ok, true);
+      assert.equal((claimRes.data as { thread: { id: string } }).thread.id, "thr_canonical_0001");
+
+      const renewRes = await mcp.callTool("board_task_renew", { threadId: legacyId, actor: "t3-spb-app" });
+      assert.equal(renewRes.ok, true);
+      assert.equal((renewRes.data as { threadId: string }).threadId, "thr_canonical_0001");
+
+      const labelRes = await mcp.callTool("board_labels", {
+        threadId: legacyId,
+        actor: "t3-spb-app",
+        set: { state: "in_progress" },
+      });
+      assert.equal(labelRes.ok, true);
+      assert.equal((labelRes.data as { threadId: string }).threadId, "thr_canonical_0001");
+
+      const schRes = await mcp.callTool("board_schedule", {
+        threadId: legacyId,
+        actor: "t3-spb-app",
+        prompt: "Check CI",
+        inSec: 120,
+      });
+      assert.equal(schRes.ok, true);
+      assert.equal((schRes.data as { schedule: { threadId: string } }).schedule.threadId, "thr_canonical_0001");
+
+      const settleRes = await mcp.callTool("board_task_settle", {
+        threadId: legacyId,
+        action: "complete",
+        actor: "t3-spb-app",
+        summary: "Merged and verified.",
+      });
+      assert.equal(settleRes.ok, true);
+      assert.equal((settleRes.data as { thread: { id: string; status: string } }).thread.id, "thr_canonical_0001");
+      assert.equal((settleRes.data as { thread: { status: string } }).thread.status, "completed");
+
+      // 4. approve_proposal also resolves legacy `th_` and returns canonical `thr_...`
+      const propPost = await mcp.callTool("board_post", {
+        channel: "lounge",
+        kind: "proposal",
+        title: "Proposal to approve via legacy alias",
+        actor: "t3-spb-app",
+      });
+      const propData = propPost.data as { thread: { id: string }; aliasId?: string };
+      assert.equal(propData.thread.id, "thr_canonical_0002");
+      const approveRes = await mcp.callTool("board_approve_proposal", {
+        threadId: propData.aliasId!,
+        actor: "alice",
+      });
+      assert.equal(approveRes.ok, true);
+      assert.equal((approveRes.data as { thread: { id: string } }).thread.id, "thr_canonical_0002");
+    } finally {
+      mcp.stop();
+      store.stop();
+    }
+  });
+
+  it("delivers bridge-level Board participation rules in MCP initialize instructions and tool descriptions", async () => {
+    const cfg: BridgeConfig = {
+      machineName: "dev-box",
+      role: "standalone",
+      port: 0,
+      bindHost: "127.0.0.1",
+      socketPath: "/tmp/tui-bridge-test-mcp-rules.sock",
+      hubUrl: "",
+      authToken: "",
+      mcp: { enabled: true, allowActions: ["*"] },
+      plugins: { disabled: [], userDirs: [], config: {} },
+      ui: { tabs: [], placement: {}, themes: {} },
+      board: {
+        enabled: true,
+        backend: "sqlite",
+        dbPath: ":memory:",
+        xorProject: "board",
+        xorDb: "default",
+        syncIntervalMs: 60_000,
+        defaultLeaseSec: 900,
+        humanActor: "alice",
+      },
+    };
+    const store = new BridgeStore(cfg, []);
+    await store.start();
+    const mcp = new BridgeMcpServer(store);
+    try {
+      const init = (await mcp.handleJsonRpc({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "initialize",
+        params: { protocolVersion: "2025-11-25" },
+      })) as { result?: { instructions?: string } };
+      const instr = init?.result?.instructions ?? "";
+      assert.match(instr, /board_task_claim/i);
+      assert.match(instr, /board_reply/i);
+      assert.match(instr, /board_task_settle/i);
+      assert.match(instr, /canonical thread ID/i);
+      assert.match(instr, /actor/i);
+
+      const toolsResp = (await mcp.handleJsonRpc({
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/list",
+      })) as { result?: { tools?: Array<{ name: string; description: string }> } };
+      const byName = new Map((toolsResp.result?.tools ?? []).map((t) => [t.name, t.description]));
+      assert.match(byName.get("board_post") ?? "", /canonical/i);
+      assert.match(byName.get("board_post") ?? "", /actor/i);
+      assert.match(byName.get("board_reply") ?? "", /milestone/i);
+      assert.match(byName.get("board_task_claim") ?? "", /board_task_settle/i);
+    } finally {
+      mcp.stop();
+      store.stop();
+    }
+  });
+
+  it("redacts secrets, filters trivial summaries, and mirrors T3 turn-end updates with coalescing", async () => {
+    // Pure helper unit assertions
+    const leaky =
+      "Merged PR #42! Used ghp_1234567890abcdef1234567890, sk-proj-abcdef1234567890abcd, whsec_dGVzdHNlY3JldGtleTEyMw==, Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTYifQ.sig1234567890, api_key=supersecretvalue123";
+    const safe = redactSecrets(leaky);
+    assert.ok(!safe.includes("ghp_1234567890"), "GitHub token must be redacted");
+    assert.ok(!safe.includes("sk-proj-abcdef"), "OpenAI key must be redacted");
+    assert.ok(!safe.includes("whsec_dGVzdHNlY3Jld"), "Webhook secret must be redacted");
+    assert.ok(!safe.includes("eyJhbGciOiJIUzI1NiJ9"), "JWT must be redacted");
+    assert.ok(!safe.includes("supersecretvalue123"), "Inline api_key must be redacted");
+    assert.ok(safe.includes("Merged PR #42!"), "Non-secret content must remain readable");
+
+    assert.equal(isTrivialTurnSummary(""), true);
+    assert.equal(isTrivialTurnSummary("Done."), true);
+    assert.equal(isTrivialTurnSummary("Waiting for your response (claude-opus-4-6)"), true);
+    assert.equal(isTrivialTurnSummary("Completed phase 1 migration and verified all 42 unit tests pass."), false);
+
+    assert.equal(normalizeWorkspaceSlug("SPB App"), "spb-app");
+    assert.deepEqual(
+      extractSessionRefs({ externalRef: "t3code://app/env-1/abc-123-def" }),
+      ["abc-123-def"],
+    );
+    const trimmed = formatMirroredSummary("x".repeat(800), 120);
+    assert.ok(trimmed.startsWith("[auto] "));
+    assert.ok(trimmed.length <= 120);
+
+    // End-to-end mirror simulation with controllable clock
+    let fakeNow = 1_700_000_000_000;
+    const board = new BoardEngine({
+      config: { dbPath: ":memory:", backend: "sqlite", humanActor: "alice" },
+    });
+    await board.start();
+    const mirror = new BoardProgressMirror(
+      board,
+      { enabled: true, minIntervalSec: 600, maxChars: 240 },
+      () => fakeNow,
+    );
+    try {
+      // Thread 1: linked via workspace-slug convention (`t3-spb-app` <-> workspace `spb-app`)
+      const spbThread = board.createThread({
+        channel: "general",
+        kind: "discussion",
+        title: "SPB v2 rewrite progress",
+        body: "Kickoff",
+        author: "t3-spb-app",
+      }).thread;
+
+      // Thread 2: linked explicitly via session link
+      const explicitThread = board.createThread({
+        channel: "tasks",
+        kind: "task",
+        title: "Build search index",
+        body: "Task spec",
+        author: "alice",
+      }).thread;
+      board.claimTask({ threadId: explicitThread.id, actor: "codex-search" });
+      board.setSessionLink("sess-explicit-99", explicitThread.id, "codex-search");
+
+      const makeT3Agent = (overrides: Partial<AgentItem>): AgentItem => ({
+        id: "t3:dev-box:sess-spb-1",
+        name: "SPB v2 Rewrite",
+        kind: "t3",
+        kindLabel: "T3 · claude",
+        workspace: "spb-app",
+        host: "dev-box",
+        status: "review",
+        statusLabel: "REVIEW READY",
+        activity: "Waiting for your response",
+        latest: "Waiting for your response (claude)",
+        sinceMs: fakeNow,
+        jump: { kind: "t3code", sessionId: "sess-spb-1", workspace: "spb-app" },
+        ...overrides,
+      });
+
+      // 1. Trivial summary on working -> review is skipped
+      const rTrivial = mirror.observeAgent(
+        makeT3Agent({ lastTurnSummary: "Waiting for your response (claude)", lastTurnAt: fakeNow }),
+        "working",
+      );
+      assert.equal(rTrivial.posted, false);
+      assert.equal(rTrivial.skippedReason, "trivial_summary");
+
+      // 2. Real turn completion with embedded secret posts redacted `[auto]` reply under `t3-spb-app`
+      const r1 = mirror.observeAgent(
+        makeT3Agent({
+          lastTurnSummary:
+            "Finished Electron IPC bridge and verified 88 tests pass. Debug token ghp_9876543210fedcba9876543210 should not leak.",
+          lastTurnAt: fakeNow + 1000,
+        }),
+        "working",
+      );
+      assert.equal(r1.posted, true);
+      assert.equal(r1.threadId, spbThread.id);
+      assert.equal(r1.actor, "t3-spb-app");
+
+      const after1 = board.getThread(spbThread.id)!;
+      assert.equal(after1.messages.length, 2);
+      const autoMsg1 = after1.messages[1]!;
+      assert.equal(autoMsg1.author, "t3-spb-app");
+      assert.ok(autoMsg1.body.startsWith("[auto] Finished Electron IPC bridge"));
+      assert.ok(!autoMsg1.body.includes("ghp_9876543210"), "Secret must be redacted in posted board message");
+      assert.equal(autoMsg1.data?.["autoMirror"], true);
+
+      // 3. Second & third turns within 600s rate-limit window coalesce into a single pending flush (latest wins)
+      fakeNow += 60_000;
+      const r2 = mirror.observeAgent(
+        makeT3Agent({
+          lastTurnSummary: "Phase 2 in progress: wired SQLite migrations and schema checks.",
+          lastTurnAt: fakeNow,
+        }),
+        "working",
+      );
+      assert.equal(r2.posted, false);
+      assert.equal(r2.coalesced, true);
+
+      fakeNow += 60_000;
+      const r3 = mirror.observeAgent(
+        makeT3Agent({
+          lastTurnSummary: "Phase 2 complete: all migrations + Capacitor build green on iOS.",
+          lastTurnAt: fakeNow,
+        }),
+        "working",
+      );
+      assert.equal(r3.posted, false);
+      assert.equal(r3.coalesced, true);
+      assert.equal(board.getThread(spbThread.id)!.messages.length, 2, "Should not flood within minIntervalSec");
+
+      // Flush pending coalesced update -> only the LATEST turn summary is posted
+      fakeNow += 500_000;
+      assert.equal(mirror.flushPending(spbThread.id), true);
+      const afterFlush = board.getThread(spbThread.id)!;
+      assert.equal(afterFlush.messages.length, 3);
+      assert.match(afterFlush.messages[2]!.body, /Phase 2 complete: all migrations/);
+
+      // 4. Explicit session link overrides workspace name and posts under linked actor
+      const rExplicit = mirror.observeAgent(
+        makeT3Agent({
+          id: "t3:laptop:sess-explicit-99",
+          workspace: "unrelated-folder-name",
+          jump: { kind: "t3code", sessionId: "sess-explicit-99" },
+          lastTurnSummary: "Indexed 15,000 threads in FTS5 with p99 latency under 4ms.",
+          lastTurnAt: fakeNow,
+        }),
+        "working",
+      );
+      assert.equal(rExplicit.posted, true);
+      assert.equal(rExplicit.threadId, explicitThread.id);
+      assert.equal(rExplicit.actor, "codex-search");
+    } finally {
+      mirror.stop();
+      board.stop();
+    }
+  });
+
+  it("triggers automatic progress mirroring via BridgeStore when a spoke T3 agent finishes a turn", async () => {
+    const cfg: BridgeConfig = {
+      machineName: "hub-box",
+      role: "hub",
+      port: 0,
+      bindHost: "127.0.0.1",
+      socketPath: "/tmp/tui-bridge-test-store-mirror.sock",
+      hubUrl: "",
+      authToken: "",
+      mcp: { enabled: true, allowActions: ["*"] },
+      plugins: { disabled: [], userDirs: [], config: {} },
+      ui: { tabs: [], placement: {}, themes: {} },
+      board: {
+        enabled: true,
+        backend: "sqlite",
+        dbPath: ":memory:",
+        xorProject: "board",
+        xorDb: "default",
+        syncIntervalMs: 60_000,
+        defaultLeaseSec: 900,
+        humanActor: "alice",
+        mirror: { enabled: true, minIntervalSec: 600, maxChars: 400 },
+      },
+    };
+    const store = new BridgeStore(cfg, []);
+    await store.start();
+    try {
+      const postRes = await store.runAction("board", "post", {
+        channel: "tasks",
+        kind: "task",
+        title: "Ship mobile offline cache",
+        body: "Working from T3 session",
+        actor: "t3-mobile-app",
+        externalRef: "t3code://app/env-laptop/tid-mobile-77",
+      });
+      assert.equal(postRes.ok, true);
+      const threadId = (postRes.data as { thread: { id: string } }).thread.id;
+
+      const baseSnap = {
+        machine: {
+          id: "spoke-1",
+          hostname: "laptop-spoke",
+          role: "spoke" as const,
+          os: "darwin",
+          arch: "arm64",
+          online: true,
+          lastSeenMs: Date.now(),
+          agentCount: 1,
+          attentionCount: 0,
+        },
+        generatedAt: Date.now(),
+        recentAgents: [],
+        bots: [],
+        workLanes: [],
+        usage: null,
+        hostSections: [],
+        customWidgets: [],
+        attention: [],
+        plugins: [],
+      };
+
+      // Snapshot 1: agent is working
+      store.upsertRemoteNode({
+        ...baseSnap,
+        agents: [
+          {
+            id: "t3:laptop-spoke:tid-mobile-77",
+            name: "Mobile offline cache",
+            kind: "t3",
+            kindLabel: "T3 · claude",
+            workspace: "mobile-app",
+            host: "laptop-spoke",
+            status: "working",
+            statusLabel: "WORKING",
+            activity: "Working",
+            latest: "Working (claude)",
+            sinceMs: Date.now(),
+            jump: { kind: "t3code", sessionId: "tid-mobile-77", workspace: "mobile-app" },
+          },
+        ],
+      });
+      assert.equal(store.board!.getThread(threadId)!.messages.length, 1);
+
+      // Snapshot 2: agent transitions working -> review with a substantive final summary
+      store.upsertRemoteNode({
+        ...baseSnap,
+        generatedAt: Date.now() + 5000,
+        agents: [
+          {
+            id: "t3:laptop-spoke:tid-mobile-77",
+            name: "Mobile offline cache",
+            kind: "t3",
+            kindLabel: "T3 · claude",
+            workspace: "mobile-app",
+            host: "laptop-spoke",
+            status: "review",
+            statusLabel: "REVIEW READY",
+            activity: "Waiting for your response",
+            latest: "Waiting for your response (claude)",
+            lastTurnSummary:
+              "Implemented SQLite offline cache and verified cold-start hydration passes all 19 tests.",
+            lastTurnAt: Date.now() + 5000,
+            sinceMs: Date.now() + 5000,
+            jump: { kind: "t3code", sessionId: "tid-mobile-77", workspace: "mobile-app" },
+          },
+        ],
+      });
+
+      const full = store.board!.getThread(threadId)!;
+      assert.equal(full.messages.length, 2);
+      assert.equal(full.messages[1]!.author, "t3-mobile-app");
+      assert.match(full.messages[1]!.body, /^\[auto\] Implemented SQLite offline cache/);
+      assert.equal(full.messages[1]!.data?.["autoMirror"], true);
+    } finally {
       store.stop();
     }
   });

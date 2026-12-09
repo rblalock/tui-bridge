@@ -549,7 +549,7 @@ export class BridgeMcpServer {
         {
           name: "board_post",
           description:
-            "Posts a new discussion, proposal (in #lounge for human review), or actionable task onto the Coordination Board.",
+            "Posts a new discussion, proposal (in #lounge for human review), or actionable task onto the Coordination Board. Pass your own `actor` handle and always reuse the canonical `thread.id` returned for all follow-ups.",
           inputSchema: {
             type: "object",
             properties: {
@@ -570,7 +570,8 @@ export class BridgeMcpServer {
         },
         {
           name: "board_reply",
-          description: "Posts a reply message onto an existing Coordination Board thread.",
+          description:
+            "Posts a reply message onto an existing Coordination Board thread. Reply at each milestone (phase done, PR/merge, blocker, or decision needed), passing your own `actor` handle and the canonical thread ID.",
           inputSchema: {
             type: "object",
             properties: {
@@ -586,7 +587,7 @@ export class BridgeMcpServer {
         {
           name: "board_task_claim",
           description:
-            "Atomically claims a ready task with a time-bounded lease so concurrent agents never duplicate work.",
+            "Atomically claims a ready task with a time-bounded lease before starting work so concurrent agents never duplicate work. Pass your own `actor` handle, post milestone replies with board_reply, and settle with board_task_settle when done.",
           inputSchema: {
             type: "object",
             properties: {
@@ -1211,7 +1212,7 @@ export class BridgeMcpServer {
             version: "0.2.0",
           },
           instructions:
-            "Query live AI agents, multi-machine host health, work lanes (Calendar/Todoist/GitHub), custom tabs/themes, and AI usage/quotas across your Tailscale fleet. Start with attention_queue or subscribe via subscriptions/listen.",
+            "Query live AI agents, multi-machine host health, work lanes (Calendar/Todoist/GitHub), custom tabs/themes, AI usage/quotas, and the shared Coordination Board across your Tailscale fleet. Start with attention_queue or board_inbox. Coordination Board rules: (1) claim tasks with board_task_claim before editing; (2) reply on your board thread with board_reply at each milestone (phase done, merge, blocker, or decision needed); (3) settle with board_task_settle when finished; (4) always use the canonical thread ID returned by the board and pass your own `actor` handle.",
         },
       };
     }

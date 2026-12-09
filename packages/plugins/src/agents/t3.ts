@@ -153,6 +153,24 @@ export const t3Plugin = definePlugin({
         subStmt = null;
       }
 
+      let lastAssistantStmt: ReturnType<DatabaseSync["prepare"]> | null = null;
+      try {
+        lastAssistantStmt = db.prepare(
+          `
+          SELECT created_at, updated_at, payload_json, search_text
+          FROM orchestration_v2_projection_messages
+          WHERE thread_id = ?
+            AND role = 'assistant'
+            AND streaming = 0
+            AND message_id NOT LIKE '%thinking%'
+          ORDER BY created_at DESC
+          LIMIT 4
+        `,
+        );
+      } catch {
+        lastAssistantStmt = null;
+      }
+
       for (const row of rows) {
         const title = String(row["title"] || "");
         if (!title || title.startsWith("/root/preview")) continue;
@@ -247,6 +265,35 @@ export const t3Plugin = definePlugin({
         const isLive =
           pending > 0 || running > 0 || (!settled && now - updatedMs < LIVE_WINDOW_MS);
 
+        let lastTurnSummary: string | undefined;
+        let lastTurnAt: number | undefined;
+        if (isLive && lastAssistantStmt) {
+          try {
+            const msgRows = lastAssistantStmt.all(tid) as Array<Record<string, unknown>>;
+            for (const m of msgRows) {
+              let txt = "";
+              if (typeof m["payload_json"] === "string" && m["payload_json"]) {
+                try {
+                  const mp = JSON.parse(m["payload_json"]) as Record<string, unknown>;
+                  if (typeof mp["text"] === "string") txt = mp["text"].trim();
+                } catch {
+                  // ignore malformed payload
+                }
+              }
+              if (!txt && typeof m["search_text"] === "string") {
+                txt = m["search_text"].trim();
+              }
+              if (txt) {
+                lastTurnSummary = txt.length > 1600 ? `${txt.slice(0, 1599)}…` : txt;
+                lastTurnAt = parseIsoMs(m["updated_at"] || m["created_at"]) || updatedMs;
+                break;
+              }
+            }
+          } catch {
+            // Table schema varies across T3 versions; ignore cleanly
+          }
+        }
+
         const item: AgentItem = {
           id: `t3:${ctx.host}:${tid}`,
           name: title,
@@ -258,6 +305,8 @@ export const t3Plugin = definePlugin({
           statusLabel,
           activity,
           latest: model ? `${activity} (${model})` : activity,
+          lastTurnSummary,
+          lastTurnAt,
           sinceMs: updatedMs,
           isRecent: !isLive,
           usageModel: model || undefined,

@@ -211,4 +211,33 @@ target = "cmd"
     assert.equal(shorthand.channel, "lounge");
     assert.equal(shorthand.q, undefined);
   });
+
+  it("parses [board.mirror] config defaults and overrides", () => {
+    const dir = mkdtempSync(join(tmpdir(), "tui-bridge-sdk-mirror-"));
+    try {
+      const defPath = join(dir, "default.toml");
+      writeFileSync(defPath, `[board]\nbackend = "sqlite"\n`, "utf8");
+      const defCfg = loadConfig(defPath);
+      assert.deepEqual(defCfg.board?.mirror, {
+        enabled: true,
+        minIntervalSec: 600,
+        maxChars: 600,
+      });
+
+      const customPath = join(dir, "custom.toml");
+      writeFileSync(
+        customPath,
+        `[board.mirror]\nenabled = false\nmin_interval_sec = 120\nmax_chars = 350\n`,
+        "utf8",
+      );
+      const customCfg = loadConfig(customPath);
+      assert.deepEqual(customCfg.board?.mirror, {
+        enabled: false,
+        minIntervalSec: 120,
+        maxChars: 350,
+      });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
