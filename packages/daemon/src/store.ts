@@ -26,7 +26,7 @@ import {
 } from "@tui-bridge/sdk";
 import type { LoadedPlugin } from "./loader.ts";
 import { BoardEngine, type SettleAction } from "./board.ts";
-import { BoardProgressMirror, extractSessionRefs } from "./mirror.ts";
+import { BoardProgressMirror, extractSessionRefs, matchActorToLiveAgent } from "./mirror.ts";
 
 const STATUS_RANK: Record<string, number> = {
   blocked: 0,
@@ -358,6 +358,45 @@ export class BridgeStore {
       });
     }
     return out.sort((a, b) => b.totalTokens - a.totalTokens);
+  }
+
+  private getAllLiveAgents(): AgentItem[] {
+    const out: AgentItem[] = [];
+    for (const st of this.pluginStates.values()) {
+      if (!st.enabled || !st.result) continue;
+      if (st.result.agents) out.push(...st.result.agents);
+    }
+    for (const entry of this.remoteNodes.values()) {
+      if (!entry.online) continue;
+      out.push(...entry.snapshot.agents);
+    }
+    return out;
+  }
+
+  private linkSessionForBoardAction(
+    canonicalThreadId: string,
+    actor: string,
+    explicit: { sessionId?: string; externalRef?: string; labels?: Record<string, string>; body?: string },
+  ): string | undefined {
+    if (!this.board) return undefined;
+    const refs = new Set<string>(extractSessionRefs(explicit));
+    const explicitSid = explicit.sessionId?.trim();
+    if (explicitSid) refs.add(explicitSid);
+
+    let linked: string | undefined;
+    for (const sid of refs) {
+      this.board.setSessionLink(sid, canonicalThreadId, actor);
+      if (!linked) linked = sid;
+    }
+    if (!linked) {
+      const matched = matchActorToLiveAgent(actor, this.getAllLiveAgents());
+      const liveSid = matched?.jump?.sessionId?.trim();
+      if (liveSid) {
+        this.board.setSessionLink(liveSid, canonicalThreadId, actor);
+        linked = liveSid;
+      }
+    }
+    return linked;
   }
 
   private trackAgentTransitions(agents: AgentItem[]): void {
@@ -817,9 +856,12 @@ export class BridgeStore {
           const thread = refreshed?.thread ?? (aliasId ? { ...created.thread, id: canonicalId } : created.thread);
           const message =
             refreshed?.messages[0] ?? (aliasId ? { ...created.message, threadId: canonicalId } : created.message);
-          for (const sid of extractSessionRefs({ externalRef, labels, body })) {
-            this.board.setSessionLink(sid, thread.id, actor);
-          }
+          const linkedSessionId = this.linkSessionForBoardAction(thread.id, actor, {
+            sessionId: str("sessionId") || str("t3ThreadId"),
+            externalRef,
+            labels,
+            body,
+          });
           return {
             ok: true,
             message: `Posted ${thread.kind} ${thread.id} in #${thread.channel}`,
@@ -828,6 +870,7 @@ export class BridgeStore {
               message,
               cursor: created.event.cursor,
               ...(aliasId ? { aliasId } : {}),
+              ...(linkedSessionId ? { linkedSessionId } : {}),
             },
           };
         }
@@ -840,7 +883,11 @@ export class BridgeStore {
           });
           if (!res.ok) return { ok: false, message: res.error || "Reply failed" };
           const canonicalId = res.message!.threadId;
-          for (const sid of extractSessionRefs({ body })) {
+          const explicitReplySid = str("sessionId") || str("t3ThreadId");
+          for (const sid of [
+            ...(explicitReplySid ? [explicitReplySid] : []),
+            ...extractSessionRefs({ body }),
+          ]) {
             this.board.setSessionLink(sid, canonicalId, actor);
           }
           return {
@@ -869,16 +916,18 @@ export class BridgeStore {
               data: { reason: res.reason, claimedBy: res.claimedBy },
             };
           }
-          for (const sid of extractSessionRefs({
+          const linkedSessionId = this.linkSessionForBoardAction(res.thread!.id, actor, {
+            sessionId: str("sessionId") || str("t3ThreadId"),
             externalRef: res.thread!.externalRef,
             labels: res.thread!.labels,
-          })) {
-            this.board.setSessionLink(sid, res.thread!.id, actor);
-          }
+          });
           return {
             ok: true,
             message: `Claimed ${res.thread!.id} (${res.thread!.title})`,
-            data: { thread: res.thread },
+            data: {
+              thread: res.thread,
+              ...(linkedSessionId ? { linkedSessionId } : {}),
+            },
           };
         }
         case "renew": {

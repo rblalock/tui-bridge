@@ -8,6 +8,8 @@ const ACTIVE_STATUSES = new Set(["open", "ready", "claimed", "held"]);
 const TRIVIAL_PATTERNS: RegExp[] = [
   /^(waiting for your response|working|idle|settled|inactive|returned to parent|ready for review|approval needed|\d+ pending requests?)(?:\s*\([^)]*\))?\.?$/i,
   /^(done|ok|okay|ack|acknowledged|got it|sounds good|will do|on it|sure|thanks|thank you|working on it|completed|finished)\.?$/i,
+  // CLI session resume/launch commands surfaced by session scrapers (e.g. `claude --resume <uuid>`)
+  /^(?:claude|codex|hermes|gemini|devin)(?:\s+(?:--?resume|resume|--?continue|continue)\b[^\n]*)$/i,
 ];
 
 const SECRET_PATTERNS: Array<{ re: RegExp; replacement: string }> = [
@@ -74,6 +76,56 @@ export function normalizeWorkspaceSlug(name: string): string {
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, "-")
     .replace(/^-+|-+$/g, "");
+}
+
+/**
+ * Finds the best live observed agent session (preferring `working`, then `review`, most recent first)
+ * whose workspace or repo basename matches a claiming/posting Board actor handle (e.g. `t3-spb-app` -> `spb-app`).
+ */
+export function matchActorToLiveAgent(actor: string, agents: readonly AgentItem[]): AgentItem | null {
+  const actorLower = actor.trim().toLowerCase();
+  if (!actorLower) return null;
+
+  let best: { agent: AgentItem; score: number } | null = null;
+  for (const agent of agents) {
+    const sessionId = agent.jump?.sessionId?.trim();
+    if (!sessionId) continue;
+    if (agent.status === "offline" || agent.isRecent) continue;
+
+    const slugs = new Set<string>();
+    const wsSlug = normalizeWorkspaceSlug(agent.workspace || "");
+    if (wsSlug) slugs.add(wsSlug);
+    if (agent.jump?.cwd) {
+      const cwdSlug = normalizeWorkspaceSlug(basename(agent.jump.cwd));
+      if (cwdSlug) slugs.add(cwdSlug);
+    }
+    if (slugs.size === 0) continue;
+
+    const prefixes = agent.kind === "t3"
+      ? ["t3-", "claude-", "codex-", "agent-"]
+      : [`${agent.kind}-`, "t3-", "claude-", "codex-", "agent-"];
+
+    let matchBonus = 0;
+    for (const slug of slugs) {
+      if (actorLower === `${agent.kind}-${slug}`) {
+        matchBonus = Math.max(matchBonus, 30);
+      } else if (prefixes.some((p) => actorLower === `${p}${slug}`)) {
+        matchBonus = Math.max(matchBonus, 22);
+      } else if (actorLower === slug) {
+        matchBonus = Math.max(matchBonus, 14);
+      }
+    }
+    if (matchBonus === 0) continue;
+
+    const statusBonus =
+      agent.status === "working" ? 20 : agent.status === "review" ? 10 : agent.status === "blocked" ? 8 : 0;
+    const kindBonus = agent.kind === "t3" ? 5 : 0;
+    const score = matchBonus + statusBonus + kindBonus;
+    if (!best || score > best.score || (score === best.score && agent.sinceMs > best.agent.sinceMs)) {
+      best = { agent, score };
+    }
+  }
+  return best?.agent ?? null;
 }
 
 /** Extracts T3 / agent session IDs referenced via externalRef, labels, or message text. */
@@ -291,7 +343,9 @@ export class BoardProgressMirror {
       return { posted: false, skippedReason: "not_turn_end" };
     }
 
-    const rawSummary = (agent.lastTurnSummary ?? agent.latest ?? "").trim();
+    // Only mirror genuine assistant turn summaries (`lastTurnSummary`).
+    // Never fall back to `agent.latest`, which holds status labels or CLI resume commands (e.g. `claude --resume ...`).
+    const rawSummary = (agent.lastTurnSummary ?? "").trim();
     if (!rawSummary || isTrivialTurnSummary(rawSummary)) {
       return { posted: false, skippedReason: "trivial_summary" };
     }

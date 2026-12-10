@@ -22,6 +22,7 @@ export {
   isTrivialTurnSummary,
   formatMirroredSummary,
   extractSessionRefs,
+  matchActorToLiveAgent,
   normalizeWorkspaceSlug,
   type MirrorObserveResult,
 } from "./mirror.ts";

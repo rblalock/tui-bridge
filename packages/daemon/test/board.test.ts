@@ -1933,4 +1933,203 @@ describe("@tui-bridge/daemon Coordination Board", () => {
       store.stop();
     }
   });
+
+  it("drops CLI resume command noise (claude --resume) and auto-links live T3 threads on board_task_claim", async () => {
+    assert.equal(isTrivialTurnSummary("claude --resume 7553612b-8c4f-4200-bbbd-fe0f10080b1c"), true);
+    assert.equal(isTrivialTurnSummary("codex resume 2efb8c11-249a-467c"), true);
+
+    const cfg: BridgeConfig = {
+      machineName: "hub-box",
+      role: "hub",
+      port: 0,
+      bindHost: "127.0.0.1",
+      socketPath: "/tmp/tui-bridge-test-claim-autolink.sock",
+      hubUrl: "",
+      authToken: "",
+      mcp: { enabled: true, allowActions: ["*"] },
+      plugins: { disabled: [], userDirs: [], config: {} },
+      ui: { tabs: [], placement: {}, themes: {} },
+      board: {
+        enabled: true,
+        backend: "sqlite",
+        dbPath: ":memory:",
+        xorProject: "board",
+        xorDb: "default",
+        syncIntervalMs: 60_000,
+        defaultLeaseSec: 900,
+        humanActor: "alice",
+        mirror: { enabled: true, minIntervalSec: 600, maxChars: 400 },
+      },
+    };
+    const store = new BridgeStore(cfg, []);
+    await store.start();
+    try {
+      // Task posted by another actor with NO externalRef and NO labels
+      const created = await store.runAction("board", "post", {
+        channel: "tasks",
+        kind: "task",
+        title: "Harden pack sync retry logic",
+        body: "Please add jittered backoff.",
+        actor: "grok-bot",
+      });
+      assert.equal(created.ok, true);
+      const threadId = (created.data as { thread: { id: string } }).thread.id;
+
+      const baseSnap = {
+        machine: {
+          id: "spoke-mbp",
+          hostname: "laptop-spoke",
+          role: "spoke" as const,
+          os: "darwin",
+          arch: "arm64",
+          online: true,
+          lastSeenMs: Date.now(),
+          agentCount: 2,
+          attentionCount: 0,
+        },
+        generatedAt: Date.now(),
+        recentAgents: [],
+        bots: [],
+        workLanes: [],
+        usage: null,
+        hostSections: [],
+        customWidgets: [],
+        attention: [],
+        plugins: [],
+      };
+
+      // Live T3 thread working in `spb-app` + live Claude CLI session scraper entry (no lastTurnSummary, only resume cmd in latest)
+      store.upsertRemoteNode({
+        ...baseSnap,
+        agents: [
+          {
+            id: "t3:laptop-spoke:tid-spb-live-42",
+            name: "Pack sync retry",
+            kind: "t3",
+            kindLabel: "T3 · claude",
+            workspace: "spb-app",
+            host: "laptop-spoke",
+            status: "working",
+            statusLabel: "WORKING",
+            activity: "Working",
+            latest: "Working (claude)",
+            sinceMs: Date.now(),
+            jump: { kind: "t3code", sessionId: "tid-spb-live-42", workspace: "spb-app" },
+          },
+          {
+            id: "claude:laptop-spoke:7553612b-8c4",
+            name: "spb-app",
+            kind: "claude",
+            kindLabel: "Claude Code",
+            workspace: "spb-app",
+            host: "laptop-spoke",
+            status: "working",
+            statusLabel: "WORKING",
+            activity: "Working",
+            latest: "claude --resume 7553612b-8c4",
+            sinceMs: Date.now() - 1000,
+            jump: { kind: "resume", sessionId: "7553612b-8c4", workspace: "spb-app" },
+          },
+        ],
+      });
+
+      // Claim task with actor `t3-spb-app` and NO explicit sessionId/externalRef -> auto-links `tid-spb-live-42`!
+      const claimRes = await store.runAction("board", "claim", {
+        threadId,
+        actor: "t3-spb-app",
+      });
+      assert.equal(claimRes.ok, true);
+      assert.equal((claimRes.data as { linkedSessionId?: string }).linkedSessionId, "tid-spb-live-42");
+      assert.equal(store.board!.getSessionLink("tid-spb-live-42")?.boardThreadId, threadId);
+
+      // 1. CLI session scraper transitions working -> done with `latest: "claude --resume ..."` and NO `lastTurnSummary` -> MUST BE DROPPED!
+      store.upsertRemoteNode({
+        ...baseSnap,
+        generatedAt: Date.now() + 2000,
+        agents: [
+          {
+            id: "t3:laptop-spoke:tid-spb-live-42",
+            name: "Pack sync retry",
+            kind: "t3",
+            kindLabel: "T3 · claude",
+            workspace: "spb-app",
+            host: "laptop-spoke",
+            status: "working",
+            statusLabel: "WORKING",
+            activity: "Working",
+            latest: "Working (claude)",
+            sinceMs: Date.now() + 2000,
+            jump: { kind: "t3code", sessionId: "tid-spb-live-42", workspace: "spb-app" },
+          },
+          {
+            id: "claude:laptop-spoke:7553612b-8c4",
+            name: "spb-app",
+            kind: "claude",
+            kindLabel: "Claude Code",
+            workspace: "spb-app",
+            host: "laptop-spoke",
+            status: "done",
+            statusLabel: "DONE",
+            activity: "Idle",
+            latest: "claude --resume 7553612b-8c4",
+            sinceMs: Date.now() + 2000,
+            jump: { kind: "resume", sessionId: "7553612b-8c4", workspace: "spb-app" },
+          },
+        ],
+      });
+      assert.equal(
+        store.board!.getThread(threadId)!.messages.length,
+        1,
+        "CLI resume command noise must NEVER be mirrored onto the Board",
+      );
+
+      // 2. Auto-linked T3 thread finishes turn with genuine `lastTurnSummary` -> mirrors cleanly!
+      store.upsertRemoteNode({
+        ...baseSnap,
+        generatedAt: Date.now() + 4000,
+        agents: [
+          {
+            id: "t3:laptop-spoke:tid-spb-live-42",
+            name: "Pack sync retry",
+            kind: "t3",
+            kindLabel: "T3 · claude",
+            workspace: "spb-app",
+            host: "laptop-spoke",
+            status: "review",
+            statusLabel: "REVIEW READY",
+            activity: "Waiting for your response",
+            latest: "Waiting for your response (claude)",
+            lastTurnSummary:
+              "Added jittered exponential backoff to pack sync retries and verified 24/24 tests green.",
+            lastTurnAt: Date.now() + 4000,
+            sinceMs: Date.now() + 4000,
+            jump: { kind: "t3code", sessionId: "tid-spb-live-42", workspace: "spb-app" },
+          },
+        ],
+      });
+      const afterMirror = store.board!.getThread(threadId)!;
+      assert.equal(afterMirror.messages.length, 2);
+      assert.equal(afterMirror.messages[1]!.author, "t3-spb-app");
+      assert.match(afterMirror.messages[1]!.body, /^\[auto\] Added jittered exponential backoff/);
+
+      // 3. Explicit `sessionId` on `board_task_claim` links even when actor name is custom
+      const customTask = await store.runAction("board", "post", {
+        channel: "tasks",
+        kind: "task",
+        title: "Custom handle task",
+        actor: "alice",
+      });
+      const customId = (customTask.data as { thread: { id: string } }).thread.id;
+      const explicitClaim = await store.runAction("board", "claim", {
+        threadId: customId,
+        actor: "devin-cli",
+        sessionId: "custom-session-88",
+      });
+      assert.equal(explicitClaim.ok, true);
+      assert.equal((explicitClaim.data as { linkedSessionId?: string }).linkedSessionId, "custom-session-88");
+      assert.equal(store.board!.getSessionLink("custom-session-88")?.actor, "devin-cli");
+    } finally {
+      store.stop();
+    }
+  });
 });
