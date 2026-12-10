@@ -740,8 +740,75 @@ export class BoardEngine {
     this.xorReconnectAttempts = 0;
     this.xorError = undefined;
     await this.enqueueDrainXorOutbox();
+    await this.reconcileRemoteXorDeletes();
     await this.pullRemoteXorEvents();
     return true;
+  }
+
+  private applyRemoteDeletes(deletedThreadIds: Iterable<string>, deletedChannels: Iterable<string>): number {
+    if (this.stopped) return 0;
+    let removed = 0;
+    const delMsgs = this.db.prepare(`DELETE FROM board_messages WHERE thread_id = ?`);
+    const delSch = this.db.prepare(`DELETE FROM board_schedules WHERE thread_id = ?`);
+    const delTh = this.db.prepare(`DELETE FROM board_threads WHERE id = ?`);
+    const delFts = this.ftsAvailable ? this.db.prepare(`DELETE FROM board_fts WHERE thread_id = ?`) : null;
+    const delCh = this.db.prepare(
+      `DELETE FROM board_channels WHERE name = ? AND NOT EXISTS (SELECT 1 FROM board_threads WHERE channel = ?)`,
+    );
+
+    for (const rawId of deletedThreadIds) {
+      const tid = this.resolveThreadId(rawId);
+      if (!tid) continue;
+      try {
+        delMsgs.run(tid);
+        delSch.run(tid);
+        const info = delTh.run(tid);
+        delFts?.run(tid);
+        if (Number(info.changes) > 0) removed++;
+      } catch {
+        // ignore individual delete errors
+      }
+    }
+
+    for (const rawCh of deletedChannels) {
+      const ch = cleanChannelName(rawCh);
+      if (!ch) continue;
+      try {
+        const info = delCh.run(ch, ch);
+        if (Number(info.changes) > 0) removed++;
+      } catch {
+        // ignore channel delete errors
+      }
+    }
+    return removed;
+  }
+
+  private async reconcileRemoteXorDeletes(): Promise<void> {
+    if (this.stopped || this.backendActive !== "xor" || !this.xorTransport) return;
+    try {
+      const res = await this.xorTransport.sqlRead(
+        this.config.xorProject,
+        this.config.xorDb,
+        `SELECT type, channel, thread_id FROM board_events WHERE type IN ('thread.deleted', 'channel.deleted') ORDER BY cursor ASC LIMIT 200`,
+      );
+      if (!res.ok || res.rows.length === 0) return;
+      const delThreads = new Set<string>();
+      const delChannels = new Set<string>();
+      for (const r of res.rows) {
+        const t = String(r["type"] ?? "");
+        if (t === "thread.deleted" && typeof r["thread_id"] === "string" && r["thread_id"]) {
+          delThreads.add(r["thread_id"]);
+        } else if (t === "channel.deleted" && typeof r["channel"] === "string" && r["channel"]) {
+          delChannels.add(r["channel"]);
+        }
+      }
+      if (delThreads.size > 0 || delChannels.size > 0) {
+        const removed = this.applyRemoteDeletes(delThreads, delChannels);
+        if (removed > 0) this.onChange?.();
+      }
+    } catch {
+      // best-effort startup reconciliation
+    }
   }
 
   isXorActive(): boolean {
@@ -1177,15 +1244,35 @@ export class BoardEngine {
 
       const threadIds = new Set<string>();
       const channelNames = new Set<string>();
+      const deletedThreadIds = new Set<string>();
+      const deletedChannels = new Set<string>();
       let maxCursor = this.xorLastCursor;
       for (const r of evRes.rows) {
         const c = Number(r["cursor"] ?? 0);
         if (c > maxCursor) maxCursor = c;
-        if (typeof r["thread_id"] === "string" && r["thread_id"]) {
-          threadIds.add(r["thread_id"]);
-          allTouchedThreadIds.add(r["thread_id"]);
+        const evType = String(r["type"] ?? "");
+        const tid = typeof r["thread_id"] === "string" ? r["thread_id"] : "";
+        const ch = typeof r["channel"] === "string" ? r["channel"] : "";
+        if (evType === "thread.deleted" && tid) {
+          deletedThreadIds.add(tid);
+          threadIds.delete(tid);
+          allTouchedThreadIds.delete(tid);
+          continue;
         }
-        if (typeof r["channel"] === "string" && r["channel"]) channelNames.add(r["channel"]);
+        if (evType === "channel.deleted" && ch) {
+          deletedChannels.add(ch);
+          channelNames.delete(ch);
+          continue;
+        }
+        if (tid) {
+          deletedThreadIds.delete(tid);
+          threadIds.add(tid);
+          allTouchedThreadIds.add(tid);
+        }
+        if (ch) {
+          deletedChannels.delete(ch);
+          channelNames.add(ch);
+        }
       }
 
       if (channelNames.size > 0) {
@@ -1327,6 +1414,10 @@ export class BoardEngine {
             );
           }
         }
+      }
+
+      if (deletedThreadIds.size > 0 || deletedChannels.size > 0) {
+        totalMerged += this.applyRemoteDeletes(deletedThreadIds, deletedChannels);
       }
 
       // Record any remote events we haven't already stored locally

@@ -2132,4 +2132,59 @@ describe("@tui-bridge/daemon Coordination Board", () => {
       store.stop();
     }
   });
+
+  it("replays remote thread.deleted and channel.deleted events from XOR and removes stale local rows & FTS entries", async () => {
+    const xor = makeInMemoryXorTransport();
+    const board = new BoardEngine({
+      config: { dbPath: ":memory:", backend: "xor", xorProject: "board", xorDb: "default" },
+      xorTransport: xor.transport,
+    });
+    await board.start();
+    try {
+      // Seed a `#demo` channel + thread remotely on XOR and sync into local mirror
+      const now = Date.now();
+      xor.remoteDb
+        .prepare(`INSERT INTO board_channels (name, description, mode, auto_dispatch, created_at) VALUES ('demo', 'Demo', 'queue', 0, ?)`)
+        .run(now);
+      xor.remoteDb
+        .prepare(
+          `INSERT INTO board_threads (id, channel, title, kind, status, author, assignee, claimed_by, lease_until_ms, priority, labels_json, depends_on_json, external_ref, result_summary, created_at, updated_at)
+           VALUES ('thr_demo_001', 'demo', 'Pip finds the puddle', 'task', 'ready', 'alice', '', '', NULL, 50, '{}', '[]', '', '', ?, ?)`,
+        )
+        .run(now, now);
+      xor.remoteDb
+        .prepare(`INSERT INTO board_messages (id, thread_id, author, body, data_json, no_sync, created_at) VALUES ('msg_demo_001', 'thr_demo_001', 'alice', 'Draft page 3', '{}', 0, ?)`)
+        .run(now);
+      xor.remoteDb
+        .prepare(`INSERT INTO board_events (type, channel, thread_id, message_id, actor, payload_json, created_at) VALUES ('task.created', 'demo', 'thr_demo_001', 'msg_demo_001', 'alice', '{}', ?)`)
+        .run(now);
+
+      await board.syncFromXor();
+      assert.ok(board.getThread("thr_demo_001"), "thread should be synced into local mirror");
+      assert.equal(board.searchThreads({ q: "puddle" }).total, 1);
+      assert.ok(board.listChannels().some((c) => c.name === "demo"));
+
+      // Remote XOR deletes the thread and empty channel and appends thread.deleted + channel.deleted events
+      xor.remoteDb.prepare(`DELETE FROM board_messages WHERE thread_id = 'thr_demo_001'`).run();
+      xor.remoteDb.prepare(`DELETE FROM board_threads WHERE id = 'thr_demo_001'`).run();
+      xor.remoteDb.prepare(`DELETE FROM board_channels WHERE name = 'demo'`).run();
+      xor.remoteDb
+        .prepare(`INSERT INTO board_events (type, channel, thread_id, message_id, actor, payload_json, created_at) VALUES ('thread.deleted', 'demo', 'thr_demo_001', '', 'alice', '{}', ?)`)
+        .run(now + 1000);
+      xor.remoteDb
+        .prepare(`INSERT INTO board_events (type, channel, thread_id, message_id, actor, payload_json, created_at) VALUES ('channel.deleted', 'demo', '', '', 'alice', '{}', ?)`)
+        .run(now + 1001);
+
+      await board.syncFromXor();
+      assert.equal(board.getThread("thr_demo_001"), null, "deleted thread must be removed locally");
+      assert.equal(board.searchThreads({ q: "puddle" }).total, 0, "deleted thread must be purged from FTS5");
+      assert.equal(
+        board.listChannels().some((c) => c.name === "demo"),
+        false,
+        "deleted empty channel must be removed locally",
+      );
+    } finally {
+      board.stop();
+    }
+  });
 });
