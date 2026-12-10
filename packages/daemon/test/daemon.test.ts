@@ -1,8 +1,17 @@
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { after, before, describe, it } from "node:test";
 import { definePlugin, type BridgeConfig, type NodeSnapshot } from "@tui-bridge/sdk";
 import { WebSocket } from "ws";
-import { BridgeDaemon, BridgeMcpServer, BridgeStore } from "../src/index.ts";
+import {
+  BridgeDaemon,
+  BridgeMcpServer,
+  BridgeStore,
+  collectBridgeVersionInfo,
+  parseUpdateLogTail,
+} from "../src/index.ts";
 
 function makeTestConfig(overrides: Partial<BridgeConfig> = {}): BridgeConfig {
   return {
@@ -627,5 +636,131 @@ describe("@tui-bridge/daemon", () => {
       });
       assert.equal(delRes.status, 204);
     });
+  });
+
+  it("collects bridge version/update telemetry and exposes bridge_versions across hub and spokes", async () => {
+    // 1. Parse update log tail (including an earlier failure followed by a clean noop)
+    const parsed = parseUpdateLogTail([
+      "[2026-12-10T12:00:00.000Z] update failed: git fetch failed: fatal: could not resolve host",
+      "[2026-12-10T12:00:01.000Z] auto-update end rc=1 (at 60dbe87)",
+      "[2026-12-10T13:11:29.546Z] already up to date at d69a62b",
+      "[2026-12-10 08:11:29 EST] auto-update end rc=0 (at d69a62b)",
+    ].join("\n"));
+    assert.equal(parsed.lastUpdateResult, "noop");
+    assert.ok(parsed.lastUpdateAt && parsed.lastUpdateAt > 0);
+    assert.match(parsed.lastLogError ?? "", /rc=1|git fetch failed/);
+
+    // 2. collectBridgeVersionInfo reads update-status.json, pending markers, and update log
+    const dir = mkdtempSync(join(tmpdir(), "tui-bridge-ver-"));
+    try {
+      const logPath = join(dir, "update.log");
+      writeFileSync(
+        logPath,
+        "[2026-12-10T12:05:00.000Z] dependency install failed: ERR_PNPM_FETCH\n",
+        "utf8",
+      );
+      writeFileSync(
+        join(dir, "update-status.json"),
+        JSON.stringify({
+          at: Date.parse("2026-12-10T13:15:00.000Z"),
+          iso: "2026-12-10T13:15:00.000Z",
+          ok: true,
+          result: "updated",
+          before: "60dbe87",
+          after: "d69a62b",
+          install: "skipped",
+          restarted: true,
+          error: null,
+        }),
+        "utf8",
+      );
+      writeFileSync(join(dir, "update-restart-pending"), "d69a62b\n", "utf8");
+
+      const info = collectBridgeVersionInfo({ stateDirectory: dir, logPaths: [logPath] });
+      assert.equal(info.lastUpdateResult, "updated");
+      assert.equal(info.lastUpdateBefore, "60dbe87");
+      assert.equal(info.lastUpdateAfter, "d69a62b");
+      assert.equal(info.lastUpdateError, null);
+      assert.match(info.lastLogError ?? "", /ERR_PNPM_FETCH/);
+      assert.equal(info.pendingInstall, false);
+      assert.equal(info.pendingRestart, true);
+      assert.ok(info.commit && info.commit !== "unknown");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+
+    // 3. MCP bridge_versions reports hub + spokes and detects commit drift (`inSync: false`)
+    const store = new BridgeStore(makeTestConfig(), []);
+    await store.start();
+    const mcp = new BridgeMcpServer(store);
+    try {
+      store.upsertRemoteNode({
+        machine: {
+          id: "spoke-mini",
+          hostname: "spoke-a",
+          os: "darwin",
+          arch: "arm64",
+          role: "spoke",
+          online: true,
+          lastSeenMs: Date.now(),
+          agentCount: 0,
+          attentionCount: 0,
+          bridge: {
+            version: "0.2.0",
+            commit: "0000001",
+            branch: "main",
+            dirty: false,
+            lastUpdateAt: 1796900000000,
+            lastUpdateIso: "2026-12-10T12:00:00.000Z",
+            lastUpdateResult: "failed",
+            lastUpdateError: "update failed: git fetch failed",
+            lastLogError: "[2026-12-10T12:00:00.000Z] update failed: git fetch failed",
+            pendingInstall: false,
+            pendingRestart: false,
+          },
+        },
+        generatedAt: Date.now(),
+        agents: [],
+        recentAgents: [],
+        bots: [],
+        workLanes: [],
+        usage: null,
+        hostSections: [],
+        customWidgets: [],
+        attention: [],
+        plugins: [],
+      });
+
+      const res = await mcp.callTool("bridge_versions", {});
+      assert.equal(res.ok, true);
+      const data = res.data as {
+        local: string;
+        inSync: boolean;
+        commits: string[];
+        machines: Array<{
+          hostname: string;
+          commit: string;
+          lastUpdateResult: string;
+          lastUpdateError: string | null;
+          lastLogError: string | null;
+        }>;
+      };
+      assert.equal(data.local, "hub-test");
+      assert.equal(data.machines.length, 2);
+      assert.equal(data.inSync, false, "different commit SHAs across online machines should mark inSync=false");
+      const spokeRow = data.machines.find((m) => m.hostname === "spoke-a")!;
+      assert.equal(spokeRow.commit, "0000001");
+      assert.equal(spokeRow.lastUpdateResult, "failed");
+      assert.match(spokeRow.lastUpdateError ?? "", /git fetch failed/);
+      assert.match(spokeRow.lastLogError ?? "", /git fetch failed/);
+
+      // Host filter narrows to single machine
+      const filtered = await mcp.callTool("bridge_versions", { host: "spoke-a" });
+      assert.equal(filtered.ok, true);
+      assert.equal((filtered.data as { machines: unknown[] }).machines.length, 1);
+    } finally {
+      mcp.stop();
+      store.stop();
+    }
   });
 });

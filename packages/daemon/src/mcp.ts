@@ -417,8 +417,21 @@ export class BridgeMcpServer {
       },
       {
         name: "machines_list",
-        description: "Lists all connected TUI Bridge machines (hub and Tailscale spokes) with online state, OS, Tailscale IP, CPU/MEM, and agent counts.",
+        description:
+          "Lists all connected TUI Bridge machines (hub and Tailscale spokes) with online state, OS, Tailscale IP, CPU/MEM, agent counts, and bridge version/auto-update telemetry.",
         inputSchema: { type: "object", properties: {} },
+        annotations: { readOnlyHint: true, destructiveHint: false },
+      },
+      {
+        name: "bridge_versions",
+        description:
+          "Reports TUI Bridge version, git HEAD/branch/dirty state, last auto-update timestamp & result, pending update markers, and last update log error for the hub and every connected spoke.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            host: { type: "string", description: "Optional machine hostname filter" },
+          },
+        },
         annotations: { readOnlyHint: true, destructiveHint: false },
       },
       {
@@ -1050,6 +1063,52 @@ export class BridgeMcpServer {
 
       case "machines_list": {
         return { ok: true, data: { local: snap.localHostname, role: snap.role, machines: snap.machines } };
+      }
+
+      case "bridge_versions": {
+        const list = hostFilter
+          ? snap.machines.filter((m) => m.hostname === hostFilter)
+          : snap.machines;
+        const rows = list.map((m) => ({
+          hostname: m.hostname,
+          role: m.role,
+          os: m.os,
+          arch: m.arch,
+          online: m.online,
+          lastSeenMs: m.lastSeenMs,
+          version: m.bridge?.version ?? "unknown",
+          commit: m.bridge?.commit ?? "unknown",
+          branch: m.bridge?.branch ?? null,
+          dirty: m.bridge?.dirty ?? null,
+          lastUpdateAt: m.bridge?.lastUpdateAt ?? null,
+          lastUpdateIso: m.bridge?.lastUpdateIso ?? null,
+          lastUpdateResult: m.bridge?.lastUpdateResult ?? "never",
+          lastUpdateBefore: m.bridge?.lastUpdateBefore ?? null,
+          lastUpdateAfter: m.bridge?.lastUpdateAfter ?? null,
+          lastUpdateInstall: m.bridge?.lastUpdateInstall ?? null,
+          lastUpdateRestarted: m.bridge?.lastUpdateRestarted ?? null,
+          lastUpdateError: m.bridge?.lastUpdateError ?? null,
+          lastLogError: m.bridge?.lastLogError ?? null,
+          pendingInstall: m.bridge?.pendingInstall ?? false,
+          pendingRestart: m.bridge?.pendingRestart ?? false,
+        }));
+        const onlineCommits = [
+          ...new Set(
+            rows
+              .filter((r) => r.online && r.commit && r.commit !== "unknown")
+              .map((r) => r.commit),
+          ),
+        ];
+        return {
+          ok: true,
+          data: {
+            local: snap.localHostname,
+            role: snap.role,
+            inSync: onlineCommits.length <= 1 && rows.every((r) => !r.online || r.commit !== "unknown"),
+            commits: onlineCommits,
+            machines: rows,
+          },
+        };
       }
 
       case "events_recent": {

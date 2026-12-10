@@ -13,6 +13,7 @@ import {
   type BridgeConfig,
   type BridgeEvent,
   type BridgeSnapshot,
+  type BridgeVersionInfo,
   type CustomWidget,
   type HostSection,
   type MachineInfo,
@@ -27,6 +28,7 @@ import {
 import type { LoadedPlugin } from "./loader.ts";
 import { BoardEngine, type SettleAction } from "./board.ts";
 import { BoardProgressMirror, extractSessionRefs, matchActorToLiveAgent } from "./mirror.ts";
+import { collectBridgeVersionInfo } from "./build-info.ts";
 
 const STATUS_RANK: Record<string, number> = {
   blocked: 0,
@@ -103,6 +105,7 @@ export class BridgeStore {
   private machineMeta: Partial<Pick<MachineInfo, "cpuPct" | "memPct" | "batteryPct" | "tailscaleIp" | "tailscaleName">> = {};
   private readonly resolvedCacheDir: string;
   private readonly resolvedStateDir: string;
+  private cachedBridgeVersion?: { info: BridgeVersionInfo; fetchedAt: number };
 
   constructor(config: BridgeConfig, plugins: LoadedPlugin[]) {
     this.config = config;
@@ -482,6 +485,16 @@ export class BridgeStore {
     return list;
   }
 
+  getLocalBridgeVersionInfo(force = false): BridgeVersionInfo {
+    const now = Date.now();
+    if (!force && this.cachedBridgeVersion && now - this.cachedBridgeVersion.fetchedAt < 60_000) {
+      return this.cachedBridgeVersion.info;
+    }
+    const info = collectBridgeVersionInfo({ stateDirectory: this.resolvedStateDir });
+    this.cachedBridgeVersion = { info, fetchedAt: now };
+    return info;
+  }
+
   getLocalNodeSnapshot(): NodeSnapshot {
     const agents: AgentItem[] = [];
     const recentAgents: AgentItem[] = [];
@@ -531,6 +544,7 @@ export class BridgeStore {
       batteryPct: this.machineMeta.batteryPct,
       agentCount: agents.length,
       attentionCount: attention.length,
+      bridge: this.getLocalBridgeVersionInfo(),
     };
 
     return {

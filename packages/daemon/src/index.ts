@@ -26,3 +26,10 @@ export {
   normalizeWorkspaceSlug,
   type MirrorObserveResult,
 } from "./mirror.ts";
+export {
+  collectBridgeVersionInfo,
+  defaultRepoRoot,
+  parseUpdateLogTail,
+  type CollectBridgeVersionOptions,
+  type ParsedUpdateLog,
+} from "./build-info.ts";

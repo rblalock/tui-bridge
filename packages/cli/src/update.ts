@@ -65,6 +65,39 @@ function clearMarker(path: string): void {
   }
 }
 
+export interface PersistedUpdateStatus {
+  at: number;
+  iso: string;
+  ok: boolean;
+  result: "noop" | "updated" | "failed";
+  before: string;
+  after: string;
+  install: "ran" | "skipped" | "failed" | "not-needed";
+  restarted: boolean;
+  error: string | null;
+}
+
+function writeUpdateStatus(dir: string, outcome: UpdateOutcome, lastError: string | null): void {
+  try {
+    mkdirSync(dir, { recursive: true });
+    const now = Date.now();
+    const record: PersistedUpdateStatus = {
+      at: now,
+      iso: new Date(now).toISOString(),
+      ok: outcome.ok,
+      result: outcome.result,
+      before: outcome.before ? outcome.before.slice(0, 7) : "",
+      after: outcome.after ? outcome.after.slice(0, 7) : "",
+      install: outcome.install,
+      restarted: outcome.restarted,
+      error: lastError,
+    };
+    writeFileSync(join(dir, "update-status.json"), `${JSON.stringify(record, null, 2)}\n`, "utf8");
+  } catch {
+    /* non-fatal status write failure */
+  }
+}
+
 /**
  * Unattended-safe update:
  * - refuses to touch a dirty tree or diverged history (logged, exit 1)
@@ -81,11 +114,13 @@ export async function performUpdate(opts: UpdateOptions): Promise<UpdateOutcome>
   const uid = opts.uid ?? (typeof process.getuid === "function" ? process.getuid() : 0);
   const env = opts.env ?? process.env;
   const messages: string[] = [];
+  let lastError: string | null = null;
   const say = (line: string) => {
     messages.push(line);
     opts.log?.(line);
   };
   const fail = (line: string) => {
+    lastError = line;
     messages.push(line);
     opts.logError?.(line);
   };
@@ -105,10 +140,15 @@ export async function performUpdate(opts: UpdateOptions): Promise<UpdateOutcome>
     messages,
   };
 
+  const finish = (): UpdateOutcome => {
+    writeUpdateStatus(dir, outcome, outcome.ok ? null : lastError);
+    return outcome;
+  };
+
   const headRes = await git(["rev-parse", "HEAD"]);
   if (!headRes.ok) {
     fail(`update failed: cannot read HEAD: ${headRes.stderr.trim()}`);
-    return outcome;
+    return finish();
   }
   const before = headRes.stdout.trim();
   outcome.before = before;
@@ -117,22 +157,22 @@ export async function performUpdate(opts: UpdateOptions): Promise<UpdateOutcome>
   const dirty = await git(["status", "--porcelain", "--untracked-files=no"]);
   if (!dirty.ok) {
     fail(`update failed: git status failed: ${dirty.stderr.trim()}`);
-    return outcome;
+    return finish();
   }
   if (dirty.stdout.trim()) {
     fail(`update skipped: working tree in ${opts.repoRoot} has local changes; leaving the daemon alone`);
-    return outcome;
+    return finish();
   }
 
   const fetch = await git(["fetch", "--quiet", "origin", "main"], 60_000);
   if (!fetch.ok) {
     fail(`update failed: git fetch failed: ${(fetch.stderr || fetch.stdout).trim()}`);
-    return outcome;
+    return finish();
   }
   const remoteRes = await git(["rev-parse", "origin/main"]);
   if (!remoteRes.ok) {
     fail(`update failed: cannot read origin/main: ${remoteRes.stderr.trim()}`);
-    return outcome;
+    return finish();
   }
   const remote = remoteRes.stdout.trim();
 
@@ -141,12 +181,12 @@ export async function performUpdate(opts: UpdateOptions): Promise<UpdateOutcome>
     const ff = await git(["merge-base", "--is-ancestor", before, remote]);
     if (!ff.ok) {
       fail(`update skipped: local main (${before.slice(0, 7)}) is ahead of or diverged from origin/main (${remote.slice(0, 7)}); leaving the daemon alone`);
-      return outcome;
+      return finish();
     }
     const pull = await git(["merge", "--ff-only", "origin/main"]);
     if (!pull.ok) {
       fail(`update failed: fast-forward failed: ${(pull.stderr || pull.stdout).trim()}; leaving the daemon alone`);
-      return outcome;
+      return finish();
     }
     after = (await git(["rev-parse", "HEAD"])).stdout.trim();
     outcome.after = after;
@@ -161,7 +201,7 @@ export async function performUpdate(opts: UpdateOptions): Promise<UpdateOutcome>
     outcome.ok = true;
     outcome.result = "noop";
     say(`already up to date at ${after.slice(0, 7)}`);
-    return outcome;
+    return finish();
   }
 
   // Decide whether dependencies changed. Compare from the oldest relevant commit so a
@@ -185,7 +225,7 @@ export async function performUpdate(opts: UpdateOptions): Promise<UpdateOutcome>
       writeMarker(installPendingPath, after);
       outcome.install = "failed";
       fail(`dependency install failed (will retry next run; daemon left running on previous code): ${(install.stderr || install.stdout).trim().slice(0, 800)}`);
-      return outcome;
+      return finish();
     }
     clearMarker(installPendingPath);
     outcome.install = "ran";
@@ -200,14 +240,14 @@ export async function performUpdate(opts: UpdateOptions): Promise<UpdateOutcome>
   if (restart === "failed") {
     writeMarker(restartPendingPath, after);
     fail("service restart failed (will retry next run)");
-    return outcome;
+    return finish();
   }
   clearMarker(restartPendingPath);
   outcome.restarted = restart === "restarted";
   say(restart === "restarted" ? "restarted tui-bridge daemon service" : "no tui-bridge service installed; nothing to restart");
   outcome.ok = true;
   outcome.result = "updated";
-  return outcome;
+  return finish();
 }
 
 const LOCK_STALE_MS = 15 * 60_000;

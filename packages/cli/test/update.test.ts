@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, it } from "node:test";
@@ -138,5 +138,37 @@ describe("tui-bridge update (unattended-safe)", () => {
   it("describes version with commit without launching the TUI", async () => {
     const v = await describeVersion(clone, exec);
     assert.match(v, /^tui-bridge unknown \([0-9a-f]+, main\)$/);
+  });
+
+  it("persists structured update-status.json on both failed and successful runs", async () => {
+    pushUpstream("app.ts", "status-test\n");
+    writeFileSync(join(clone, "app.ts"), "dirty-change\n");
+    const failed = await run();
+    assert.equal(failed.ok, false);
+    const statusPath = join(home, ".local", "state", "tui-bridge", "update-status.json");
+    assert.ok(existsSync(statusPath));
+    const failedRec = JSON.parse(readFileSync(statusPath, "utf8")) as {
+      ok: boolean;
+      result: string;
+      error: string | null;
+    };
+    assert.equal(failedRec.ok, false);
+    assert.equal(failedRec.result, "failed");
+    assert.match(failedRec.error ?? "", /local changes/);
+
+    git(clone, "checkout", "--", "app.ts");
+    const okRun = await run();
+    assert.equal(okRun.ok, true);
+    const okRec = JSON.parse(readFileSync(statusPath, "utf8")) as {
+      ok: boolean;
+      result: string;
+      before: string;
+      after: string;
+      error: string | null;
+    };
+    assert.equal(okRec.ok, true);
+    assert.equal(okRec.result, "updated");
+    assert.equal(okRec.error, null);
+    assert.notEqual(okRec.before, okRec.after);
   });
 });

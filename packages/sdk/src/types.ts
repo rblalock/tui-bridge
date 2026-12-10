@@ -317,6 +317,24 @@ export interface BridgeEvent {
   detail?: string;
 }
 
+export interface BridgeVersionInfo {
+  version: string;
+  commit: string;
+  branch?: string;
+  dirty?: boolean;
+  lastUpdateAt?: number;
+  lastUpdateIso?: string;
+  lastUpdateResult?: "noop" | "updated" | "failed" | "never";
+  lastUpdateBefore?: string;
+  lastUpdateAfter?: string;
+  lastUpdateInstall?: "ran" | "skipped" | "failed" | "not-needed";
+  lastUpdateRestarted?: boolean;
+  lastUpdateError?: string | null;
+  lastLogError?: string | null;
+  pendingInstall?: boolean;
+  pendingRestart?: boolean;
+}
+
 export interface MachineInfo {
   id: string;
   hostname: string;
@@ -332,6 +350,7 @@ export interface MachineInfo {
   batteryPct?: number | null;
   agentCount: number;
   attentionCount: number;
+  bridge?: BridgeVersionInfo;
 }
 
 export interface PluginHealth {
