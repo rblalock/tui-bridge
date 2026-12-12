@@ -638,7 +638,7 @@ export class BridgeMcpServer {
         {
           name: "board_task_settle",
           description:
-            "Settles a task (`complete` unblocks dependent tasks, `fail`, `release` returns to queue, `hold` escalates to human Attention Queue, `cancel`, `reopen`).",
+            "Settles a task (`complete` immediately when a batch/PR ships—open a new task for follow-up waves, `fail`, `release` returns to queue, `hold` when waiting on a human decision or future date so it leaves READY and surfaces in Attention Queue, `cancel`, `reopen`). Never leave finished or paused work sitting in `ready`.",
           inputSchema: {
             type: "object",
             properties: {
@@ -670,7 +670,7 @@ export class BridgeMcpServer {
         {
           name: "board_schedule",
           description:
-            "Schedules a delayed follow-up reminder on a thread (e.g. check CI in 5m), with optional wake target.",
+            "Schedules a delayed follow-up wake on a thread (e.g. check CI in 5m or revisit a deferred item on a future date via `runAtMs`/`inSec`); fires `schedule.fired` to wake thread watchers automatically. Pair with `hold` for future-dated waits instead of leaving tasks in `ready`.",
           inputSchema: {
             type: "object",
             properties: {
@@ -1274,7 +1274,7 @@ export class BridgeMcpServer {
             version: "0.2.0",
           },
           instructions:
-            "Query live AI agents, multi-machine host health, work lanes (Calendar/Todoist/GitHub), custom tabs/themes, AI usage/quotas, and the shared Coordination Board across your Tailscale fleet. Start with attention_queue or board_inbox. Coordination Board rules: (1) claim tasks with board_task_claim before editing; (2) reply on your board thread with board_reply at each milestone (phase done, merge, blocker, or decision needed); (3) settle with board_task_settle when finished; (4) always use the canonical thread ID returned by the board and pass your own `actor` handle.",
+            "Query live AI agents, multi-machine host health, work lanes (Calendar/Todoist/GitHub), custom tabs/themes, AI usage/quotas, and the shared Coordination Board across your Tailscale fleet. Start with attention_queue or board_inbox. Coordination Board rules: (1) claim tasks with board_task_claim before editing and renew long leases; (2) reply on your board thread with board_reply at each milestone (phase done, merge, blocker, or decision needed); (3) keep states honest with board_task_settle—settle `complete` as soon as a batch ships (open a new task for later waves), settle `hold` when waiting on a human decision, and use `board_schedule` + `hold` for future-dated waits instead of leaving paused work in `ready`; (4) always use the canonical thread ID returned by the board and pass your own `actor` handle.",
         },
       };
     }

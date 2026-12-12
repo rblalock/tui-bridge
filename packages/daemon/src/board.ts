@@ -439,6 +439,7 @@ export class BoardEngine {
   private readonly ownXorCursors = new Set<number>();
   private readonly pendingMsgReconcile = new Map<string, { threadId: string; author: string; body: string }>();
   private readonly watcherCooldowns = new Map<string, number>();
+  private readonly watcherTargetCooldowns = new Map<string, number>();
   private sweepTimer?: NodeJS.Timeout;
   private xorSyncTimer?: NodeJS.Timeout;
   private stopped = false;
@@ -2378,6 +2379,8 @@ export class BoardEngine {
           : "";
 
     const matched: Array<{ watcher: BoardWatcherConfig; thread: BoardThread | null }> = [];
+    const seenTargetsInEvent = new Set<string>();
+    const scopeKey = event.threadId || event.channel;
     for (const w of watchers) {
       if (w.actors && w.actors.length > 0 && !w.actors.some((a) => a.toLowerCase() === event.actor.toLowerCase())) continue;
       if (w.ignoreActors && w.ignoreActors.some((a) => a.toLowerCase() === event.actor.toLowerCase())) continue;
@@ -2429,11 +2432,19 @@ export class BoardEngine {
       if (w.ignoreMentions && w.ignoreMentions.length > 0) {
         if (w.ignoreMentions.some((m) => mentionsHandle(incomingText, m))) continue;
       }
-      const key = `${w.name}:${event.threadId || event.channel}`;
+      const targetScope = `${w.targetKind}:${w.target}:${scopeKey}`;
+      if (seenTargetsInEvent.has(targetScope)) continue;
+      const key =
+        event.type === "schedule.fired" ? `${w.name}:${scopeKey}:schedule` : `${w.name}:${scopeKey}`;
+      const targetEventKey = `${targetScope}:${event.type}`;
       const cooldownMs = Math.max(5, w.cooldownSec ?? 30) * 1000;
       const lastFired = this.watcherCooldowns.get(key) ?? 0;
       if (now - lastFired < cooldownMs) continue;
+      const lastTargetFired = this.watcherTargetCooldowns.get(targetEventKey) ?? 0;
+      if (now - lastTargetFired < cooldownMs) continue;
+      seenTargetsInEvent.add(targetScope);
       this.watcherCooldowns.set(key, now);
+      this.watcherTargetCooldowns.set(targetEventKey, now);
       matched.push({ watcher: w, thread: threadObj });
     }
     return matched;
@@ -2502,6 +2513,7 @@ export class BoardEngine {
     if (due.length === 0) return [];
 
     const fired: BoardSchedule[] = [];
+    const firedEvents: BoardEvent[] = [];
     const xorStmts: Array<{ sql: string; params: unknown[] }> = [];
     const updSql = `UPDATE board_schedules SET status = 'fired' WHERE id = ? AND status = 'pending'`;
     const upd = this.db.prepare(updSql);
@@ -2531,12 +2543,14 @@ export class BoardEngine {
       xorStmts.push({ sql: insMsgSql, params: [msgId, sch.threadId, body, now] });
       xorStmts.push({ sql: `UPDATE board_threads SET updated_at = ? WHERE id = ?`, params: [now, sch.threadId] });
 
-      const ev = this.appendEvent("schedule.fired", sch.channel, sch.threadId, msgId, sch.actor, {
+      const ev = this.appendEvent("schedule.fired", sch.channel, sch.threadId, msgId, "scheduler", {
         scheduleId: sch.id,
+        scheduledBy: sch.actor,
         prompt: sch.prompt,
         wakeTarget: sch.wakeTarget,
       }, now);
       xorStmts.push(ev.sqlStmt);
+      firedEvents.push(ev.event);
 
       fired.push(sch);
       const chRow = this.db
@@ -2555,7 +2569,9 @@ export class BoardEngine {
     }
 
     this.mirrorToXor(xorStmts);
-    if (fired.length > 0) this.onChange?.();
+    for (const ev of firedEvents) {
+      this.onChange?.(ev);
+    }
     return fired;
   }
 

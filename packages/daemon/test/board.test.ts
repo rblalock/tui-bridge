@@ -2187,4 +2187,91 @@ describe("@tui-bridge/daemon Coordination Board", () => {
       board.stop();
     }
   });
+
+  it("deduplicates overlapping watchers targeting the same URL and wakes thread participants on schedule.fired", async () => {
+    const firedEvents: Array<{ type: string; actor: string; matchedNames: string[] }> = [];
+    const board = new BoardEngine({
+      config: {
+        dbPath: ":memory:",
+        backend: "sqlite",
+        watchers: [
+          {
+            name: "spb-thread",
+            events: ["message.posted", "schedule.fired"],
+            participants: ["spb-bot"],
+            ignoreActors: ["spb-bot"],
+            targetKind: "webhook",
+            target: "https://example.com/hooks/spb",
+            cooldownSec: 15,
+          },
+          {
+            name: "spb-human-overlap",
+            events: ["message.posted"],
+            actors: ["alice"],
+            ignoreActors: ["spb-bot"],
+            targetKind: "webhook",
+            target: "https://example.com/hooks/spb",
+            cooldownSec: 15,
+          },
+          {
+            name: "grok-human",
+            events: ["message.posted"],
+            actors: ["alice"],
+            ignoreActors: ["grok-bot"],
+            targetKind: "webhook",
+            target: "https://example.com/hooks/grok",
+            cooldownSec: 15,
+          },
+        ],
+      },
+      onChange: (ev) => {
+        if (!ev) return;
+        const matches = board.matchWatchers(ev);
+        firedEvents.push({
+          type: ev.type,
+          actor: ev.actor,
+          matchedNames: matches.map((m) => m.watcher.name),
+        });
+      },
+    });
+    await board.start();
+    try {
+      const th = board.createThread({
+        channel: "tasks",
+        kind: "task",
+        title: "Queue Dec 30 recap",
+        body: "Deferred until Dec 29",
+        author: "spb-bot",
+        assignee: "spb-bot",
+      }).thread;
+
+      firedEvents.length = 0;
+
+      // 1. Human reply matches BOTH spb-thread AND spb-human-overlap (same URL) + grok-human (different URL)
+      //    -> target dedupe must fire spb ONCE and grok ONCE (never double-firing spb!)
+      board.reply(th.id, { author: "alice", body: "manage this please" });
+      assert.equal(firedEvents.length, 1);
+      assert.deepEqual(firedEvents[0]!.matchedNames, ["spb-thread", "grok-human"]);
+
+      // 2. Schedule follow-up set by spb-bot -> when due, schedule.fired emits actor="scheduler"
+      //    so spb-thread wakes spb-bot cleanly despite ignoreActors=["spb-bot"]!
+      firedEvents.length = 0;
+      const runAtMs = Date.now() - 1000;
+      board.scheduleFollowUp({
+        threadId: th.id,
+        actor: "spb-bot",
+        prompt: "Re-pull 2026 numbers and queue Dec 30 recap",
+        runAtMs,
+      });
+      firedEvents.length = 0;
+      const due = board.fireDueSchedules(Date.now());
+      assert.equal(due.length, 1);
+      assert.equal(firedEvents.length, 1);
+      assert.equal(firedEvents[0]!.type, "schedule.fired");
+      assert.equal(firedEvents[0]!.actor, "scheduler");
+      assert.deepEqual(firedEvents[0]!.matchedNames, ["spb-thread"]);
+    } finally {
+      board.stop();
+    }
+  });
 });
