@@ -1,9 +1,17 @@
 import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, it } from "node:test";
 import { deflateSync } from "node:zlib";
 import { decodePngRgba, degreesToCompass } from "../src/custom/weather.ts";
 import { buildXorDashboard, summarizeKvEntry } from "../src/custom/xor.ts";
-import { buildVercelDashboard, summarizeVercelUsage } from "../src/custom/vercel.ts";
+import {
+  buildVercelDashboard,
+  isVercelTokenExpiringSoon,
+  resolveVercelCliBinary,
+  summarizeVercelUsage,
+} from "../src/custom/vercel.ts";
 import { buildPostHogDashboard } from "../src/custom/posthog.ts";
 
 function makeTinyRgbaPng(width: number, height: number, pixels: Uint8Array): Buffer {
@@ -309,6 +317,31 @@ describe("@tui-bridge/plugins Weather & XOR", () => {
     assert.ok(attention.some((a) => a.title.includes("acme-web") && a.severity === "high"));
     assert.ok(attention.some((a) => a.title.includes("acme.example.com") && a.severity === "high"));
     assert.ok(attention.some((a) => a.title.includes("Functions") && a.severity === "high"));
+  });
+
+  it("detects expiring Vercel CLI OAuth tokens (seconds & ms) and resolves pnpm-installed vercel CLI", () => {
+    const nowMs = 1_797_100_000_000;
+    const nowSec = Math.floor(nowMs / 1000);
+    // Unix seconds (Vercel CLI auth.json format)
+    assert.equal(isVercelTokenExpiringSoon(nowSec - 60, nowMs), true);
+    assert.equal(isVercelTokenExpiringSoon(nowSec + 120, nowMs), true); // within 5m buffer
+    assert.equal(isVercelTokenExpiringSoon(nowSec + 3600, nowMs), false);
+    // Unix milliseconds
+    assert.equal(isVercelTokenExpiringSoon(nowMs + 60_000, nowMs), true);
+    assert.equal(isVercelTokenExpiringSoon(nowMs + 3_600_000, nowMs), false);
+    assert.equal(isVercelTokenExpiringSoon(undefined, nowMs), false);
+
+    // Finds ~/.local/share/pnpm/vercel even when not on PATH
+    const fakeHome = mkdtempSync(join(tmpdir(), "tui-bridge-vercel-bin-"));
+    try {
+      const pnpmBin = join(fakeHome, ".local", "share", "pnpm");
+      mkdirSync(pnpmBin, { recursive: true });
+      const shim = join(pnpmBin, "vercel");
+      writeFileSync(shim, "#!/bin/sh\nexit 0\n");
+      assert.equal(resolveVercelCliBinary(fakeHome), shim);
+    } finally {
+      rmSync(fakeHome, { recursive: true, force: true });
+    }
   });
 
   it("builds PostHog dashboard cards with geo worldMap, Web Vitals, errors, and flags", () => {

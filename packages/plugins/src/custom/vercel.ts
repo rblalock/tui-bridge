@@ -1,6 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import {
   definePlugin,
   formatAge,
@@ -241,13 +241,60 @@ function resolveVercelToken(cfg: Record<string, unknown>): { token: string; from
   return readVercelCliAuth();
 }
 
+/** Returns true when a Vercel CLI OAuth `expiresAt` (Unix seconds or ms) is expired or within `bufferMs`. */
+export function isVercelTokenExpiringSoon(
+  expiresAt?: number,
+  nowMs = Date.now(),
+  bufferMs = 5 * 60_000,
+): boolean {
+  if (typeof expiresAt !== "number" || !Number.isFinite(expiresAt) || expiresAt <= 0) return false;
+  const expMs = expiresAt > 1e12 ? expiresAt : expiresAt * 1000;
+  return nowMs + bufferMs >= expMs;
+}
+
+/** Finds the `vercel` CLI binary even under minimal systemd/launchd PATH environments. */
+export function resolveVercelCliBinary(home = homedir()): string {
+  const candidates = [
+    join(home, ".local", "share", "pnpm", "vercel"),
+    join(home, ".local", "bin", "vercel"),
+    join(home, ".local", "share", "mise", "shims", "vercel"),
+    "/opt/homebrew/bin/vercel",
+    "/usr/local/bin/vercel",
+  ];
+  for (const p of candidates) {
+    if (existsSync(p)) return p;
+  }
+  return "vercel";
+}
+
+let refreshInFlight: Promise<string | null> | null = null;
+
 async function refreshVercelCliToken(): Promise<string | null> {
-  // Vercel CLI silently refreshes OAuth tokens in auth.json on `vercel whoami`
-  await safeExec("vercel", ["whoami"], {
-    timeoutMs: 6000,
-    env: { ...process.env, CI: "1", NO_UPDATE_NOTIFIER: "1" },
+  if (refreshInFlight) return refreshInFlight;
+  refreshInFlight = (async () => {
+    const home = homedir();
+    const bin = resolveVercelCliBinary(home);
+    const extraPath = [
+      dirname(process.execPath),
+      join(home, ".local", "share", "pnpm"),
+      join(home, ".local", "bin"),
+      join(home, ".local", "share", "mise", "shims"),
+      "/opt/homebrew/bin",
+      "/usr/local/bin",
+      process.env["PATH"] || "",
+    ]
+      .filter(Boolean)
+      .join(":");
+    // Vercel CLI silently refreshes OAuth tokens in auth.json on `vercel whoami`
+    await safeExec(bin, ["whoami"], {
+      timeoutMs: 8000,
+      env: { ...process.env, PATH: extraPath, CI: "1", NO_UPDATE_NOTIFIER: "1" },
+    });
+    return readVercelCliAuth()?.token ?? null;
+  })().finally(() => {
+    refreshInFlight = null;
   });
-  return readVercelCliAuth()?.token ?? null;
+  return refreshInFlight;
 }
 
 async function vercelGet<T>(
@@ -1009,6 +1056,12 @@ export const vercelPlugin = definePlugin({
       readVercelCliCurrentTeam();
 
     try {
+      // Proactively refresh expiring Vercel CLI OAuth tokens before hitting the API
+      if (auth.fromCli && isVercelTokenExpiringSoon(auth.expiresAt)) {
+        const refreshed = await refreshVercelCliToken();
+        if (refreshed) auth.token = refreshed;
+      }
+
       let teamLabel = "";
       let teamSlug = "";
       if (!teamId) {
@@ -1033,6 +1086,25 @@ export const vercelPlugin = definePlugin({
         vercelGet<{ data?: VercelUsageBuildDay[] }>(`/v2/usage?${usageRange}&type=builds`, auth, teamId || undefined),
         vercelGet<{ events?: VercelActivityEvent[] }>("/v3/events?limit=14", auth, teamId || undefined),
       ]);
+
+      if (!projRes.ok && !depRes.ok) {
+        const isAuthErr = projRes.status === 401 || projRes.status === 403 || depRes.status === 401 || depRes.status === 403;
+        const baseErr = projRes.error || depRes.error || "Vercel API request failed";
+        return {
+          customWidgets: [
+            {
+              id: "vercel-deploys",
+              pluginId: "vercel",
+              title: "VERCEL",
+              defaultTab,
+              priority: 10,
+              error: isAuthErr
+                ? `${baseErr} — run \`vercel login\` or set VERCEL_TOKEN`
+                : baseErr,
+            },
+          ],
+        };
+      }
 
       if (teamsRes?.ok && teamsRes.data?.teams && teamId) {
         const matched = teamsRes.data.teams.find((t) => t.id === teamId || t.slug === teamId);
