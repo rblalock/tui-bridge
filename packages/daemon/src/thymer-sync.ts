@@ -565,23 +565,34 @@ export class ThymerBoardSync {
             }
           }
 
-          // 2. Forward title & property diff sync
+          // 2. Forward title & property sync (fingerprinted so list_records partial projections never churn writes)
           let changed = false;
-          if ((existing.name || "").trim() !== thread.title.trim()) {
-            await this.client.callTool("update_record", {
-              workspace,
-              record: existing.guid,
-              title: thread.title,
-            });
-            changed = true;
-          }
-
           const desiredProps = buildThreadProperties(thread);
-          for (const [propName, desiredVal] of Object.entries(desiredProps)) {
-            if (propName === "Updated") continue; // avoid churning datetime formatting differences on every poll
-            const currentVal = extractThymerPropertyString(existing.properties?.[propName], this.choiceIdToLabel);
-            const desiredStr = String(desiredVal ?? "");
-            if (currentVal.toLowerCase() !== desiredStr.toLowerCase()) {
+          const { Updated: _ignoredUpdated, ...stableProps } = desiredProps;
+          const fingerprint = JSON.stringify({ title: thread.title.trim(), props: stableProps });
+          const lastFingerprint = this.board.getSyncMeta(`thymer_hash:${thread.id}`);
+
+          if (lastFingerprint !== fingerprint) {
+            if ((existing.name || "").trim() !== thread.title.trim()) {
+              await this.client.callTool("update_record", {
+                workspace,
+                record: existing.guid,
+                title: thread.title,
+              });
+              changed = true;
+            }
+
+            const existingHasProp = (name: string) =>
+              existing.properties != null && Object.prototype.hasOwnProperty.call(existing.properties, name);
+
+            for (const [propName, desiredVal] of Object.entries(stableProps)) {
+              const desiredStr = String(desiredVal ?? "");
+              if (existingHasProp(propName)) {
+                const currentVal = extractThymerPropertyString(existing.properties?.[propName], this.choiceIdToLabel);
+                if (currentVal.toLowerCase() === desiredStr.toLowerCase()) continue;
+              } else if (!desiredStr && lastFingerprint === null) {
+                continue;
+              }
               await this.client.callTool("update_record_property", {
                 workspace,
                 record: existing.guid,
@@ -629,6 +640,7 @@ export class ThymerBoardSync {
 
           this.board.setSyncMeta(`thymer_rec:${thread.id}`, existing.guid);
           this.board.setSyncMeta(`thymer_status:${thread.id}`, thread.status);
+          this.board.setSyncMeta(`thymer_hash:${thread.id}`, fingerprint);
           const newestMsg = messages[messages.length - 1];
           if (newestMsg) {
             this.board.setSyncMeta(`thymer_last_msg:${thread.id}`, newestMsg.id);
@@ -667,6 +679,11 @@ export class ThymerBoardSync {
             });
             this.board.setSyncMeta(`thymer_rec:${thread.id}`, recGuid);
             this.board.setSyncMeta(`thymer_status:${thread.id}`, thread.status);
+            const { Updated: _u, ...stableCreated } = desiredProps;
+            this.board.setSyncMeta(
+              `thymer_hash:${thread.id}`,
+              JSON.stringify({ title: thread.title.trim(), props: stableCreated }),
+            );
             const newestMsg = messages[messages.length - 1];
             if (newestMsg) {
               this.board.setSyncMeta(`thymer_last_msg:${thread.id}`, newestMsg.id);
@@ -691,6 +708,7 @@ export class ThymerBoardSync {
         }
         this.board.deleteSyncMeta(`thymer_rec:${threadId}`);
         this.board.deleteSyncMeta(`thymer_status:${threadId}`);
+        this.board.deleteSyncMeta(`thymer_hash:${threadId}`);
         this.board.deleteSyncMeta(`thymer_last_msg:${threadId}`);
       }
 
