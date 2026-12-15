@@ -269,19 +269,47 @@ export function createHttpXorMemoryTransport(
 
   return {
     async listNotes(limit) {
-      const resp = await fetch(`${cleanBase}/v1/sql_read`, {
-        method: "POST",
-        headers,
-        body: JSON.stringify({ project, database, op: "notes_list", limit }),
-        signal: AbortSignal.timeout(10_000),
-      });
-      if (!resp.ok) throw new Error(`XOR notes_list HTTP ${resp.status}`);
-      const json = (await resp.json()) as Record<string, unknown>;
-      const dataObj = (json["data"] as Record<string, unknown> | undefined) ?? json;
-      const rawNotes =
-        (Array.isArray(dataObj["notes"]) ? dataObj["notes"] : null) ??
-        (Array.isArray(json["notes"]) ? json["notes"] : []);
-      return rawNotes as SharedMemoryNote[];
+      const collected: SharedMemoryNote[] = [];
+      const seen = new Set<number>();
+      let beforeId: number | undefined;
+      for (let page = 0; page < 6 && collected.length < limit; page++) {
+        const remaining = limit - collected.length;
+        const resp = await fetch(`${cleanBase}/v1/sql_read`, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({
+            project,
+            database,
+            op: "notes_list",
+            limit: Math.min(remaining, 50),
+            ...(beforeId ? { before_id: beforeId } : {}),
+          }),
+          signal: AbortSignal.timeout(10_000),
+        });
+        if (!resp.ok) throw new Error(`XOR notes_list HTTP ${resp.status}`);
+        const json = (await resp.json()) as Record<string, unknown>;
+        const untrusted = (json["untrusted_content"] as Record<string, unknown> | undefined) ?? undefined;
+        const untrustedData = (untrusted?.["data"] as Record<string, unknown> | undefined) ?? undefined;
+        const dataObj = (json["data"] as Record<string, unknown> | undefined) ?? json;
+        const rawNotes = (
+          (Array.isArray(untrustedData?.["notes"]) ? untrustedData["notes"] : null) ??
+          (Array.isArray(dataObj["notes"]) ? dataObj["notes"] : null) ??
+          (Array.isArray(json["notes"]) ? json["notes"] : [])
+        ) as SharedMemoryNote[];
+        for (const n of rawNotes) {
+          if (n && typeof n.id === "number" && !seen.has(n.id)) {
+            seen.add(n.id);
+            collected.push(n);
+          }
+        }
+        const fields = (json["fields"] as Record<string, unknown> | undefined) ?? undefined;
+        const nextBefore = Number(fields?.["next_before_id"] ?? 0);
+        if (!fields?.["truncated"] || !Number.isFinite(nextBefore) || nextBefore <= 0 || rawNotes.length === 0) {
+          break;
+        }
+        beforeId = nextBefore;
+      }
+      return collected.slice(0, limit);
     },
     async saveNote(input) {
       const resp = await fetch(`${cleanBase}/v1/sql_write`, {
