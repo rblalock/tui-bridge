@@ -1,7 +1,17 @@
 export { loadAllPlugins, type LoadedPlugin } from "./loader.ts";
 export { BridgeStore, signStandardWebhook, type RemoteActionDispatcher } from "./store.ts";
 export { BridgeMcpServer } from "./mcp.ts";
-export { BridgeDaemon } from "./server.ts";
+export { BridgeDaemon, resolveCorsOrigin } from "./server.ts";
+export {
+  ThymerBoardSync,
+  ThymerMcpClient,
+  buildThreadProperties,
+  extractThymerPropertyString,
+  formatThreadMessageMarkdown,
+  mapThymerStatusToSettleAction,
+  type ThymerSyncRunResult,
+  type ThymerSyncStatus,
+} from "./thymer-sync.ts";
 export {
   BoardEngine,
   createHttpXorSqlTransport,

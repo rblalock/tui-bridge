@@ -28,6 +28,7 @@ import {
 import type { LoadedPlugin } from "./loader.ts";
 import { BoardEngine, type SettleAction } from "./board.ts";
 import { BoardProgressMirror, extractSessionRefs, matchActorToLiveAgent } from "./mirror.ts";
+import { ThymerBoardSync } from "./thymer-sync.ts";
 import { collectBridgeVersionInfo } from "./build-info.ts";
 
 const STATUS_RANK: Record<string, number> = {
@@ -93,6 +94,7 @@ export class BridgeStore {
   readonly hostname: string;
   readonly board?: BoardEngine;
   readonly boardMirror?: BoardProgressMirror;
+  readonly thymerSync?: ThymerBoardSync;
   private readonly pluginStates = new Map<string, PluginState>();
   private readonly remoteNodes = new Map<string, { snapshot: NodeSnapshot; online: boolean; lastSeenMs: number }>();
   private readonly prevAgentStatuses = new Map<string, AgentStatus>();
@@ -144,6 +146,7 @@ export class BridgeStore {
             );
             this.dispatchBoardWatchers(ev);
           }
+          this.thymerSync?.scheduleSync();
           this.emitChange();
         },
         onScheduleFired: (sch, ch) => {
@@ -162,6 +165,9 @@ export class BridgeStore {
         },
       });
       this.boardMirror = new BoardProgressMirror(this.board, config.board?.mirror);
+      if (config.board?.thymer?.enabled) {
+        this.thymerSync = new ThymerBoardSync(this.board, config.board.thymer);
+      }
     }
   }
 
@@ -225,6 +231,7 @@ export class BridgeStore {
     if (this.board) {
       initJobs.push(this.board.start());
     }
+    this.thymerSync?.start();
     for (const [id, st] of this.pluginStates) {
       if (!st.enabled) continue;
       // Spoke nodes skip account-scoped plugins if connected to a hub? No—run them if configured locally,
@@ -236,6 +243,7 @@ export class BridgeStore {
   }
 
   stop(): void {
+    this.thymerSync?.stop();
     this.boardMirror?.stop();
     this.board?.stop();
     for (const st of this.pluginStates.values()) {
@@ -1018,10 +1026,24 @@ export class BridgeStore {
         }
         case "sync": {
           const res = await this.board.syncFromXor();
+          this.thymerSync?.scheduleSync(250);
           return {
             ok: !res.error,
             message: res.error ? `XOR sync error: ${res.error}` : `Synced ${res.merged} remote thread(s) from XOR`,
             data: res,
+          };
+        }
+        case "thymer_sync": {
+          if (!this.thymerSync) {
+            return { ok: false, message: "Thymer Board sync is not enabled ([board.thymer] enabled = true)" };
+          }
+          const res = await this.thymerSync.syncNow();
+          return {
+            ok: res.ok,
+            message: res.ok
+              ? `Thymer sync ok (+${res.created} created, ${res.updated} updated, ${res.settledFromThymer} settled)`
+              : `Thymer sync failed: ${res.error}`,
+            data: { ...res, status: this.thymerSync.getStatus() },
           };
         }
         case "spawn_herdr": {

@@ -524,7 +524,19 @@ export class BoardEngine {
     }
   }
 
-  private setSyncMeta(key: string, value: string): void {
+  getSyncMeta(key: string): string | null {
+    if (this.stopped) return null;
+    try {
+      const row = this.db.prepare(`SELECT value FROM board_sync_meta WHERE key = ?`).get(key) as
+        | { value?: string }
+        | undefined;
+      return typeof row?.value === "string" ? row.value : null;
+    } catch {
+      return null;
+    }
+  }
+
+  setSyncMeta(key: string, value: string): void {
     if (this.stopped) return;
     try {
       this.db
@@ -532,6 +544,28 @@ export class BoardEngine {
         .run(key, value);
     } catch {
       // ignore meta write errors
+    }
+  }
+
+  deleteSyncMeta(key: string): void {
+    if (this.stopped) return;
+    try {
+      this.db.prepare(`DELETE FROM board_sync_meta WHERE key = ?`).run(key);
+    } catch {
+      // ignore meta delete errors
+    }
+  }
+
+  listSyncMeta(prefix: string): Array<{ key: string; value: string }> {
+    if (this.stopped) return [];
+    try {
+      const rows = this.db
+        .prepare(`SELECT key, value FROM board_sync_meta WHERE key LIKE ?`)
+        .all(`${prefix}%`) as Array<{ key?: string; value?: string }>;
+      return rows
+        .filter((r): r is { key: string; value: string } => typeof r.key === "string" && typeof r.value === "string");
+    } catch {
+      return [];
     }
   }
 

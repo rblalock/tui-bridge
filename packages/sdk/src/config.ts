@@ -8,6 +8,7 @@ import type {
   BoardChannelConfig,
   BoardChannelMode,
   BoardMirrorConfig,
+  BoardThymerConfig,
   BoardWatcherConfig,
   BridgeConfig,
   CustomThemeConfig,
@@ -429,6 +430,33 @@ export function loadConfig(explicitPath?: string): BridgeConfig {
     ),
   };
 
+  const thymerSection = asRecord(boardSection["thymer"]);
+  const boardThymer: BoardThymerConfig = {
+    enabled: thymerSection["enabled"] === true,
+    mcpUrl: asString(
+      process.env["TUI_BRIDGE_THYMER_MCP_URL"] || thymerSection["mcp_url"] || thymerSection["mcpUrl"],
+      "http://127.0.0.1:13100/mcp",
+    ).trim(),
+    workspace: asString(thymerSection["workspace"]).trim() || undefined,
+    organization: asString(thymerSection["organization"]).trim() || undefined,
+    collection: asString(thymerSection["collection"], "Board").trim() || "Board",
+    syncIntervalMs: Math.max(
+      5_000,
+      asNumber(thymerSection["sync_interval_ms"] ?? thymerSection["syncIntervalMs"], 15_000),
+    ),
+    syncCompletedLimit: Math.max(
+      0,
+      Math.min(
+        500,
+        Math.round(
+          asNumber(thymerSection["sync_completed_limit"] ?? thymerSection["syncCompletedLimit"], 40),
+        ),
+      ),
+    ),
+  };
+
+  const rawCorsOrigins = asStringArray(daemon["cors_origins"] ?? daemon["corsOrigins"]);
+
   return {
     machineName,
     role,
@@ -437,6 +465,7 @@ export function loadConfig(explicitPath?: string): BridgeConfig {
     socketPath: asString(process.env["TUI_BRIDGE_SOCKET"] || daemon["socket"], defaultSocketPath()),
     hubUrl,
     authToken,
+    corsOrigins: rawCorsOrigins.length > 0 ? rawCorsOrigins : undefined,
     mcp: {
       enabled: mcp["enabled"] !== false,
       allowActions: asStringArray(mcp["allow_actions"] ?? mcp["allowActions"]),
@@ -496,6 +525,7 @@ export function loadConfig(explicitPath?: string): BridgeConfig {
       channels: boardChannels.length > 0 ? boardChannels : undefined,
       watchers: boardWatchers.length > 0 ? boardWatchers : undefined,
       mirror: boardMirror,
+      thymer: boardThymer,
     },
   };
 }

@@ -635,6 +635,23 @@ export interface BoardMirrorConfig {
   maxChars: number;
 }
 
+export interface BoardThymerConfig {
+  /** Sync Coordination Board threads into a native Thymer collection via Thymer Desktop local MCP (default false). */
+  enabled: boolean;
+  /** Local Thymer Desktop MCP URL (default "http://127.0.0.1:13100/mcp"). */
+  mcpUrl: string;
+  /** Optional Thymer workspace GUID (auto-discovered via list_workspaces when omitted). */
+  workspace?: string;
+  /** Optional Thymer organization hostname when multiple orgs are connected. */
+  organization?: string;
+  /** Target Thymer collection name or GUID (default "Board"). */
+  collection: string;
+  /** Periodic reconciliation and reverse Kanban status sync interval in ms (default 15000). */
+  syncIntervalMs: number;
+  /** Max number of completed/canceled/failed threads to keep synced in Thymer (default 40). */
+  syncCompletedLimit: number;
+}
+
 export interface BoardConfig {
   enabled: boolean;
   backend: BoardBackendKind;
@@ -649,6 +666,7 @@ export interface BoardConfig {
   channels?: BoardChannelConfig[];
   watchers?: BoardWatcherConfig[];
   mirror?: BoardMirrorConfig;
+  thymer?: BoardThymerConfig;
 }
 
 export type TabLayoutMode = "auto" | "columns" | "grid" | "rows";
@@ -735,6 +753,8 @@ export interface BridgeConfig {
   socketPath: string;
   hubUrl: string;
   authToken: string;
+  /** Allowed browser CORS origins for HTTP /api/* endpoints (supports wildcards like "https://*.thymer.com"). */
+  corsOrigins?: string[];
   mcp: {
     enabled: boolean;
     allowActions: string[];

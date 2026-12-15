@@ -53,6 +53,54 @@ function isAuthorized(req: IncomingMessage, authToken: string): boolean {
   return tokensEqual(extractBearerToken(req), authToken);
 }
 
+const DEFAULT_CORS_ORIGINS = [
+  "https://thymer.com",
+  "https://*.thymer.com",
+  "http://localhost:*",
+  "http://127.0.0.1:*",
+  "https://localhost:*",
+  "https://127.0.0.1:*",
+];
+
+/**
+ * Matches a browser Origin header against configured allowlist patterns.
+ * Supports exact matches, "*", subdomain wildcards ("https://*.example.com"),
+ * and port wildcards ("http://localhost:*").
+ */
+export function resolveCorsOrigin(origin: string | undefined, configured?: string[]): string | null {
+  if (!origin || typeof origin !== "string") return null;
+  const trimmed = origin.trim();
+  if (!trimmed) return null;
+  const patterns = configured && configured.length > 0 ? configured : DEFAULT_CORS_ORIGINS;
+  for (const rawPattern of patterns) {
+    const pattern = rawPattern.trim();
+    if (!pattern) continue;
+    if (pattern === "*") return trimmed;
+    if (pattern.toLowerCase() === trimmed.toLowerCase()) return trimmed;
+    if (pattern.includes("*")) {
+      const escaped = pattern
+        .split("*")
+        .map((part) => part.replace(/[.+?^${}()|[\]\\]/g, "\\$&"))
+        .join("[^/]+");
+      const re = new RegExp(`^${escaped}$`, "i");
+      if (re.test(trimmed)) return trimmed;
+    }
+  }
+  return null;
+}
+
+function applyCorsHeaders(req: IncomingMessage, res: ServerResponse, configured?: string[]): boolean {
+  const origin = typeof req.headers["origin"] === "string" ? req.headers["origin"] : undefined;
+  const allowed = resolveCorsOrigin(origin, configured);
+  if (!allowed) return false;
+  res.setHeader("Access-Control-Allow-Origin", allowed);
+  res.setHeader("Vary", "Origin");
+  res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+  res.setHeader("Access-Control-Allow-Headers", "Authorization, Content-Type, Accept, Mcp-Session-Id");
+  res.setHeader("Access-Control-Max-Age", "86400");
+  return true;
+}
+
 function isLoopbackBind(bindHost: string): boolean {
   return bindHost === "127.0.0.1" || bindHost === "::1" || bindHost === "localhost";
 }
@@ -292,6 +340,18 @@ export class BridgeDaemon {
 
   private async handleHttp(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const url = new URL(req.url || "/", "http://localhost");
+    const corsApplied = applyCorsHeaders(req, res, this.config.corsOrigins);
+
+    if (req.method === "OPTIONS") {
+      if (corsApplied) {
+        res.writeHead(204);
+        res.end();
+      } else {
+        res.writeHead(403, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "Origin not allowed" }));
+      }
+      return;
+    }
 
     if (url.pathname === "/health") {
       res.writeHead(200, { "Content-Type": "application/json" });
@@ -385,6 +445,31 @@ export class BridgeDaemon {
     if (url.pathname === "/api/board/snapshot" && req.method === "GET") {
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(JSON.stringify(this.store.board?.getSnapshot() ?? { enabled: false }));
+      return;
+    }
+
+    if (url.pathname === "/api/board/threads" && req.method === "GET") {
+      if (!this.store.board) {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: false, threads: [], total: 0, count: 0, hasMore: false }));
+        return;
+      }
+      const sp = url.searchParams;
+      const limit = Math.max(1, Math.min(200, Number(sp.get("limit") ?? "60") || 60));
+      const offset = Math.max(0, Number(sp.get("offset") ?? "0") || 0);
+      const resSearch = this.store.board.searchThreads({
+        channel: sp.get("channel") || undefined,
+        kind: (sp.get("kind") as "task" | "proposal" | "discussion" | null) || undefined,
+        status: (sp.get("status") as any) || undefined,
+        assignee: sp.get("assignee") || undefined,
+        author: sp.get("author") || undefined,
+        participant: sp.get("participant") || undefined,
+        q: sp.get("q") || undefined,
+        limit,
+        offset,
+      });
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: true, cursor: this.store.board.getLatestCursor(), ...resSearch }));
       return;
     }
 
