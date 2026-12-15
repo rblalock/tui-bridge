@@ -83,21 +83,28 @@ const KIND_TO_LABEL: Record<BoardThreadKind, string> = {
  * Thymer MCP returns either raw values or `[type, payload]` tuples (e.g. `["text", "thr_123"]`,
  * `["choice", "Ready"]`, `["choice", { label: "Ready" }]`, `["number", 5]`).
  */
-export function extractThymerPropertyString(raw: unknown): string {
+export function extractThymerPropertyString(
+  raw: unknown,
+  choiceIdToLabel?: ReadonlyMap<string, string>,
+): string {
   if (raw === null || raw === undefined) return "";
-  if (typeof raw === "string") return raw.trim();
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    return choiceIdToLabel?.get(trimmed) ?? trimmed;
+  }
   if (typeof raw === "number" || typeof raw === "boolean") return String(raw);
   if (Array.isArray(raw)) {
     if (raw.length === 2 && typeof raw[0] === "string") {
-      return extractThymerPropertyString(raw[1]);
+      return extractThymerPropertyString(raw[1], choiceIdToLabel);
     }
-    return raw.map((x) => extractThymerPropertyString(x)).filter(Boolean).join(", ");
+    return raw.map((x) => extractThymerPropertyString(x, choiceIdToLabel)).filter(Boolean).join(", ");
   }
   if (typeof raw === "object") {
     const obj = raw as Record<string, unknown>;
     for (const key of ["label", "value", "text", "url", "href", "formatted", "d", "name"]) {
       if (typeof obj[key] === "string" && obj[key].trim()) {
-        return obj[key].trim();
+        const val = obj[key].trim();
+        return choiceIdToLabel?.get(val) ?? val;
       }
     }
   }
@@ -322,6 +329,7 @@ export class ThymerBoardSync {
   private connected = false;
   private workspaceGuid?: string;
   private collectionGuid?: string;
+  private choiceIdToLabel = new Map<string, string>();
   private syncedCount = 0;
   private lastSyncAt?: number;
   private lastError?: string;
@@ -420,6 +428,27 @@ export class ThymerBoardSync {
       }
       col = found.guid;
       this.collectionGuid = col;
+      // Load choice option ID -> label map so choice properties diff & reverse-sync accurately
+      try {
+        const cfgResp = await this.client.callTool<{
+          config?: string | { fields?: Array<{ choices?: Array<{ id?: string; label?: string }> }> };
+        }>("get_collection_config_json", { workspace: ws, collection: col });
+        const parsedCfg =
+          typeof cfgResp.config === "string"
+            ? (JSON.parse(cfgResp.config) as { fields?: Array<{ choices?: Array<{ id?: string; label?: string }> }> })
+            : cfgResp.config;
+        const map = new Map<string, string>();
+        for (const field of parsedCfg?.fields ?? []) {
+          for (const ch of field.choices ?? []) {
+            if (typeof ch.id === "string" && typeof ch.label === "string" && ch.id && ch.label) {
+              map.set(ch.id, ch.label);
+            }
+          }
+        }
+        this.choiceIdToLabel = map;
+      } catch {
+        // Optional — if older MCP doesn't expose config, fall back to raw labels
+      }
     }
 
     return { workspace: ws, collection: col };
@@ -511,7 +540,10 @@ export class ThymerBoardSync {
           const lastSyncedStatus = this.board.getSyncMeta(`thymer_status:${thread.id}`) as
             | BoardThreadStatus
             | null;
-          const thymerStatusRaw = extractThymerPropertyString(existing.properties?.["Status"]).toLowerCase();
+          const thymerStatusRaw = extractThymerPropertyString(
+            existing.properties?.["Status"],
+            this.choiceIdToLabel,
+          ).toLowerCase();
           const thymerStatus = LABEL_TO_STATUS[thymerStatusRaw];
           if (
             thymerStatus &&
@@ -547,7 +579,7 @@ export class ThymerBoardSync {
           const desiredProps = buildThreadProperties(thread);
           for (const [propName, desiredVal] of Object.entries(desiredProps)) {
             if (propName === "Updated") continue; // avoid churning datetime formatting differences on every poll
-            const currentVal = extractThymerPropertyString(existing.properties?.[propName]);
+            const currentVal = extractThymerPropertyString(existing.properties?.[propName], this.choiceIdToLabel);
             const desiredStr = String(desiredVal ?? "");
             if (currentVal.toLowerCase() !== desiredStr.toLowerCase()) {
               await this.client.callTool("update_record_property", {

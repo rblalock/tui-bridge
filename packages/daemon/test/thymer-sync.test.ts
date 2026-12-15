@@ -165,8 +165,10 @@ describe("CORS origin matching", () => {
 });
 
 describe("Thymer property & Kanban mapping helpers", () => {
-  it("extracts strings from Thymer MCP property tuples and objects", () => {
+  it("extracts strings from Thymer MCP property tuples, objects, and choice IDs", () => {
+    const choiceMap = new Map([["cOPT_READY", "Ready"]]);
     assert.equal(extractThymerPropertyString(["text", "thr_abc123"]), "thr_abc123");
+    assert.equal(extractThymerPropertyString(["choice", "cOPT_READY"], choiceMap), "Ready");
     assert.equal(extractThymerPropertyString(["choice", { label: "Ready" }]), "Ready");
     assert.equal(extractThymerPropertyString(["number", 3]), "3");
     assert.equal(extractThymerPropertyString("plain"), "plain");
