@@ -9,13 +9,19 @@ import {
   BoardEngine,
   ThymerBoardSync,
   extractThymerPropertyString,
+  mapBoardStatusToThymerTaskStatus,
   mapThymerStatusToSettleAction,
+  matchSpaceGuid,
   resolveCorsOrigin,
+  type SharedMemoryNote,
+  type SharedMemoryTransport,
 } from "../src/index.ts";
 
 interface MockRecord {
   guid: string;
+  collection: string;
   name: string;
+  modified: number;
   properties: Record<string, unknown>;
   markdownChunks: string[];
   trashed?: boolean;
@@ -23,9 +29,20 @@ interface MockRecord {
 
 async function startMockThymerMcp() {
   const records = new Map<string, MockRecord>();
+  const taskStatuses = new Map<string, string>();
   let nextRecNum = 1;
   const calls: Array<{ name: string; args: Record<string, unknown> }> = [];
   const sessionId = "sess-test-123";
+
+  // Pre-seed a Spaces record ("DemoApp")
+  records.set("SPACE_DEMO", {
+    guid: "SPACE_DEMO",
+    collection: "COL_SPACES_1",
+    name: "DemoApp",
+    modified: 1000,
+    properties: {},
+    markdownChunks: [],
+  });
 
   const server: Server = createServer((req, res) => {
     let raw = "";
@@ -73,21 +90,45 @@ async function startMockThymerMcp() {
       } else if (name === "list_collections") {
         payload = {
           workspace_guid: "WS_TEST_1",
-          collections: [{ guid: "COL_BOARD_1", name: "Board", type: "collection" }],
+          collections: [
+            { guid: "COL_BOARD_1", name: "Board", type: "collection" },
+            { guid: "COL_SPACES_1", name: "Spaces", type: "collection" },
+            { guid: "COL_MEMORY_1", name: "Memory", type: "collection" },
+          ],
+        };
+      } else if (name === "get_collection_config_json") {
+        payload = {
+          config: {
+            fields: [
+              { id: "f_space", label: "Space", type: "record" },
+              {
+                id: "f_status",
+                label: "Status",
+                type: "choice",
+                choices: [
+                  { id: "c_ready", label: "Ready" },
+                  { id: "c_done", label: "Completed" },
+                ],
+              },
+            ],
+          },
         };
       } else if (name === "list_records") {
+        const col = String(args["collection"] || "");
         payload = {
-          collection_guid: "COL_BOARD_1",
+          collection_guid: col,
           records: Array.from(records.values())
-            .filter((r) => !r.trashed)
+            .filter((r) => !r.trashed && (!col || r.collection === col))
             .map((r) => ({
               guid: r.guid,
               name: r.name,
+              modified: r.modified,
               properties: r.properties,
             })),
         };
       } else if (name === "create_record") {
         const guid = `REC_${nextRecNum++}`;
+        const col = String(args["collection"] || "COL_BOARD_1");
         const propsObj = (args["properties"] as Record<string, string>) || {};
         const wrapped: Record<string, unknown> = {};
         for (const [k, v] of Object.entries(propsObj)) {
@@ -95,7 +136,9 @@ async function startMockThymerMcp() {
         }
         records.set(guid, {
           guid,
+          collection: col,
           name: String(args["title"] || ""),
+          modified: Math.floor(Date.now() / 1000),
           properties: wrapped,
           markdownChunks: [],
         });
@@ -113,6 +156,14 @@ async function startMockThymerMcp() {
       } else if (name === "insert_markdown") {
         const rec = records.get(String(args["record"] || ""));
         if (rec) rec.markdownChunks.push(String(args["markdown"] || ""));
+        payload = { ok: true };
+      } else if (name === "get_line_items") {
+        const rec = records.get(String(args["record"] || ""));
+        payload = {
+          items: (rec?.markdownChunks ?? []).map((t, i) => ({ guid: `LI_${i}`, type: "text", text: t })),
+        };
+      } else if (name === "set_task_status") {
+        taskStatuses.set(String(args["line_item"] || ""), String(args["status"] || ""));
         payload = { ok: true };
       } else if (name === "trash_record") {
         const rec = records.get(String(args["record"] || ""));
@@ -137,6 +188,7 @@ async function startMockThymerMcp() {
   return {
     url: `http://127.0.0.1:${port}/mcp`,
     records,
+    taskStatuses,
     calls,
     close: () => new Promise<void>((resolve) => server.close(() => resolve())),
   };
@@ -224,26 +276,68 @@ describe("ThymerBoardSync two-way sync", () => {
       author: "alice",
       assignee: "engineer-bot",
       priority: 1,
-      labels: { project: "tui-bridge" },
+      labels: { project: "DemoApp", thymer_source_line: "LINE_SRC_1" },
     });
 
-    const sync = new ThymerBoardSync(board, {
-      enabled: true,
-      mcpUrl: mock.url,
-      collection: "Board",
-      syncIntervalMs: 60_000,
-      syncCompletedLimit: 20,
-    });
+    const memNotes: SharedMemoryNote[] = [
+      {
+        id: 101,
+        topic: "demoapp",
+        kind: "decision",
+        agent: "engineer-bot",
+        subject: "Use SQLite FTS5",
+        body: "Always index board messages with FTS5.",
+        superseded_by: null,
+      },
+    ];
+    let nextNoteId = 200;
+    const memTransport: SharedMemoryTransport = {
+      async listNotes() {
+        return memNotes;
+      },
+      async saveNote(input) {
+        const id = nextNoteId++;
+        memNotes.push({
+          id,
+          topic: input.topic,
+          kind: input.kind,
+          agent: input.agent,
+          subject: input.subject,
+          body: input.body,
+          superseded_by: null,
+        });
+        return { ok: true, id };
+      },
+    };
 
-    // 1. Initial sync creates the record + inserts markdown body
+    const sync = new ThymerBoardSync(
+      board,
+      {
+        enabled: true,
+        mcpUrl: mock.url,
+        collection: "Board",
+        spacesCollection: "Spaces",
+        syncIntervalMs: 60_000,
+        syncCompletedLimit: 20,
+        memoryEnabled: true,
+        memoryCollection: "Memory",
+      },
+      { memoryTransport: memTransport },
+    );
+
+    // 1. Initial sync creates Board record (linked to Space + thymer_guid stamped) & Memory record
     const run1 = await sync.syncNow();
     assert.equal(run1.ok, true);
     assert.equal(run1.created, 1);
-    assert.equal(mock.records.size, 1);
-    const rec = Array.from(mock.records.values())[0]!;
+    assert.equal(run1.memoryCreated, 1);
+    const boardRecs = Array.from(mock.records.values()).filter((r) => r.collection === "COL_BOARD_1");
+    assert.equal(boardRecs.length, 1);
+    const rec = boardRecs[0]!;
     assert.equal(rec.name, "Ship Thymer integration");
     assert.equal(extractThymerPropertyString(rec.properties["Thread ID"]), created.thread.id);
     assert.equal(extractThymerPropertyString(rec.properties["Status"]), "Ready");
+    assert.equal(extractThymerPropertyString(rec.properties["Space"]), "SPACE_DEMO");
+    assert.equal(board.getThread(created.thread.id)?.thread.labels["thymer_guid"], rec.guid);
     assert.equal(rec.markdownChunks.length, 1);
     assert.match(rec.markdownChunks[0]!, /Initial task body/);
 
@@ -253,6 +347,7 @@ describe("ThymerBoardSync two-way sync", () => {
     assert.equal(run2.created, 0);
     assert.equal(run2.updated, 0);
     assert.equal(run2.appendedMessages, 0);
+    assert.equal(run2.memoryCreated, 0);
 
     // 3. New Board reply appends ONLY the new message without clobbering existing body
     board.reply(created.thread.id, { author: "engineer-bot", body: "Working on it now" });
@@ -262,15 +357,34 @@ describe("ThymerBoardSync two-way sync", () => {
     assert.equal(rec.markdownChunks.length, 2);
     assert.match(rec.markdownChunks[1]!, /Working on it now/);
 
-    // 4. Reverse Kanban drag in Thymer (Status -> Completed) settles BoardEngine cleanly
-    rec.properties["Status"] = ["choice", "Completed"];
+    // 4. Reverse Kanban drag in Thymer (Status -> Completed) settles BoardEngine AND auto-checks source task line!
+    rec.properties["Status"] = ["choice", "c_done"];
     const run4 = await sync.syncNow();
     assert.equal(run4.ok, true);
     assert.equal(run4.settledFromThymer, 1);
+    assert.equal(run4.sourceTasksUpdated, 1);
+    assert.equal(mock.taskStatuses.get("LINE_SRC_1"), "done");
     const afterDrag = board.getThread(created.thread.id);
     assert.equal(afterDrag?.thread.status, "completed");
 
-    // 5. Deleting thread in BoardEngine trashes record in Thymer
+    // 5. Human creates a brand-new Memory note in Thymer -> reverse synced to XOR shared/memory!
+    mock.records.set("REC_HUMAN_MEM", {
+      guid: "REC_HUMAN_MEM",
+      collection: "COL_MEMORY_1",
+      name: "Always run tests before deploy",
+      modified: Math.floor(Date.now() / 1000),
+      properties: { Topic: ["text", "demoapp"], Kind: ["text", "lesson"] },
+      markdownChunks: ["Never skip pnpm test before restarting the hub."],
+    });
+    const runMem = await sync.syncNow();
+    assert.equal(runMem.ok, true);
+    assert.equal(runMem.memoryPushedToXor, 1);
+    assert.equal(
+      extractThymerPropertyString(mock.records.get("REC_HUMAN_MEM")?.properties["Note ID"]),
+      "200",
+    );
+
+    // 6. Deleting thread in BoardEngine trashes record in Thymer
     (board as unknown as { applyRemoteDeletes: (t: Set<string>, c: Set<string>) => number }).applyRemoteDeletes(
       new Set([created.thread.id]),
       new Set(),
@@ -279,6 +393,12 @@ describe("ThymerBoardSync two-way sync", () => {
     assert.equal(run5.ok, true);
     assert.equal(run5.trashed, 1);
     assert.equal(rec.trashed, true);
+
+    // Verify space helper & task status mapping directly
+    assert.equal(matchSpaceGuid(["demoapp-bot"], new Map([["demoapp", "SPACE_DEMO"]])), "SPACE_DEMO");
+    assert.equal(mapBoardStatusToThymerTaskStatus("claimed"), "started");
+    assert.equal(mapBoardStatusToThymerTaskStatus("held"), "waiting");
+    assert.equal(mapBoardStatusToThymerTaskStatus("completed"), "done");
   });
 
   it("handles unreachable Thymer MCP gracefully without throwing", async () => {

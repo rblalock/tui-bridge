@@ -1,7 +1,9 @@
 // TUI Bridge — Command Center Global AppPlugin for Thymer
-// Brings Attention Queue, Multi-Machine Live Agents, Bots, Coordination Board,
-// Fleet/Machines + Bridge Versions, Work Lanes (Todoist/Calendar/GitHub), AI Usage,
-// and Custom Widgets (Weather/XOR/Vercel/PostHog) directly into Thymer.
+// Features:
+//  - Live WebSocket (/ws/client) + fallback polling + actionable Attention Toasters
+//  - Inline Note-to-Agent Dispatch (`- [ ] @t3 / @grok-bot / @devin ... #dispatch` or Command Palette)
+//  - T3 Code superpowers: sub-agent graph pills, expandable last turn summary, Open in T3, Clip to Journal
+//  - Full Command Center panel: CMD, Board, Fleet/Versions, Work/Usage, Integrations, Settings
 // Note: Thymer expects no `export` keyword and no `constructor()` override.
 
 class Plugin extends AppPlugin {
@@ -12,8 +14,15 @@ class Plugin extends AppPlugin {
     this._activeTab = "overview";
     this._agentFilter = "all";
     this._usageWindow = "7d";
+    this._expandedAgentId = null;
     this._panelRefs = new Set();
     this._pollTimer = null;
+    this._ws = null;
+    this._wsRetryTimer = null;
+    this._wsConnected = false;
+    this._seenAttentionIds = new Set();
+    this._initialSnapLoaded = false;
+    this._dispatchInFlight = new Set();
 
     this._statusItem = this.ui.addStatusBarItem({
       icon: "ti-terminal-2",
@@ -35,8 +44,14 @@ class Plugin extends AppPlugin {
       onSelected: () => void this._openCommandCenter(),
     });
 
+    this._cmdDispatchPage = this.ui.addCommandPaletteCommand({
+      label: "TUI Bridge: Dispatch @mention Tasks on Current Page",
+      icon: "ti-send",
+      onSelected: () => void this._dispatchAllMentionsOnActivePage(),
+    });
+
     this._cmdSync = this.ui.addCommandPaletteCommand({
-      label: "TUI Bridge: Sync Board to Thymer",
+      label: "TUI Bridge: Sync Board & Memory to Thymer",
       icon: "ti-refresh",
       onSelected: async () => {
         try {
@@ -71,15 +86,36 @@ class Plugin extends AppPlugin {
       this._mountPanel(panel);
     });
 
+    // Real-time inline note-to-agent dispatch: typing `#dispatch` or `#send` on any line with `@<agent>`
+    this._lineEventId = this.events.on("lineitem.updated", (ev) => {
+      void this._handleLineItemUpdated(ev);
+    });
+
     void this._fetchSnapshot(true);
-    this._pollTimer = setInterval(() => void this._fetchSnapshot(true), 12000);
+    this._connectWs();
+    this._pollTimer = setInterval(() => {
+      if (!this._wsConnected) void this._fetchSnapshot(true);
+    }, 15000);
   }
 
   onUnload() {
     clearInterval(this._pollTimer);
+    clearTimeout(this._wsRetryTimer);
+    if (this._ws) {
+      try {
+        this._ws.close();
+      } catch (_) {}
+      this._ws = null;
+    }
+    if (this._lineEventId) {
+      try {
+        this.events.off(this._lineEventId);
+      } catch (_) {}
+    }
     if (this._statusItem) this._statusItem.remove();
     if (this._sidebarItem) this._sidebarItem.remove();
     if (this._cmdOpen) this._cmdOpen.remove();
+    if (this._cmdDispatchPage) this._cmdDispatchPage.remove();
     if (this._cmdSync) this._cmdSync.remove();
     if (this._cmdRefresh) this._cmdRefresh.remove();
     for (const ref of this._panelRefs) {
@@ -108,6 +144,303 @@ class Plugin extends AppPlugin {
     try {
       window.localStorage.setItem(this._storageKey, JSON.stringify(next));
     } catch (_) {}
+  }
+
+  _connectWs() {
+    clearTimeout(this._wsRetryTimer);
+    if (this._ws) {
+      try {
+        this._ws.close();
+      } catch (_) {}
+      this._ws = null;
+    }
+    const { hubUrl, authToken } = this._getConfig();
+    if (!hubUrl) return;
+    try {
+      const wsBase = hubUrl.replace(/^http/i, "ws");
+      const url = wsBase + "/ws/client" + (authToken ? "?token=" + encodeURIComponent(authToken) : "");
+      const ws = new WebSocket(url);
+      this._ws = ws;
+      ws.onopen = () => {
+        this._wsConnected = true;
+        this._error = "";
+        this._updateStatusBar();
+      };
+      ws.onmessage = (msgEv) => {
+        try {
+          const parsed = JSON.parse(String(msgEv.data || "{}"));
+          if (parsed && parsed.type === "snapshot" && parsed.snapshot) {
+            this._applySnapshot(parsed.snapshot);
+          }
+        } catch (_) {}
+      };
+      ws.onclose = () => {
+        this._wsConnected = false;
+        this._ws = null;
+        this._wsRetryTimer = setTimeout(() => this._connectWs(), 8000);
+      };
+      ws.onerror = () => {
+        this._wsConnected = false;
+      };
+    } catch (_) {
+      this._wsConnected = false;
+    }
+  }
+
+  _applySnapshot(snap) {
+    const prevLoaded = this._initialSnapLoaded;
+    this._snapshot = snap;
+    this._error = "";
+    this._initialSnapLoaded = true;
+
+    // Surface actionable toasters for NEW high/critical attention items after initial boot
+    const currentAttn = Array.isArray(snap.attention) ? snap.attention : [];
+    const nextIds = new Set(currentAttn.map((a) => a.id));
+    if (prevLoaded) {
+      for (const item of currentAttn) {
+        if (!this._seenAttentionIds.has(item.id) && (item.severity === "critical" || item.severity === "high")) {
+          this.ui.addToaster({
+            title: "TUI Bridge · " + item.title,
+            message: `${item.subtitle || item.category} (${item.host})`,
+            dismissible: true,
+            autoDestroyTime: 7000,
+            primaryLabel: "Open",
+            onPrimary: () => void this._openCommandCenter(),
+          });
+        }
+      }
+    }
+    this._seenAttentionIds = nextIds;
+
+    this._updateStatusBar();
+    this._renderAllPanels();
+  }
+
+  // ---- Inline Note-to-Agent Dispatch (#1) ----
+
+  _segmentsToPlainText(segments) {
+    if (!Array.isArray(segments)) return "";
+    return segments
+      .map((s) => {
+        if (!s) return "";
+        if (typeof s.text === "string") return s.text;
+        if (s.type === "hashtag" && typeof s.text === "string") return s.text;
+        return "";
+      })
+      .join("")
+      .trim();
+  }
+
+  _parseDispatchLine(text, requireTriggerTag) {
+    if (!text) return null;
+    if (/\bthr_[a-z0-9]{8,}\b/i.test(text)) return null; // already dispatched
+    const hasTrigger = /(?:^|\s)#(?:dispatch|send)\b/i.test(text);
+    if (requireTriggerTag && !hasTrigger) return null;
+    const mentionMatch = text.match(/(?:^|\s)@([a-z0-9][a-z0-9._-]{1,30})\b/i);
+    if (!mentionMatch) return null;
+    const assignee = mentionMatch[1].toLowerCase();
+    const cleanText = text
+      .replace(/(?:^|\s)#(?:dispatch|send)\b/gi, "")
+      .replace(/\s+/g, " ")
+      .trim();
+    if (!cleanText || cleanText.length < 4) return null;
+
+    // Optional explicit #project tag (other than #dispatch/#send)
+    const projMatch = cleanText.match(/(?:^|\s)#([a-z0-9][a-z0-9_-]{1,30})\b/i);
+    const explicitProject = projMatch ? projMatch[1].toLowerCase() : "";
+
+    return {
+      assignee,
+      title: cleanText.replace(/^@[a-z0-9._-]+\s*/i, "").trim() || cleanText,
+      body: cleanText,
+      explicitProject,
+    };
+  }
+
+  async _handleLineItemUpdated(ev) {
+    try {
+      if (!ev || !ev.hasSegments || !ev.hasSegments()) return;
+      const segs = ev.getSegments();
+      const plain = this._segmentsToPlainText(segs);
+      const parsed = this._parseDispatchLine(plain, true);
+      if (!parsed) return;
+      const lineItem = await ev.getLineItem();
+      if (!lineItem || !lineItem.guid) return;
+      await this._dispatchLineItem(lineItem, parsed);
+    } catch (_) {}
+  }
+
+  async _dispatchAllMentionsOnActivePage() {
+    const panel = this.ui.getActivePanel();
+    const record = panel && panel.getActiveRecord ? panel.getActiveRecord() : null;
+    if (!record) {
+      this.ui.addToaster({
+        title: "Open a Thymer page first",
+        message: "Open any Journal, Space, or Note page containing `- [ ] @agent ...` tasks.",
+        dismissible: true,
+        autoDestroyTime: 3500,
+      });
+      return;
+    }
+    const items = (await record.getLineItems(false)) || [];
+    let dispatched = 0;
+    for (const item of items) {
+      if (!item || (item.type !== "task" && item.type !== "text" && item.type !== "ulist")) continue;
+      if (item.type === "task" && item.isTaskCompleted && item.isTaskCompleted() === true) continue;
+      const plain = this._segmentsToPlainText(item.segments || []);
+      const parsed = this._parseDispatchLine(plain, false);
+      if (!parsed) continue;
+      const ok = await this._dispatchLineItem(item, parsed);
+      if (ok) dispatched++;
+    }
+    this.ui.addToaster({
+      title: "Inline Dispatch",
+      message:
+        dispatched > 0
+          ? `Dispatched ${dispatched} task(s) to Coordination Board`
+          : "No undispatched @agent task lines found on this page.",
+      dismissible: true,
+      autoDestroyTime: 3500,
+    });
+  }
+
+  async _dispatchLineItem(lineItem, parsed) {
+    const guid = lineItem.guid;
+    if (!guid || this._dispatchInFlight.has(guid)) return false;
+    this._dispatchInFlight.add(guid);
+    try {
+      const record = lineItem.getRecord ? lineItem.getRecord() : null;
+      const pageTitle = record && typeof record.getName === "function" ? String(record.getName() || "").trim() : "";
+      const pageGuid = record && record.guid ? String(record.guid) : "";
+      const spaceName = parsed.explicitProject || pageTitle;
+      const { actor } = this._getConfig();
+
+      const labels = {
+        thymer_source_line: guid,
+        ...(pageGuid ? { thymer_source_page: pageGuid } : {}),
+        ...(spaceName ? { project: spaceName } : {}),
+      };
+
+      const res = await this._apiFetch("/api/board/action", {
+        method: "POST",
+        body: JSON.stringify({
+          actionId: "post",
+          args: {
+            channel: "tasks",
+            kind: "task",
+            title: parsed.title.slice(0, 140),
+            body: `${parsed.body}\n\n_(Dispatched from Thymer page: ${pageTitle || pageGuid})_`,
+            actor,
+            assignee: parsed.assignee,
+            priority: 2,
+            labels,
+          },
+        }),
+      });
+
+      const threadId = (res && res.data && res.data.thread && res.data.thread.id) || "";
+      if (threadId) {
+        const cleanedText = parsed.body;
+        const nextSegs = [
+          { type: "text", text: cleanedText + " " },
+          { type: "code", text: threadId },
+        ];
+        try {
+          await lineItem.setSegments(nextSegs);
+          if (typeof lineItem.setMetaProperty === "function") {
+            await lineItem.setMetaProperty("tb_thread_id", threadId);
+          }
+        } catch (_) {}
+        // Trigger immediate Board -> Thymer sync so the linked Board record appears right away
+        void this._apiFetch("/api/board/action", {
+          method: "POST",
+          body: JSON.stringify({ actionId: "thymer_sync", args: {} }),
+        }).catch(() => {});
+        this.ui.addToaster({
+          title: `Dispatched -> @${parsed.assignee}`,
+          message: `${parsed.title} (${threadId})`,
+          dismissible: true,
+          autoDestroyTime: 4000,
+        });
+        return true;
+      }
+      return false;
+    } catch (err) {
+      this.ui.addToaster({
+        title: "Dispatch Failed",
+        message: err && err.message ? err.message : String(err),
+        dismissible: true,
+        autoDestroyTime: 4500,
+      });
+      return false;
+    } finally {
+      setTimeout(() => this._dispatchInFlight.delete(guid), 4000);
+    }
+  }
+
+  // ---- T3 Code Helpers (Open + Clip to Journal) ----
+
+  async _openT3Agent(agent) {
+    if (!agent || !agent.jump || !agent.jump.url) return;
+    try {
+      await this._apiFetch("/api/action", {
+        method: "POST",
+        body: JSON.stringify({
+          pluginId: "agents-t3",
+          actionId: "open",
+          host: agent.host,
+          args: { url: agent.jump.url },
+        }),
+      });
+      this.ui.addToaster({
+        title: "Opened in T3 Code",
+        message: `${agent.name} (${agent.host})`,
+        dismissible: true,
+        autoDestroyTime: 2500,
+      });
+    } catch (_) {
+      window.open(agent.jump.url, "_blank", "noopener,noreferrer");
+    }
+  }
+
+  async _clipAgentToJournal(agent) {
+    if (!agent) return;
+    try {
+      const cols = await this.data.getAllCollections();
+      const journalCol = (cols || []).find(
+        (c) => String(typeof c.getName === "function" ? c.getName() : "").trim().toLowerCase() === "journal",
+      );
+      if (!journalCol) throw new Error("Journal collection not found");
+      const recs = (await journalCol.getAllRecords()) || [];
+      // Pick most recently modified Journal page (today's journal)
+      const target = recs[recs.length - 1] || recs[0];
+      if (!target) throw new Error("No Journal page found yet — open today's Journal once first.");
+      const items = (await target.getLineItems(false)) || [];
+      const afterItem = items.length > 0 ? items[items.length - 1] : null;
+      const summary = (agent.lastTurnSummary || agent.activity || agent.latest || "").trim().slice(0, 600);
+      const url = agent.jump && agent.jump.url ? agent.jump.url : "";
+      const md = [
+        `### T3 Session: ${agent.name} (${agent.workspace || agent.host})`,
+        url ? `- Link: [Open in T3 Code](${url}) · \`${agent.statusLabel || agent.status}\`` : `- Status: \`${agent.statusLabel || agent.status}\``,
+        summary ? `> ${summary.replace(/\n+/g, "\n> ")}` : "",
+      ]
+        .filter(Boolean)
+        .join("\n");
+      await target.insertFromMarkdown(md, null, afterItem);
+      this.ui.addToaster({
+        title: "Clipped to Journal",
+        message: `Saved "${agent.name}" into ${target.getName()}`,
+        dismissible: true,
+        autoDestroyTime: 3500,
+      });
+    } catch (err) {
+      this.ui.addToaster({
+        title: "Clip Failed",
+        message: err && err.message ? err.message : String(err),
+        dismissible: true,
+        autoDestroyTime: 4000,
+      });
+    }
   }
 
   async _apiFetch(path, opts) {
@@ -146,8 +479,7 @@ class Plugin extends AppPlugin {
     }
     try {
       const snap = await this._apiFetch("/api/snapshot");
-      this._snapshot = snap;
-      this._error = "";
+      this._applySnapshot(snap);
     } catch (err) {
       this._error = err && err.message ? err.message : String(err);
       if (!silent) {
@@ -158,18 +490,15 @@ class Plugin extends AppPlugin {
           autoDestroyTime: 4000,
         });
       }
+      this._updateStatusBar();
+      this._renderAllPanels();
     }
-    this._updateStatusBar();
-    this._renderAllPanels();
   }
 
   async _forceRefresh() {
     try {
       const snap = await this._apiFetch("/api/refresh", { method: "POST" });
-      this._snapshot = snap;
-      this._error = "";
-      this._updateStatusBar();
-      this._renderAllPanels();
+      this._applySnapshot(snap);
       this.ui.addToaster({
         title: "TUI Bridge",
         message: "Fleet refreshed",
@@ -186,28 +515,27 @@ class Plugin extends AppPlugin {
     }
   }
 
-  async _openBoardCollection() {
+  async _openNamedCollection(colName) {
     try {
       const cols = await this.data.getAllCollections();
-      const boardCol = (cols || []).find((c) => {
+      const target = (cols || []).find((c) => {
         const name = typeof c.getName === "function" ? c.getName() : "";
-        return String(name).trim().toLowerCase() === "board";
+        return String(name).trim().toLowerCase() === colName.toLowerCase();
       });
-      if (boardCol && boardCol.guid) {
+      if (target && target.guid) {
         const panel = this.ui.getActivePanel() || (await this.ui.createPanel());
         if (panel) {
           panel.navigateTo({
             type: "overview",
-            rootId: boardCol.guid,
+            rootId: target.guid,
             subId: null,
             workspaceGuid: this.getWorkspaceGuid(),
           });
-          return;
+          return true;
         }
       }
     } catch (_) {}
-    this._activeTab = "board";
-    this._renderAllPanels();
+    return false;
   }
 
   _updateStatusBar() {
@@ -230,12 +558,12 @@ class Plugin extends AppPlugin {
     parts.push((activeAgents > 0 ? activeAgents + "/" : "") + agents + " agents");
     if (ready > 0) parts.push(ready + " ready");
     if (held > 0) parts.push(held + " held");
-    const dotColor = attn > 0 ? "#f59e0b" : "#22c55e";
+    const dotColor = attn > 0 ? "#f59e0b" : this._wsConnected ? "#22c55e" : "#38bdf8";
     this._statusItem.setHtmlLabel(
       `<span style="display:inline-flex;align-items:center;gap:5px"><span style="width:7px;height:7px;border-radius:50%;background:${dotColor};display:inline-block"></span><span>${this._esc(parts.join(" · "))}</span></span>`,
     );
     this._statusItem.setTooltip(
-      `TUI Bridge (${this._snapshot.localHostname || "hub"}): ${parts.join(", ")} — click to open`,
+      `TUI Bridge (${this._snapshot.localHostname || "hub"}, ${this._wsConnected ? "live WS" : "polling"}): ${parts.join(", ")}`,
     );
   }
 
@@ -273,7 +601,7 @@ class Plugin extends AppPlugin {
     const onClick = async (ev) => {
       const target =
         ev.target && ev.target.closest
-          ? ev.target.closest("[data-tab],[data-act],[data-agent-filter],[data-usage-win],[data-todo-id],[data-board-settle],[data-thread-reply]")
+          ? ev.target.closest("[data-tab],[data-act],[data-agent-filter],[data-usage-win],[data-todo-id],[data-board-settle],[data-t3-open],[data-t3-clip],[data-agent-expand]")
           : null;
       if (!target) return;
 
@@ -295,6 +623,27 @@ class Plugin extends AppPlugin {
       if (uw) {
         this._usageWindow = uw;
         this._renderPanel(el);
+        return;
+      }
+
+      const expId = target.getAttribute("data-agent-expand");
+      if (expId) {
+        this._expandedAgentId = this._expandedAgentId === expId ? null : expId;
+        this._renderPanel(el);
+        return;
+      }
+
+      const t3OpenId = target.getAttribute("data-t3-open");
+      if (t3OpenId && this._snapshot) {
+        const ag = (this._snapshot.agents || []).find((a) => a.id === t3OpenId);
+        if (ag) await this._openT3Agent(ag);
+        return;
+      }
+
+      const t3ClipId = target.getAttribute("data-t3-clip");
+      if (t3ClipId && this._snapshot) {
+        const ag = (this._snapshot.agents || []).find((a) => a.id === t3ClipId);
+        if (ag) await this._clipAgentToJournal(ag);
         return;
       }
 
@@ -365,7 +714,15 @@ class Plugin extends AppPlugin {
       } else if (act === "force-refresh") {
         await this._forceRefresh();
       } else if (act === "open-board-col") {
-        await this._openBoardCollection();
+        const ok = await this._openNamedCollection("Board");
+        if (!ok) {
+          this._activeTab = "board";
+          this._renderAllPanels();
+        }
+      } else if (act === "open-spaces-col") {
+        await this._openNamedCollection("Spaces");
+      } else if (act === "open-memory-col") {
+        await this._openNamedCollection("Memory");
       } else if (act === "sync-thymer") {
         try {
           const res = await this._apiFetch("/api/board/action", {
@@ -373,7 +730,7 @@ class Plugin extends AppPlugin {
             body: JSON.stringify({ actionId: "thymer_sync", args: {} }),
           });
           this.ui.addToaster({
-            title: "Thymer Board Sync",
+            title: "Thymer Sync",
             message: res.message || "Synced",
             dismissible: true,
             autoDestroyTime: 3500,
@@ -398,6 +755,7 @@ class Plugin extends AppPlugin {
           autoDestroyTime: 2500,
         });
         this._activeTab = "overview";
+        this._connectWs();
         await this._fetchSnapshot(false);
       } else if (act === "quick-post") {
         const title = (el.querySelector('[data-qp="title"]')?.value || "").trim();
@@ -500,13 +858,14 @@ class Plugin extends AppPlugin {
           <div class="tb-cc-brand">
             <span class="tb-cc-dot ${this._error ? "is-err" : snap ? "is-ok" : "is-warn"}"></span>
             <span class="tb-cc-title">TUI BRIDGE</span>
-            ${snap ? `<span class="tb-cc-sub">${this._esc(snap.localHostname || "")} · ${this._esc(snap.role || "")}</span>` : ""}
+            ${snap ? `<span class="tb-cc-sub">${this._esc(snap.localHostname || "")} · ${this._wsConnected ? "live" : "poll"}</span>` : ""}
             ${attnCount > 0 ? `<span class="tb-cc-badge is-warn">${attnCount} attention</span>` : ""}
           </div>
           <div class="tb-cc-actions">
-            <button class="tb-cc-btn" data-act="open-board-col">Open Native Board</button>
-            <button class="tb-cc-btn" data-act="sync-thymer">Sync Thymer</button>
-            <button class="tb-cc-btn" data-act="refresh">Refresh</button>
+            <button class="tb-cc-btn" data-act="open-board-col">Board</button>
+            <button class="tb-cc-btn" data-act="open-spaces-col">Spaces</button>
+            <button class="tb-cc-btn" data-act="open-memory-col">Memory</button>
+            <button class="tb-cc-btn" data-act="sync-thymer">Sync</button>
             <button class="tb-cc-btn" data-act="force-refresh">Force Poll</button>
           </div>
         </div>
@@ -539,6 +898,7 @@ class Plugin extends AppPlugin {
     const filteredAgents = agents.filter((a) => {
       if (this._agentFilter === "active") return ["working", "review", "blocked"].includes(a.status);
       if (this._agentFilter === "needs") return ["review", "blocked"].includes(a.status);
+      if (this._agentFilter === "t3") return a.kind === "t3";
       return true;
     });
 
@@ -596,10 +956,15 @@ class Plugin extends AppPlugin {
         <div class="tb-cc-sec-head">
           <span>Live Agents</span>
           <div class="tb-cc-inline-pills">
-            ${["all", "active", "needs"]
+            ${[
+              { id: "all", label: "All" },
+              { id: "t3", label: "T3 Code" },
+              { id: "active", label: "Working/Review" },
+              { id: "needs", label: "Blocked/Review" },
+            ]
               .map(
                 (f) =>
-                  `<button class="tb-cc-mini-pill ${this._agentFilter === f ? "is-active" : ""}" data-agent-filter="${f}">${f === "all" ? "All" : f === "active" ? "Working/Review" : "Blocked/Review"}</button>`,
+                  `<button class="tb-cc-mini-pill ${this._agentFilter === f.id ? "is-active" : ""}" data-agent-filter="${f.id}">${f.label}</button>`,
               )
               .join("")}
           </div>
@@ -611,6 +976,10 @@ class Plugin extends AppPlugin {
               : filteredAgents
                   .map((a) => {
                     const url = a.jump && a.jump.url ? a.jump.url : "";
+                    const isT3 = a.kind === "t3";
+                    const isExp = this._expandedAgentId === a.id;
+                    const summary = a.lastTurnSummary || a.activity || a.latest || "";
+                    const graph = Array.isArray(a.graph) ? a.graph : [];
                     return `
                       <div class="tb-cc-card">
                         <div class="tb-cc-card-top">
@@ -625,15 +994,42 @@ class Plugin extends AppPlugin {
                           ${a.sinceMs ? `<span>${this._relTime(a.sinceMs)}</span>` : ""}
                         </div>
                         ${
-                          a.activity || a.latest || a.lastTurnSummary
-                            ? `<div class="tb-cc-card-body">${this._esc((a.activity || a.latest || a.lastTurnSummary || "").slice(0, 200))}</div>`
+                          graph.length > 0
+                            ? `<div class="tb-cc-subgraph">
+                                ${graph
+                                  .slice(0, 6)
+                                  .map(
+                                    (g) =>
+                                      `<span class="tb-cc-subpill tb-ag-${this._esc(g.status)}">${this._esc(g.label)}</span>`,
+                                  )
+                                  .join("")}
+                              </div>`
                             : ""
                         }
                         ${
-                          url
-                            ? `<div class="tb-cc-card-foot"><a href="${this._esc(url)}" target="_blank" rel="noopener noreferrer">Open Session -></a></div>`
+                          summary
+                            ? `<div class="tb-cc-card-body">${this._esc(isExp ? summary : summary.slice(0, 200))}${!isExp && summary.length > 200 ? "..." : ""}</div>`
                             : ""
                         }
+                        <div class="tb-cc-card-foot">
+                          ${
+                            isT3 && url
+                              ? `<button class="tb-cc-mini-btn" data-t3-open="${this._esc(a.id)}">Open in T3</button>`
+                              : url
+                                ? `<a href="${this._esc(url)}" target="_blank" rel="noopener noreferrer">Open -></a>`
+                                : ""
+                          }
+                          ${
+                            summary.length > 200
+                              ? `<button class="tb-cc-mini-btn" data-agent-expand="${this._esc(a.id)}">${isExp ? "Less" : "Read Turn"}</button>`
+                              : ""
+                          }
+                          ${
+                            isT3
+                              ? `<button class="tb-cc-mini-btn" data-t3-clip="${this._esc(a.id)}">Clip to Journal</button>`
+                              : ""
+                          }
+                        </div>
                       </div>`;
                   })
                   .join("")
@@ -668,7 +1064,9 @@ class Plugin extends AppPlugin {
     const board = snap.board || {};
     const threads = Array.isArray(board.threads) ? board.threads : [];
     const active = threads.filter((t) => ["open", "ready", "claimed", "held", "blocked"].includes(t.status));
-    const recentDone = threads.filter((t) => !["open", "ready", "claimed", "held", "blocked"].includes(t.status)).slice(0, 12);
+    const recentDone = threads
+      .filter((t) => !["open", "ready", "claimed", "held", "blocked"].includes(t.status))
+      .slice(0, 12);
     const shown = [...active, ...recentDone];
 
     return `
@@ -689,7 +1087,7 @@ class Plugin extends AppPlugin {
             <option value="discussion">Discussion</option>
             <option value="proposal">Proposal</option>
           </select>
-          <input class="tb-cc-input" data-qp="assignee" placeholder="Assignee (optional)" />
+          <input class="tb-cc-input" data-qp="assignee" placeholder="Assignee (t3, grok-bot...)" />
           <input class="tb-cc-input tb-cc-flex" data-qp="title" placeholder="New task or thread title..." />
           <button class="tb-cc-btn tb-cc-btn-primary" data-act="quick-post">Post</button>
         </div>
@@ -952,8 +1350,8 @@ class Plugin extends AppPlugin {
             <button class="tb-cc-btn tb-cc-btn-primary" data-act="save-settings">Save & Connect</button>
           </div>
           <p class="tb-cc-hint">
-            Settings are stored locally in this browser/app and shared with the Board Collection plugin.
-            ${snap ? `Connected to <strong>${this._esc(snap.localHostname)}</strong> (${(snap.plugins || []).length} plugins loaded).` : ""}
+            Tip: Type <code>- [ ] @t3 fix X #dispatch</code> or <code>- [ ] @grok-bot check Y #dispatch</code> in any Thymer note to dispatch it straight to the Board — or run <strong>TUI Bridge: Dispatch @mention Tasks on Current Page</strong> from the Command Palette.
+            ${snap ? ` Connected to <strong>${this._esc(snap.localHostname)}</strong> (${(snap.plugins || []).length} plugins).` : ""}
           </p>
         </div>
       </div>

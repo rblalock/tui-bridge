@@ -1,5 +1,8 @@
 // TUI Bridge — Board CollectionPlugin for Thymer
-// Install in a Thymer Collection named "Board" (see plugin.json + plugin.css).
+// Features:
+//  - Per-record Board page controls (Reply, Approve/Complete, Hold, Open in T3 Code, Sync)
+//  - Custom View "Live Board": full split-pane Coordination Board with instant live actions
+//  - Custom View "Mobile Triage": thumb-friendly triage for Held, Proposals, Ready, T3 Review/Blocked & Attention
 // Note: Thymer expects no `export` keyword and no `constructor()` override.
 
 class Plugin extends CollectionPlugin {
@@ -7,22 +10,69 @@ class Plugin extends CollectionPlugin {
     this._storageKey = "tui_bridge_thymer_cfg";
     this._viewCleanups = new Set();
 
+    // Per-record & collection navigation buttons
     this.addCollectionNavigationButton({
-      label: "Sync Board",
+      label: "Reply",
+      icon: "ti-message-reply",
+      tooltip: "Post a live reply to this Board thread (wakes agents immediately)",
+      onClick: ({ record }) => this._openRecordReplyModal(record),
+    });
+
+    this.addCollectionNavigationButton({
+      label: "Complete",
+      icon: "ti-check",
+      tooltip: "Settle this Board thread as Completed (or Approve if open Proposal)",
+      onClick: async ({ record }) => {
+        const tid = this._recordThreadId(record);
+        if (!tid) {
+          this.ui.addToaster({ title: "Open a Board thread page first", message: "No Thread ID found on current view.", dismissible: true, autoDestroyTime: 3000 });
+          return;
+        }
+        const kind = this._recordPropText(record, "Kind").toLowerCase();
+        const st = this._recordPropText(record, "Status").toLowerCase();
+        const act = kind === "proposal" && st === "open" ? "approve" : "complete";
+        await this._quickSettleFromNav(tid, act);
+      },
+    });
+
+    this.addCollectionNavigationButton({
+      label: "Hold",
+      icon: "ti-hand-stop",
+      tooltip: "Place this Board thread on Hold",
+      onClick: async ({ record }) => {
+        const tid = this._recordThreadId(record);
+        if (!tid) return;
+        await this._quickSettleFromNav(tid, "hold");
+      },
+    });
+
+    this.addCollectionNavigationButton({
+      label: "Open in T3",
+      icon: "ti-terminal-2",
+      tooltip: "Jump to the linked T3 Code thread (if active/recent)",
+      onClick: async ({ record }) => {
+        const tid = this._recordThreadId(record);
+        const title = record && typeof record.getName === "function" ? record.getName() : "";
+        await this._openLinkedT3(tid, title);
+      },
+    });
+
+    this.addCollectionNavigationButton({
+      label: "Sync",
       icon: "ti-refresh",
-      tooltip: "Sync Coordination Board with Thymer now",
+      tooltip: "Sync Coordination Board & Memory with Thymer now",
       onClick: async () => {
         try {
           const res = await this._boardAction("thymer_sync", {});
           this.ui.addToaster({
-            title: "TUI Bridge Board",
+            title: "TUI Bridge Sync",
             message: res.message || (res.ok ? "Synced" : "Sync failed"),
             dismissible: true,
             autoDestroyTime: 3500,
           });
         } catch (err) {
           this.ui.addToaster({
-            title: "TUI Bridge Board",
+            title: "TUI Bridge Sync",
             message: "Sync failed: " + (err && err.message ? err.message : String(err)),
             dismissible: true,
             autoDestroyTime: 4500,
@@ -32,6 +82,7 @@ class Plugin extends CollectionPlugin {
     });
 
     this.views.register("Live Board", (viewCtx) => this._createLiveBoardView(viewCtx));
+    this.views.register("Mobile Triage", (viewCtx) => this._createMobileTriageView(viewCtx));
   }
 
   onUnload() {
@@ -42,6 +93,200 @@ class Plugin extends CollectionPlugin {
         } catch (_) {}
       }
       this._viewCleanups.clear();
+    }
+    const existing = document.getElementById("tb-reply-modal-overlay");
+    if (existing) existing.remove();
+  }
+
+  _recordPropText(record, name) {
+    if (!record) return "";
+    try {
+      const p = record.prop && record.prop(name);
+      if (p) {
+        if (typeof p.choiceLabel === "function" && p.choiceLabel()) return String(p.choiceLabel()).trim();
+        if (typeof p.text === "function" && p.text()) return String(p.text()).trim();
+      }
+      if (typeof record.text === "function" && record.text(name)) return String(record.text(name)).trim();
+    } catch (_) {}
+    return "";
+  }
+
+  _recordThreadId(record) {
+    return this._recordPropText(record, "Thread ID");
+  }
+
+  async _quickSettleFromNav(threadId, actionId) {
+    try {
+      const res = await this._boardAction(actionId, {
+        threadId,
+        summary: "Updated from Thymer Board page",
+      });
+      this.ui.addToaster({
+        title: "Board · " + actionId,
+        message: res.message || "Updated",
+        dismissible: true,
+        autoDestroyTime: 3000,
+      });
+    } catch (err) {
+      this.ui.addToaster({
+        title: "Board action failed",
+        message: err && err.message ? err.message : String(err),
+        dismissible: true,
+        autoDestroyTime: 4500,
+      });
+    }
+  }
+
+  _openRecordReplyModal(record) {
+    const tid = this._recordThreadId(record);
+    if (!tid) {
+      this.ui.addToaster({
+        title: "Open a Board thread page",
+        message: "Select a thread record first to post a reply.",
+        dismissible: true,
+        autoDestroyTime: 3000,
+      });
+      return;
+    }
+    const old = document.getElementById("tb-reply-modal-overlay");
+    if (old) old.remove();
+
+    const cfg = this._getConfig();
+    const title = (record && typeof record.getName === "function" ? record.getName() : tid) || tid;
+    const overlay = document.createElement("div");
+    overlay.id = "tb-reply-modal-overlay";
+    overlay.className = "tb-modal-overlay";
+    overlay.innerHTML = `
+      <div class="tb-modal-box">
+        <div class="tb-modal-head">
+          <strong>Reply to ${this._esc(title)}</strong>
+          <button class="tb-btn" data-close="1">Close</button>
+        </div>
+        <div class="tb-modal-sub"><code>${this._esc(tid)}</code> · posting as <strong>${this._esc(cfg.actor)}</strong> (wakes agents immediately)</div>
+        <textarea class="tb-textarea tb-modal-ta" rows="4" placeholder="Write your reply (Cmd/Ctrl+Enter to send)..."></textarea>
+        <div class="tb-modal-foot">
+          <button class="tb-btn" data-close="1">Cancel</button>
+          <button class="tb-btn tb-btn-primary" data-send="1">Send Live Reply</button>
+        </div>
+      </div>
+    `;
+    document.body.appendChild(overlay);
+    const ta = overlay.querySelector(".tb-modal-ta");
+    if (ta) ta.focus();
+
+    const close = () => overlay.remove();
+    const send = async () => {
+      const body = (ta && ta.value ? ta.value : "").trim();
+      if (!body) return;
+      const sendBtn = overlay.querySelector('[data-send="1"]');
+      if (sendBtn) sendBtn.disabled = true;
+      try {
+        const res = await this._boardAction("reply", { threadId: tid, body });
+        this.ui.addToaster({
+          title: "Reply Posted",
+          message: res.message || "Sent to Board",
+          dismissible: true,
+          autoDestroyTime: 3000,
+        });
+        close();
+      } catch (err) {
+        if (sendBtn) sendBtn.disabled = false;
+        this.ui.addToaster({
+          title: "Reply Failed",
+          message: err && err.message ? err.message : String(err),
+          dismissible: true,
+          autoDestroyTime: 4500,
+        });
+      }
+    };
+
+    overlay.addEventListener("click", (ev) => {
+      if (ev.target === overlay || ev.target.closest('[data-close="1"]')) close();
+      else if (ev.target.closest('[data-send="1"]')) void send();
+    });
+    if (ta) {
+      ta.addEventListener("keydown", (ev) => {
+        if ((ev.metaKey || ev.ctrlKey) && ev.key === "Enter") {
+          ev.preventDefault();
+          void send();
+        } else if (ev.key === "Escape") {
+          close();
+        }
+      });
+    }
+  }
+
+  async _openLinkedT3(threadId, fallbackTitle) {
+    try {
+      const snap = await this._apiFetch("/api/snapshot");
+      const allAgents = [...(snap.agents || []), ...(snap.recentAgents || [])].filter((a) => a.kind === "t3");
+      let threadDetail = null;
+      if (threadId) {
+        try {
+          threadDetail = await this._apiFetch("/api/board/threads/" + encodeURIComponent(threadId));
+        } catch (_) {}
+      }
+      const labels = (threadDetail && threadDetail.thread && threadDetail.thread.labels) || {};
+      const linkedSession = labels.t3_thread || labels.session_id || "";
+      const projectSlug = (labels.project || labels.product || "").toLowerCase();
+
+      let match = null;
+      if (linkedSession) {
+        match = allAgents.find((a) => a.jump && a.jump.sessionId === linkedSession);
+      }
+      if (!match && projectSlug) {
+        match = allAgents.find(
+          (a) =>
+            (a.workspace || "").toLowerCase().includes(projectSlug) ||
+            (a.name || "").toLowerCase().includes(projectSlug),
+        );
+      }
+      if (!match && fallbackTitle) {
+        const words = fallbackTitle.toLowerCase().split(/\s+/).filter((w) => w.length > 4);
+        match = allAgents.find((a) => words.some((w) => (a.name || "").toLowerCase().includes(w)));
+      }
+
+      if (!match || !match.jump || !match.jump.url) {
+        this.ui.addToaster({
+          title: "No Linked T3 Thread Found",
+          message: "No active/recent T3 Code thread matched this Board item.",
+          dismissible: true,
+          autoDestroyTime: 3500,
+        });
+        return;
+      }
+
+      await this._openT3Agent(match);
+    } catch (err) {
+      this.ui.addToaster({
+        title: "Open in T3 Failed",
+        message: err && err.message ? err.message : String(err),
+        dismissible: true,
+        autoDestroyTime: 4000,
+      });
+    }
+  }
+
+  async _openT3Agent(agent) {
+    if (!agent || !agent.jump || !agent.jump.url) return;
+    try {
+      await this._apiFetch("/api/action", {
+        method: "POST",
+        body: JSON.stringify({
+          pluginId: "agents-t3",
+          actionId: "open",
+          host: agent.host,
+          args: { url: agent.jump.url },
+        }),
+      });
+      this.ui.addToaster({
+        title: "Opened in T3 Code",
+        message: `${agent.name} (${agent.host})`,
+        dismissible: true,
+        autoDestroyTime: 2500,
+      });
+    } catch (_) {
+      window.open(agent.jump.url, "_blank", "noopener,noreferrer");
     }
   }
 
@@ -165,11 +410,8 @@ class Plugin extends CollectionPlugin {
     const indexRecords = (records) => {
       state.recordsByThreadId.clear();
       for (const rec of records || []) {
-        try {
-          const prop = rec.prop && rec.prop("Thread ID");
-          const tid = prop && typeof prop.text === "function" ? String(prop.text() || "").trim() : "";
-          if (tid) state.recordsByThreadId.set(tid, rec.guid);
-        } catch (_) {}
+        const tid = this._recordThreadId(rec);
+        if (tid) state.recordsByThreadId.set(tid, rec.guid);
       }
     };
 
@@ -367,7 +609,7 @@ class Plugin extends CollectionPlugin {
                         <option value="proposal">Proposal</option>
                       </select>
                     </label>
-                    <label>Assignee<input class="tb-input" data-new="assignee" placeholder="e.g. engineer-bot (optional)" /></label>
+                    <label>Assignee<input class="tb-input" data-new="assignee" placeholder="e.g. t3, grok-bot, devin" /></label>
                     <label>Priority
                       <select class="tb-input" data-new="priority">
                         <option value="1">P1 (Urgent)</option>
@@ -462,6 +704,7 @@ class Plugin extends CollectionPlugin {
                             ? `<button class="tb-btn" data-settle="reopen">Reopen</button>`
                             : ""
                         }
+                        <button class="tb-btn" data-act="open-t3">Open in T3</button>
                         ${
                           recGuid
                             ? `<button class="tb-btn" data-open-record="${this._esc(recGuid)}">Open Thymer Page</button>`
@@ -496,7 +739,6 @@ class Plugin extends CollectionPlugin {
         </div>
       `;
 
-      // Restore focus cleanly across refreshes
       if (hadReplyFocus) {
         const el = root.querySelector(".tb-reply-input");
         if (el) {
@@ -513,7 +755,10 @@ class Plugin extends CollectionPlugin {
     };
 
     const onClick = async (ev) => {
-      const target = ev.target && ev.target.closest ? ev.target.closest("[data-act],[data-channel],[data-status],[data-thread-id],[data-settle],[data-open-record]") : null;
+      const target =
+        ev.target && ev.target.closest
+          ? ev.target.closest("[data-act],[data-channel],[data-status],[data-thread-id],[data-settle],[data-open-record]")
+          : null;
       if (!target) return;
 
       const ch = target.getAttribute("data-channel");
@@ -559,6 +804,8 @@ class Plugin extends CollectionPlugin {
       const act = target.getAttribute("data-act");
       if (act === "refresh") {
         await loadThreads(false);
+      } else if (act === "open-t3" && state.selectedDetail && state.selectedDetail.thread) {
+        await this._openLinkedT3(state.selectedDetail.thread.id, state.selectedDetail.thread.title);
       } else if (act === "sync-thymer") {
         await runAction("thymer_sync", {}, "Sync Thymer");
       } else if (act === "toggle-settings") {
@@ -655,6 +902,233 @@ class Plugin extends CollectionPlugin {
         render();
         void loadThreads(false);
         pollTimer = setInterval(() => void loadThreads(true), 12000);
+      },
+      onRefresh: ({ records }) => {
+        indexRecords(records);
+      },
+      onPanelResize: () => {},
+      onFocus: () => {},
+      onBlur: () => {},
+      onKeyboardNavigation: () => {},
+      onDestroy: () => {
+        cleanup();
+        this._viewCleanups.delete(cleanup);
+      },
+    };
+  }
+
+  _createMobileTriageView(viewCtx) {
+    const state = {
+      snap: null,
+      loading: false,
+      error: "",
+      expandedAgentId: null,
+      replyTargetId: null,
+      recordsByThreadId: new Map(),
+    };
+    let root = null;
+    let timer = null;
+
+    const indexRecords = (records) => {
+      state.recordsByThreadId.clear();
+      for (const rec of records || []) {
+        const tid = this._recordThreadId(rec);
+        if (tid) state.recordsByThreadId.set(tid, rec.guid);
+      }
+    };
+
+    const load = async (silent) => {
+      if (viewCtx.isDestroyed()) return;
+      if (!silent) {
+        state.loading = true;
+        render();
+      }
+      try {
+        state.snap = await this._apiFetch("/api/snapshot");
+        state.error = "";
+      } catch (err) {
+        state.error = err && err.message ? err.message : String(err);
+      }
+      state.loading = false;
+      render();
+    };
+
+    const render = () => {
+      if (!root || viewCtx.isDestroyed()) return;
+      const snap = state.snap;
+      const threads = (snap && snap.board && snap.board.threads) || [];
+      const needsHuman = threads.filter(
+        (t) =>
+          t.status === "held" ||
+          t.status === "blocked" ||
+          (t.kind === "proposal" && t.status === "open"),
+      );
+      const ready = threads.filter((t) => t.status === "ready" || t.status === "claimed");
+      const t3Attention = ((snap && snap.agents) || []).filter(
+        (a) => a.kind === "t3" && (a.status === "review" || a.status === "blocked"),
+      );
+
+      root.innerHTML = `
+        <div class="tb-triage-shell">
+          <div class="tb-triage-head">
+            <div>
+              <div class="tb-title">Triage Queue</div>
+              <div class="tb-count">${needsHuman.length} held/proposals · ${t3Attention.length} T3 waiting · ${ready.length} active</div>
+            </div>
+            <button class="tb-btn tb-btn-lg" data-tact="refresh">Refresh</button>
+          </div>
+          ${state.error ? `<div class="tb-banner-err">${this._esc(state.error)}</div>` : ""}
+
+          ${
+            t3Attention.length > 0
+              ? `<div class="tb-triage-group">
+                  <div class="tb-triage-label">T3 Code — Waiting for You (${t3Attention.length})</div>
+                  ${t3Attention
+                    .map((a) => {
+                      const isExp = state.expandedAgentId === a.id;
+                      const summary = a.lastTurnSummary || a.activity || "";
+                      return `
+                        <div class="tb-triage-card">
+                          <div class="tb-triage-top">
+                            <span class="tb-status ${a.status === "blocked" ? "tb-st-blocked" : "tb-st-held"}">${this._esc(a.statusLabel || a.status)}</span>
+                            <span class="tb-age">${this._esc(a.host)} · ${this._relTime(a.sinceMs)}</span>
+                          </div>
+                          <div class="tb-triage-title">${this._esc(a.name)}</div>
+                          <div class="tb-triage-meta">${this._esc(a.workspace || "")} ${a.usageModel ? "· " + this._esc(a.usageModel) : ""}</div>
+                          ${summary ? `<div class="tb-triage-body">${this._esc(isExp ? summary : summary.slice(0, 220))}</div>` : ""}
+                          <div class="tb-triage-btns">
+                            ${a.jump && a.jump.url ? `<button class="tb-btn tb-btn-lg tb-btn-primary" data-t3-open="${this._esc(a.id)}">Open in T3</button>` : ""}
+                            ${summary.length > 220 ? `<button class="tb-btn tb-btn-lg" data-t3-expand="${this._esc(a.id)}">${isExp ? "Less" : "Read Turn"}</button>` : ""}
+                          </div>
+                        </div>`;
+                    })
+                    .join("")}
+                </div>`
+              : ""
+          }
+
+          <div class="tb-triage-group">
+            <div class="tb-triage-label">Board — Needs Decision (${needsHuman.length})</div>
+            ${
+              needsHuman.length === 0
+                ? `<div class="tb-empty">Nothing held or waiting for approval.</div>`
+                : needsHuman.map((t) => renderThreadCard(t)).join("")
+            }
+          </div>
+
+          <div class="tb-triage-group">
+            <div class="tb-triage-label">Board — Ready & Claimed (${ready.length})</div>
+            ${
+              ready.length === 0
+                ? `<div class="tb-empty">No active queue tasks.</div>`
+                : ready.slice(0, 15).map((t) => renderThreadCard(t)).join("")
+            }
+          </div>
+        </div>
+      `;
+    };
+
+    const renderThreadCard = (t) => {
+      const recGuid = state.recordsByThreadId.get(t.id);
+      const isReplying = state.replyTargetId === t.id;
+      return `
+        <div class="tb-triage-card">
+          <div class="tb-triage-top">
+            <span class="tb-status tb-st-${this._esc(t.status)}">${this._esc(t.status)}</span>
+            <span class="tb-age">#${this._esc(t.channel)} · ${this._esc(t.claimedBy || t.assignee || t.author || "")} · ${this._relTime(t.updatedAt)}</span>
+          </div>
+          <div class="tb-triage-title">${this._esc(t.title)}</div>
+          ${t.latestMessage && t.latestMessage.body ? `<div class="tb-triage-body">${this._esc(t.latestMessage.body.slice(0, 220))}</div>` : ""}
+          <div class="tb-triage-btns">
+            ${t.kind === "proposal" && t.status === "open" ? `<button class="tb-btn tb-btn-lg tb-btn-ok" data-tsettle="approve:${this._esc(t.id)}">Approve</button>` : ""}
+            <button class="tb-btn tb-btn-lg tb-btn-ok" data-tsettle="complete:${this._esc(t.id)}">Done</button>
+            ${t.status !== "held" ? `<button class="tb-btn tb-btn-lg tb-btn-warn" data-tsettle="hold:${this._esc(t.id)}">Hold</button>` : `<button class="tb-btn tb-btn-lg" data-tsettle="reopen:${this._esc(t.id)}">Reopen</button>`}
+            <button class="tb-btn tb-btn-lg tb-btn-primary" data-treply-open="${this._esc(t.id)}">Reply</button>
+            ${recGuid ? `<button class="tb-btn tb-btn-lg" data-topen="${this._esc(recGuid)}">Page</button>` : ""}
+          </div>
+          ${
+            isReplying
+              ? `<div class="tb-triage-reply">
+                  <textarea class="tb-textarea tb-triage-ta" rows="2" placeholder="Quick reply (wakes agents)..."></textarea>
+                  <button class="tb-btn tb-btn-lg tb-btn-primary" data-treply-send="${this._esc(t.id)}">Send</button>
+                </div>`
+              : ""
+          }
+        </div>`;
+    };
+
+    const onClick = async (ev) => {
+      const target =
+        ev.target && ev.target.closest
+          ? ev.target.closest("[data-tact],[data-tsettle],[data-treply-open],[data-treply-send],[data-topen],[data-t3-open],[data-t3-expand]")
+          : null;
+      if (!target) return;
+
+      if (target.getAttribute("data-tact") === "refresh") {
+        await load(false);
+        return;
+      }
+      const openGuid = target.getAttribute("data-topen");
+      if (openGuid) {
+        viewCtx.openRecordInThisPanel(openGuid);
+        return;
+      }
+      const expId = target.getAttribute("data-t3-expand");
+      if (expId) {
+        state.expandedAgentId = state.expandedAgentId === expId ? null : expId;
+        render();
+        return;
+      }
+      const t3Id = target.getAttribute("data-t3-open");
+      if (t3Id && state.snap) {
+        const ag = (state.snap.agents || []).find((a) => a.id === t3Id);
+        if (ag) await this._openT3Agent(ag);
+        return;
+      }
+      const ro = target.getAttribute("data-treply-open");
+      if (ro) {
+        state.replyTargetId = state.replyTargetId === ro ? null : ro;
+        render();
+        const ta = root.querySelector(".tb-triage-ta");
+        if (ta) ta.focus();
+        return;
+      }
+      const rs = target.getAttribute("data-treply-send");
+      if (rs) {
+        const ta = root.querySelector(".tb-triage-ta");
+        const body = (ta && ta.value ? ta.value : "").trim();
+        if (!body) return;
+        state.replyTargetId = null;
+        await this._boardAction("reply", { threadId: rs, body });
+        this.ui.addToaster({ title: "Reply Sent", message: "Agents notified", dismissible: true, autoDestroyTime: 2500 });
+        await load(true);
+        return;
+      }
+      const ts = target.getAttribute("data-tsettle");
+      if (ts) {
+        const idx = ts.indexOf(":");
+        const act = ts.slice(0, idx);
+        const tid = ts.slice(idx + 1);
+        await this._boardAction(act, { threadId: tid, summary: "Triaged in Thymer" });
+        this.ui.addToaster({ title: "Board · " + act, message: "Updated", dismissible: true, autoDestroyTime: 2500 });
+        await load(true);
+      }
+    };
+
+    const cleanup = () => {
+      clearInterval(timer);
+      if (root) root.removeEventListener("click", onClick);
+    };
+    this._viewCleanups.add(cleanup);
+
+    return {
+      onLoad: () => {
+        root = viewCtx.getElement();
+        root.addEventListener("click", onClick);
+        indexRecords(viewCtx.getAllRecords());
+        render();
+        void load(false);
+        timer = setInterval(() => void load(true), 15000);
       },
       onRefresh: ({ records }) => {
         indexRecords(records);

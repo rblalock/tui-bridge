@@ -646,10 +646,22 @@ export interface BoardThymerConfig {
   organization?: string;
   /** Target Thymer collection name or GUID (default "Board"). */
   collection: string;
+  /** Optional Spaces/Projects collection name or GUID for automatic record backlinking (default "Spaces"). */
+  spacesCollection?: string;
   /** Periodic reconciliation and reverse Kanban status sync interval in ms (default 15000). */
   syncIntervalMs: number;
   /** Max number of completed/canceled/failed threads to keep synced in Thymer (default 40). */
   syncCompletedLimit: number;
+  /** Bidirectional sync between XOR shared/memory notes and a Thymer Memory collection (default false). */
+  memoryEnabled?: boolean;
+  /** Target Thymer collection name or GUID for shared memory notes (default "Memory"). */
+  memoryCollection?: string;
+  /** Max number of recent shared memory notes to sync into Thymer (default 120). */
+  memoryLimit?: number;
+  /** XOR project holding shared memory notes (default "shared"). */
+  memoryProject?: string;
+  /** XOR database holding shared memory notes (default "memory"). */
+  memoryDb?: string;
 }
 
 export interface BoardConfig {

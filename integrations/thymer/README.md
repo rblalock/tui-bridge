@@ -1,40 +1,33 @@
 # Thymer Integration for TUI Bridge
 
-Bring your **Coordination Board**, **Live Multi-Machine Agents**, **Attention Queue**, **Fleet Versions**, **Work Lanes**, **AI Usage**, and **Custom Widgets** straight into [Thymer](https://thymer.com) — using a **Hybrid architecture**:
+Turn [Thymer](https://thymer.com) into an **agentic notebook** wired live into your TUI Bridge fleet, Coordination Board, Shared Memory, and T3 Code / Herdr / Rex agents:
 
-1. **Native `Board` Collection (Two-Way Sync via Local Thymer Desktop MCP):**
-   - `tui-bridge` daemon syncs Board threads & messages into a native Thymer `Board` collection (`[board.thymer]`).
-   - Thymer's built-in end-to-end encrypted sync carries your native Kanban/Table/List views and thread history to desktop, web, and mobile (even offline).
-   - Dragging a card to a different `Status` column on Thymer's native Kanban board (`Completed`, `Held`, `Ready`, `Canceled`) automatically settles the task back to `tui-bridge` on the next sync tick.
-   - New Board replies are appended to the record body without overwriting personal notes you add in Thymer.
-2. **Interactive `Board` CollectionPlugin (`board-collection/`):**
-   - Adds a **`Live Board`** custom view inside your `Board` collection with split-pane thread list, live search, conversation reader, inline **Reply**, **Approve Proposal**, **Complete / Hold / Release / Reopen**, and **`+ New Task`** — firing live actions straight against `tui-bridge`'s HTTP API so agents wake immediately.
-3. **Global `TUI Bridge` Command Center AppPlugin (`command-center/`):**
-   - Adds a **Status Bar badge**, **Sidebar item**, **Command Palette commands**, and a full **Command Center** custom panel (`CMD`, `Board`, `Fleet`, `Work & Usage`, `Integrations`, `Settings`).
+1. **Native `Board` Collection (Two-Way Sync + Live Actions + Mobile Triage):**
+   - `tui-bridge` syncs Coordination Board threads & messages into a native Thymer `Board` collection (`[board.thymer]`), stamps `thymer_guid` back onto Board thread labels so agents can read your handwritten notes, and automatically links `Board.Space` to matching `Spaces` records.
+   - Dragging a card to a different `Status` column on Thymer's native Kanban settles it back to `tui-bridge`.
+   - `board-collection/` adds per-record top bar buttons (**Reply**, **Complete/Approve**, **Hold**, **Open in T3**, **Sync**), a full split-pane **`Live Board`** view, and a thumb-friendly **`Mobile Triage`** view (combining Held Board tasks, Proposals, Ready tasks, and T3 Code `REVIEW READY` / `BLOCKED` threads).
+2. **Global `TUI Bridge` Command Center + Inline Note-to-Agent Dispatch (`command-center/`):**
+   - Live WebSocket (`/ws/client`) with automatic fallback polling and actionable Attention Toasters.
+   - **Inline Dispatch:** Type `- [ ] @t3 fix dark mode #dispatch` or `- [ ] @grok-bot audit webhooks #dispatch` anywhere in Thymer (or run **TUI Bridge: Dispatch @mention Tasks on Current Page** from the Command Palette). `tui-bridge` creates the Board task, tags the source line item, and automatically updates your notebook checkbox (`started` → `waiting` → `[x] done`) as agents progress!
+   - **T3 Code superpowers:** Sub-agent graph pills, expandable last-turn summaries, 1-click **Open in T3**, and **Clip to Journal**.
+3. **Bidirectional `Memory` Collection (`memory-collection/`):**
+   - Syncs XOR `shared/memory` notes into a native Thymer `Memory` collection grouped by `Space` and `Topic`. Editing or creating a `Memory` page in Thymer pushes it back to XOR `shared/memory` so all agents inherit your edits.
+4. **`Spaces` Live Ops View (`spaces-collection/`):**
+   - Adds a **`Live Ops`** portfolio view and **`Dispatch Task`** button onto your existing `Spaces` collection, matching each Space to live T3 Code threads, Board tasks, GitHub PRs, and Vercel deploys.
 
-## 1. Enable Daemon Sync & CORS
+## Daemon Configuration
 
 In `~/.config/tui-bridge/config.toml` on the machine running Thymer Desktop:
 
 ```toml
-[daemon]
-# Optional: defaults already allow https://thymer.com, https://*.thymer.com, and localhost
-# cors_origins = ["https://thymer.com", "https://*.thymer.com", "http://localhost:*"]
-
 [board.thymer]
 enabled = true
 mcp_url = "http://127.0.0.1:13100/mcp"
 collection = "Board"
+spaces_collection = "Spaces"
 sync_interval_ms = 15000
 sync_completed_limit = 40
+memory_enabled = true
+memory_collection = "Memory"
+memory_limit = 120
 ```
-
-## 2. Create the Native `Board` Collection & Install Plugins
-
-Create a `Board` collection in Thymer with these fields:
-- `Thread ID` (text), `Channel` (choice), `Kind` (choice), `Status` (choice: `Open`, `Ready`, `Claimed`, `Held`, `Blocked`, `Completed`, `Failed`, `Canceled`), `Assignee` (text), `Claimed By` (text), `Author` (text), `Priority` (number), `Project` (text), `External Ref` (url), `Messages` (number), `Updated` (datetime).
-
-Then:
-- Paste `board-collection/plugin.js` and `board-collection/plugin.css` into the `Board` collection's plugin editor (and add a `"type": "custom"` view labeled `"Live Board"`).
-- Create a Global Plugin named **TUI Bridge**, and paste `command-center/plugin.js` and `command-center/plugin.css`.
-- Open **Settings** in either plugin and enter your Hub URL (e.g. `https://your-hub.ts.net` or `http://127.0.0.1:7742`), optional Bearer token (`[daemon] auth_token`), and your human actor name. Settings are shared between both plugins via `localStorage` (or optionally stored in Thymer's encrypted `plugin.json` `custom` config).
