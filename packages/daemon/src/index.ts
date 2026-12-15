@@ -3,23 +3,6 @@ export { BridgeStore, signStandardWebhook, type RemoteActionDispatcher } from ".
 export { BridgeMcpServer } from "./mcp.ts";
 export { BridgeDaemon, resolveCorsOrigin } from "./server.ts";
 export {
-  ThymerBoardSync,
-  ThymerMcpClient,
-  buildThreadProperties,
-  createHttpXorMemoryTransport,
-  extractThymerPropertyString,
-  flattenThymerLineItemsToMarkdown,
-  formatThreadMessageMarkdown,
-  mapBoardStatusToThymerTaskStatus,
-  mapThymerStatusToSettleAction,
-  matchSpaceGuid,
-  normalizeSlugKey,
-  type SharedMemoryNote,
-  type SharedMemoryTransport,
-  type ThymerSyncRunResult,
-  type ThymerSyncStatus,
-} from "./thymer-sync.ts";
-export {
   BoardEngine,
   createHttpXorSqlTransport,
   matchesLabelFilter,

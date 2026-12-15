@@ -635,35 +635,6 @@ export interface BoardMirrorConfig {
   maxChars: number;
 }
 
-export interface BoardThymerConfig {
-  /** Sync Coordination Board threads into a native Thymer collection via Thymer Desktop local MCP (default false). */
-  enabled: boolean;
-  /** Local Thymer Desktop MCP URL (default "http://127.0.0.1:13100/mcp"). */
-  mcpUrl: string;
-  /** Optional Thymer workspace GUID (auto-discovered via list_workspaces when omitted). */
-  workspace?: string;
-  /** Optional Thymer organization hostname when multiple orgs are connected. */
-  organization?: string;
-  /** Target Thymer collection name or GUID (default "Board"). */
-  collection: string;
-  /** Optional Spaces/Projects collection name or GUID for automatic record backlinking (default "Spaces"). */
-  spacesCollection?: string;
-  /** Periodic reconciliation and reverse Kanban status sync interval in ms (default 15000). */
-  syncIntervalMs: number;
-  /** Max number of completed/canceled/failed threads to keep synced in Thymer (default 40). */
-  syncCompletedLimit: number;
-  /** Bidirectional sync between XOR shared/memory notes and a Thymer Memory collection (default false). */
-  memoryEnabled?: boolean;
-  /** Target Thymer collection name or GUID for shared memory notes (default "Memory"). */
-  memoryCollection?: string;
-  /** Max number of recent shared memory notes to sync into Thymer (default 120). */
-  memoryLimit?: number;
-  /** XOR project holding shared memory notes (default "shared"). */
-  memoryProject?: string;
-  /** XOR database holding shared memory notes (default "memory"). */
-  memoryDb?: string;
-}
-
 export interface BoardConfig {
   enabled: boolean;
   backend: BoardBackendKind;
@@ -678,7 +649,6 @@ export interface BoardConfig {
   channels?: BoardChannelConfig[];
   watchers?: BoardWatcherConfig[];
   mirror?: BoardMirrorConfig;
-  thymer?: BoardThymerConfig;
 }
 
 export type TabLayoutMode = "auto" | "columns" | "grid" | "rows";
@@ -765,7 +735,7 @@ export interface BridgeConfig {
   socketPath: string;
   hubUrl: string;
   authToken: string;
-  /** Allowed browser CORS origins for HTTP /api/* endpoints (supports wildcards like "https://*.thymer.com"). */
+  /** Allowed browser CORS origins for HTTP /api/* endpoints (supports wildcards like "https://*.example.com"). */
   corsOrigins?: string[];
   mcp: {
     enabled: boolean;

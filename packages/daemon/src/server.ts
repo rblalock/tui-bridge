@@ -54,8 +54,6 @@ function isAuthorized(req: IncomingMessage, authToken: string): boolean {
 }
 
 const DEFAULT_CORS_ORIGINS = [
-  "https://thymer.com",
-  "https://*.thymer.com",
   "http://localhost:*",
   "http://127.0.0.1:*",
   "https://localhost:*",

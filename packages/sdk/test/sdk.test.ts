@@ -240,4 +240,22 @@ target = "cmd"
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("ignores a leftover [board.thymer] section from older configs", () => {
+    const dir = mkdtempSync(join(tmpdir(), "tui-bridge-sdk-legacy-"));
+    try {
+      const path = join(dir, "legacy.toml");
+      writeFileSync(
+        path,
+        '[board]\nbackend = "sqlite"\n\n[board.thymer]\nenabled = true\nmcp_url = "http://127.0.0.1:13100/mcp"\n',
+        "utf8",
+      );
+      const cfg = loadConfig(path);
+      assert.equal(cfg.board?.backend, "sqlite");
+      assert.equal(cfg.board?.enabled, true);
+      assert.equal("thymer" in (cfg.board ?? {}), false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
