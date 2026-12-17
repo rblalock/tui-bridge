@@ -535,6 +535,7 @@ export interface BoardThread {
   author: string;
   assignee: string;
   claimedBy: string;
+  claimEpoch?: number;
   leaseUntilMs?: number | null;
   priority: number;
   labels: Record<string, string>;
@@ -599,6 +600,11 @@ export interface BoardSnapshot {
   writerLocked?: boolean;
   /** PID holding the single-writer board.db lock, if known. */
   writerPid?: number;
+  /** Global emergency kill switch: when true, new claims, watchers, schedules, and agent settlements are frozen. */
+  halted?: boolean;
+  haltedAt?: number;
+  haltedBy?: string;
+  haltReason?: string;
   channels: BoardChannel[];
   threads: BoardThread[];
   recentEvents: BoardEvent[];
@@ -640,6 +646,10 @@ export interface BoardWatcherConfig {
   signing?: "standard-webhooks";
   promptTemplate?: string;
   cooldownSec?: number;
+  /** Persistent loop-breaker cap: max fires per thread within hopWindowSec before holding thread (default 8). */
+  maxHops?: number;
+  /** Rolling window in seconds for persistent loop-breaker hop accounting (default 1800). */
+  hopWindowSec?: number;
 }
 
 export interface BoardInboxItem {

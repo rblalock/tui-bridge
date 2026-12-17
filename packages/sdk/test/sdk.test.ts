@@ -360,4 +360,64 @@ target = "cmd"
     assert.equal(unclosed.blocks.length, 0);
     assert.match(unclosed.prose, /title: Oops/);
   });
+
+  it("parses :::result proof blocks and :::finding verifier blocks gracefully", () => {
+    const body = [
+      "Both webhook retry fixes are verified. No action needed.",
+      "",
+      ":::result",
+      "category: code",
+      "title: Webhook retry cap verified",
+      "repo: acme-api",
+      "branch: fix/webhook-dlq",
+      "sha: 8f31c9a",
+      "url: https://github.com/example/acme-api/pull/42",
+      "- [x] pnpm typecheck (exit 0)",
+      "- PASS: pnpm test (214/214)",
+      ":::",
+      "",
+      ":::finding",
+      "severity: blocking",
+      "title: Missing migration rollback script",
+      "evidence: db/migrations/0042.sql",
+      "Down migration is empty; add DROP INDEX before merging.",
+      ":::",
+    ].join("\n");
+
+    const parsed = parseBoardBlocks(body);
+    assert.equal(parsed.prose, "Both webhook retry fixes are verified. No action needed.");
+    assert.equal(parsed.blocks.length, 2);
+
+    const res = parsed.blocks[0];
+    assert.equal(res?.kind, "result");
+    if (res?.kind === "result") {
+      assert.equal(res.status, "verified");
+      assert.equal(res.category, "code");
+      assert.equal(res.repo, "acme-api");
+      assert.equal(res.branch, "fix/webhook-dlq");
+      assert.equal(res.sha, "8f31c9a");
+      assert.equal(res.url, "https://github.com/example/acme-api/pull/42");
+      assert.equal(res.checks.length, 2);
+      assert.equal(res.checks[0]?.ok, true);
+      assert.equal(res.checks[1]?.ok, true);
+    }
+
+    const finding = parsed.blocks[1];
+    assert.equal(finding?.kind, "finding");
+    if (finding?.kind === "finding") {
+      assert.equal(finding.severity, "blocking");
+      assert.equal(finding.blocking, true);
+      assert.equal(finding.title, "Missing migration rollback script");
+      assert.equal(finding.evidence, "db/migrations/0042.sql");
+      assert.match(finding.detail || "", /DROP INDEX/);
+    }
+
+    // Failing check automatically infers failed status when status header omitted
+    const failedRes = parseBoardBlocks(":::result\n- PASS: lint\n- FAIL: unit tests (exit 1)\n:::");
+    assert.equal(failedRes.blocks[0]?.kind, "result");
+    if (failedRes.blocks[0]?.kind === "result") {
+      assert.equal(failedRes.blocks[0].status, "failed");
+      assert.equal(failedRes.blocks[0].checks[1]?.ok, false);
+    }
+  });
 });

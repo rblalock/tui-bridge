@@ -655,6 +655,9 @@ export function App() {
             machines={machines}
             hasT3Plugin={hasT3Plugin}
             snapshotGeneratedAt={snapshot?.generatedAt ?? 0}
+            boardHalted={Boolean(snapshot?.board?.halted)}
+            boardHaltedBy={snapshot?.board?.haltedBy}
+            boardHaltReason={snapshot?.board?.haltReason}
             humanActor={humanActor}
             readOnly={Boolean(me?.readOnly)}
             selectedThreadId={selectedThreadId}

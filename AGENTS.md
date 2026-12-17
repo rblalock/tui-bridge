@@ -1,9 +1,26 @@
 # AGENTS.md — Agent Authoring Guide for TUI Bridge
 
-TUI Bridge is built around two core principles:
+TUI Bridge is built around two technical principles and one **Outcome & VP-View Rubric** that governs every feature, UX change, and architecture decision:
 
 1. **Every human interaction is computer-driveable** — Every custom UI view or control in `packages/tui` is built with `definePrimitive` from `tui` ([`vercel-labs/tui`](https://github.com/vercel-labs/tui)), exposing typed `state`, `items`, and `actions` so human shortcuts/clicks and `tui/agent` MCP calls execute the exact same functions. Never add a keyboard shortcut or click handler that bypasses `BridgeActionsApi` or a primitive's `api`.
 2. **Pluggable by default** — Adding support for a new tool (Vercel, Jira, Stripe, Slack, Ollama, Kubernetes, private internal tools, etc.) should never require editing core UI or MCP routing code.
+
+## Outcome & VP-View Rubric (Apply Before Building Anything)
+
+Before designing or adding any Board, Daemon, TUI, or Web feature, check it against all six rules (grounded in [Outcome Engineering](https://www.outcomeengineering.systems/) and executive-altitude agent operations). **If a change fails this rubric, simplify or cut it.**
+
+1. **Human = decision maker on outcomes, not manager of micro-work.** Agents own tasks, retries, handoffs, and routine recovery. The human defines what must remain true, sets authority bounds, and makes consequential judgment calls. An AI system has not reduced work if supervising it becomes the job.
+2. **Two views, not one crowded board — and keep chat first-class.** Separate the **Machine Layer** (every task, dependency, claim, retry, trace, and receipt — preserved for agents and on-demand audit) from the **Human Layer** (a calm **Briefing** lens surfacing only **Decisions**, **Exceptions**, and **Verified Recap**). Never trap the human in rigid bespoke forms: every decision and outcome stays a real chat thread with a live composer so the human can click a structured action *or* just talk freely. Never hide the proof, and never make reviewing all the work the default experience.
+3. **Invisible machinery — refuse over-architecture.** Never build Jira-for-agents, ceremonial taxonomies, heavyweight workflow DSLs, or retrospective vanity dashboards ("what does this view change about what happens next?"). Solve real failure modes with the smallest mechanism that works; extend existing primitives before inventing new subsystems.
+4. **Outcomes carry proof, and "done" is a state.** Never trust a worker's free-text "done" without verifiable evidence (deterministic checks first: tests/SHAs/probes/artifacts). Where practical, outcomes stay checked over time rather than forgotten after one commit.
+5. **Authority is explicit and bounded.** Routine, reversible work should run unattended; irreversible, external, or high-blast-radius actions (`blast=prod`, deploys, money, external comms) must stop cleanly for a human decision.
+6. **Be brief. Be brilliant. Be gone.** Every human-facing update, Board card, Decision, and Recap must lead with:
+   - **What changed?** (answer/result first — never a chronological work log)
+   - **Why does it matter?** (real stakes: customer, deadline, cost, risk, or unblocked work)
+   - **What do you need from me?** (explicit decision/recommendation/tradeoff, or `"No action needed."`)
+   Put proof and background detail *below* the opening or one click away.
+
+Active roadmap & execution checklist: [`docs/autopilot-plan.md`](./docs/autopilot-plan.md).
 
 ## Bundled Agent Skills
 

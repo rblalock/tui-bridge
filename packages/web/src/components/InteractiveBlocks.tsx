@@ -4,8 +4,10 @@ import {
   buildPlanReplyPayload,
   buildReviewReplyPayload,
   type BoardChoiceBlock,
+  type BoardFindingBlock,
   type BoardInteractiveBlock,
   type BoardPlanBlock,
+  type BoardResultBlock,
   type BoardReviewBlock,
   type BoardReviewNote,
   type BoardRunBlock,
@@ -521,6 +523,127 @@ function SecretBlockView({ block }: { block: BoardSecretBlock }) {
   );
 }
 
+function ResultBlockView({ block }: { block: BoardResultBlock }) {
+  const [expanded, setExpanded] = useState(block.status === "failed");
+  const passedCount = block.checks.filter((c) => c.ok).length;
+  const hasDetails = Boolean(block.repo || block.branch || block.sha || block.checks.length > 0);
+  const badgeClass =
+    block.status === "verified"
+      ? "tb-badge-ok"
+      : block.status === "failed"
+        ? "tb-badge-danger"
+        : "tb-badge-warn";
+  const statusLabel =
+    block.status === "verified" ? "Verified" : block.status === "failed" ? "Failed" : "Pending check";
+
+  return (
+    <div className="tb-card my-3 p-3.5">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex min-w-0 flex-wrap items-center gap-2">
+          <span className={`tb-badge ${badgeClass}`}>{statusLabel}</span>
+          <span className="truncate text-[13px] font-semibold text-[var(--fg)]">
+            {block.title || (block.category ? `${block.category} proof` : "Outcome proof")}
+          </span>
+          {block.checks.length > 0 && (
+            <span className="mono text-[11px] text-[var(--fg-muted)]">
+              {passedCount}/{block.checks.length} checks
+            </span>
+          )}
+        </div>
+        <div className="flex items-center gap-1.5">
+          {block.url && (
+            <a
+              href={block.url}
+              target="_blank"
+              rel="noreferrer"
+              className="tb-btn tb-btn-sm"
+            >
+              <span>Link</span>
+              <ExternalIcon size={11} />
+            </a>
+          )}
+          {hasDetails && (
+            <button
+              type="button"
+              className="tb-btn tb-btn-sm"
+              onClick={() => setExpanded((v) => !v)}
+            >
+              {expanded ? "Hide proof" : "Inspect proof"}
+            </button>
+          )}
+        </div>
+      </div>
+
+      {block.summary && (
+        <p className="mt-2 text-[12.5px] text-[var(--fg-muted)]">{block.summary}</p>
+      )}
+
+      {expanded && hasDetails && (
+        <div className="mt-2.5 rounded-lg border border-[var(--border)] bg-[var(--code-bg)] px-3 py-2.5 text-[12px]">
+          {(block.repo || block.branch || block.sha) && (
+            <div className="mono mb-2 flex flex-wrap gap-x-3 gap-y-1 text-[11px] text-[var(--fg-muted)]">
+              {block.repo && <span>repo: {block.repo}</span>}
+              {block.branch && <span>branch: {block.branch}</span>}
+              {block.sha && <span>sha: {block.sha}</span>}
+            </div>
+          )}
+          {block.checks.length > 0 && (
+            <div className="flex flex-col gap-1">
+              {block.checks.map((chk, idx) => (
+                <div key={idx} className="mono flex items-start gap-2 text-[11.5px]">
+                  <span className={chk.ok ? "text-[var(--ok)]" : "text-[var(--danger)]"}>
+                    {chk.ok ? "✓" : "✕"}
+                  </span>
+                  <span className={chk.ok ? "text-[var(--fg)]" : "text-[var(--danger)]"}>
+                    {chk.label}
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function FindingBlockView({ block }: { block: BoardFindingBlock }) {
+  const [showDetail, setShowDetail] = useState(block.blocking);
+  const badgeClass =
+    block.severity === "blocking"
+      ? "tb-badge-danger"
+      : block.severity === "warning"
+        ? "tb-badge-warn"
+        : "";
+  const label = block.blocking ? "Blocking finding" : block.severity === "warning" ? "Warning" : "Note";
+
+  return (
+    <div className="tb-card my-3 p-3.5">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex min-w-0 flex-wrap items-center gap-2">
+          <span className={`tb-badge ${badgeClass}`}>{label}</span>
+          <span className="text-[13px] font-semibold text-[var(--fg)]">{block.title}</span>
+        </div>
+        {(block.detail || block.evidence) && (
+          <button
+            type="button"
+            className="tb-btn tb-btn-sm"
+            onClick={() => setShowDetail((v) => !v)}
+          >
+            {showDetail ? "Hide details" : "Inspect"}
+          </button>
+        )}
+      </div>
+      {showDetail && (block.detail || block.evidence) && (
+        <div className="mt-2 rounded-lg border border-[var(--border)] bg-[var(--code-bg)] px-3 py-2 text-[12px] text-[var(--fg-muted)]">
+          {block.evidence && <div className="mono mb-1 text-[11px] text-[var(--fg)]">{block.evidence}</div>}
+          {block.detail && <div className="whitespace-pre-wrap">{block.detail}</div>}
+        </div>
+      )}
+    </div>
+  );
+}
+
 export function InteractiveBlockRenderer(
   props: { block: BoardInteractiveBlock } & BlockCallbacks,
 ) {
@@ -529,5 +652,7 @@ export function InteractiveBlockRenderer(
   if (block.kind === "choice") return <ChoiceBlockView block={block} {...rest} />;
   if (block.kind === "review") return <ReviewBlockView block={block} {...rest} />;
   if (block.kind === "run") return <RunBlockView block={block} {...rest} />;
+  if (block.kind === "result") return <ResultBlockView block={block} />;
+  if (block.kind === "finding") return <FindingBlockView block={block} />;
   return <SecretBlockView block={block} />;
 }

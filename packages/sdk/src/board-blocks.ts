@@ -1,7 +1,7 @@
 /**
  * Graceful-degradation parser for structured interactive Board message blocks:
  * `:::plan`, `:::choice` (including image comparisons), `:::review` (Guided Reviews),
- * `:::run`, and `:::secret`.
+ * `:::run`, `:::secret`, `:::result` (verifiable proof), and `:::finding` (verifier findings).
  *
  * Plain messages without `:::` fences return `blocks: []` and preserve full body verbatim.
  */
@@ -59,12 +59,42 @@ export interface BoardSecretBlock {
   why?: string;
 }
 
+export interface BoardResultCheck {
+  label: string;
+  ok: boolean;
+  detail?: string;
+}
+
+export interface BoardResultBlock {
+  kind: "result";
+  status: "verified" | "pending" | "failed";
+  category?: "code" | "ops" | "outcome";
+  title?: string;
+  repo?: string;
+  branch?: string;
+  sha?: string;
+  url?: string;
+  checks: BoardResultCheck[];
+  summary?: string;
+}
+
+export interface BoardFindingBlock {
+  kind: "finding";
+  severity: "blocking" | "warning" | "info";
+  blocking: boolean;
+  title: string;
+  evidence?: string;
+  detail?: string;
+}
+
 export type BoardInteractiveBlock =
   | BoardPlanBlock
   | BoardChoiceBlock
   | BoardReviewBlock
   | BoardRunBlock
-  | BoardSecretBlock;
+  | BoardSecretBlock
+  | BoardResultBlock
+  | BoardFindingBlock;
 
 export interface ParsedBoardMessage {
   /** Plain prose segments outside structured blocks, trimmed. */
@@ -73,7 +103,7 @@ export interface ParsedBoardMessage {
   blocks: BoardInteractiveBlock[];
 }
 
-const BLOCK_START_RE = /^:::(plan|choice|review|run|secret)\s*$/i;
+const BLOCK_START_RE = /^:::(plan|choice|review|run|secret|result|finding)\s*$/i;
 const BLOCK_END_RE = /^:::\s*$/;
 
 function parseKvHeader(lines: string[]): { headers: Record<string, string>; rest: string[] } {
@@ -248,6 +278,96 @@ function parseSecretBlock(lines: string[]): BoardSecretBlock {
   };
 }
 
+function parseResultBlock(lines: string[]): BoardResultBlock {
+  const { headers, rest } = parseKvHeader(lines);
+  const checks: BoardResultCheck[] = [];
+  const summaryLines: string[] = [];
+
+  for (const raw of rest) {
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    const chk = /^[-*]\s+\[([ xX!])\]\s+(.+)$/.exec(trimmed);
+    if (chk) {
+      checks.push({ ok: chk[1]!.toLowerCase() === "x", label: chk[2]!.trim() });
+      continue;
+    }
+    const verdict = /^[-*]\s+(PASS|OK|FAIL|FAILED|ERROR)\s*[:\-–—]?\s+(.+)$/i.exec(trimmed);
+    if (verdict) {
+      const ok = /^(pass|ok)$/i.test(verdict[1]!);
+      checks.push({ ok, label: verdict[2]!.trim() });
+      continue;
+    }
+    const bullet = /^[-*]\s+(.+)$/.exec(trimmed);
+    if (bullet) {
+      const text = bullet[1]!.trim();
+      const failed = /\b(fail|failed|exit\s+[1-9]\d*|error)\b/i.test(text);
+      checks.push({ ok: !failed, label: text });
+      continue;
+    }
+    summaryLines.push(trimmed);
+  }
+
+  const rawStatus = (headers["status"] || "").toLowerCase();
+  let status: BoardResultBlock["status"];
+  if (rawStatus === "failed" || rawStatus === "fail" || rawStatus === "error") {
+    status = "failed";
+  } else if (rawStatus === "pending" || rawStatus === "unverified" || rawStatus === "verifying") {
+    status = "pending";
+  } else if (rawStatus === "verified" || rawStatus === "passed" || rawStatus === "pass" || rawStatus === "ok") {
+    status = "verified";
+  } else if (checks.some((c) => !c.ok)) {
+    status = "failed";
+  } else {
+    status = "verified";
+  }
+
+  const rawCategory = (headers["category"] || headers["kind"] || headers["type"] || "").toLowerCase();
+  const category: BoardResultBlock["category"] =
+    rawCategory === "code" || rawCategory === "ops" || rawCategory === "outcome" ? rawCategory : undefined;
+  const summary = [headers["summary"], ...summaryLines].filter(Boolean).join(" ").trim();
+
+  return {
+    kind: "result",
+    status,
+    ...(category ? { category } : {}),
+    ...(headers["title"] ? { title: headers["title"] } : {}),
+    ...(headers["repo"] ? { repo: headers["repo"] } : {}),
+    ...(headers["branch"] ? { branch: headers["branch"] } : {}),
+    ...(headers["sha"] || headers["head_sha"] ? { sha: headers["sha"] || headers["head_sha"] } : {}),
+    ...(headers["url"] || headers["pr"] || headers["artifact"]
+      ? { url: headers["url"] || headers["pr"] || headers["artifact"] }
+      : {}),
+    checks,
+    ...(summary ? { summary } : {}),
+  };
+}
+
+function parseFindingBlock(lines: string[]): BoardFindingBlock {
+  const { headers, rest } = parseKvHeader(lines);
+  const rawSeverity = (headers["severity"] || "").toLowerCase();
+  const explicitBlocking = headers["blocking"] ? /^(true|yes|1)$/i.test(headers["blocking"]) : undefined;
+  const severity: BoardFindingBlock["severity"] =
+    rawSeverity === "blocking" || rawSeverity === "critical" || rawSeverity === "high"
+      ? "blocking"
+      : rawSeverity === "warning" || rawSeverity === "warn" || rawSeverity === "medium"
+        ? "warning"
+        : rawSeverity === "info" || rawSeverity === "low" || rawSeverity === "nit"
+          ? "info"
+          : explicitBlocking
+            ? "blocking"
+            : "warning";
+  const blocking = explicitBlocking ?? severity === "blocking";
+  const detail = rest.map((l) => l.trim()).filter(Boolean).join("\n");
+  return {
+    kind: "finding",
+    severity,
+    blocking,
+    title: headers["title"] || detail.split("\n")[0] || "Verification finding",
+    ...(headers["evidence"] || headers["url"] ? { evidence: headers["evidence"] || headers["url"] } : {}),
+    ...(detail && detail !== headers["title"] ? { detail } : {}),
+  };
+}
+
 /**
  * Parses `:::plan`, `:::choice`, `:::review`, `:::run`, and `:::secret` blocks out of a Board message body.
  * Unclosed blocks fall back cleanly to plain prose.
@@ -301,6 +421,8 @@ export function parseBoardBlocks(body: string): ParsedBoardMessage {
           else if (kind === "review") blocks.push(parseReviewBlock(innerLines));
           else if (kind === "run") blocks.push(parseRunBlock(innerLines));
           else if (kind === "secret") blocks.push(parseSecretBlock(innerLines));
+          else if (kind === "result") blocks.push(parseResultBlock(innerLines));
+          else if (kind === "finding") blocks.push(parseFindingBlock(innerLines));
           i = j;
           continue;
         }

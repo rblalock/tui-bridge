@@ -102,6 +102,30 @@ export const BOARD_SLASH_COMMANDS: SlashCommandSpec[] = [
     kind: "template",
     insertText: `:::review id=review-1 title="Ready for review"\nSummary of what changed and what to check.\n:::\n`,
   },
+  {
+    id: "result",
+    cmd: "/result",
+    usage: "/result",
+    description: "Insert a collapsible :::result verifiable proof block",
+    kind: "template",
+    insertText: `:::result\ncategory: code\ntitle: Verified outcome\n- [x] pnpm typecheck (exit 0)\n- [x] pnpm test (exit 0)\n:::\n`,
+  },
+  {
+    id: "halt",
+    cmd: "/halt",
+    usage: "/halt [reason]",
+    description: "Emergency kill switch: freeze automated dispatch, claims, and watchers",
+    kind: "action",
+    insertText: "/halt ",
+  },
+  {
+    id: "resume",
+    cmd: "/resume",
+    usage: "/resume",
+    description: "Resume Board dispatch, claims, and watchers after /halt",
+    kind: "action",
+    insertText: "/resume",
+  },
 ];
 
 export type ParsedSlashCommand =
@@ -109,7 +133,9 @@ export type ParsedSlashCommand =
   | { kind: "claim" }
   | { kind: "assign"; assignee: string }
   | { kind: "schedule"; inSec: number; prompt: string }
-  | { kind: "label"; set: Record<string, string> };
+  | { kind: "label"; set: Record<string, string> }
+  | { kind: "halt"; reason: string }
+  | { kind: "resume" };
 
 function parseDurationToSeconds(raw: string): number | null {
   const m = /^(\d+)\s*(s|sec|secs|m|min|mins|h|hr|hrs|d|day|days)$/i.exec(raw.trim());
@@ -156,6 +182,12 @@ export function parseBoardSlashCommand(raw: string): ParsedSlashCommand | null {
       return { kind: "schedule", inSec, prompt: parts.slice(1).join(" ") };
     }
     return { kind: "schedule", inSec: 3600, prompt: rest || "Follow up on this thread" };
+  }
+  if (cmd === "/halt") {
+    return { kind: "halt", reason: rest };
+  }
+  if (cmd === "/resume") {
+    return { kind: "resume" };
   }
   if (cmd === "/label") {
     const set: Record<string, string> = {};

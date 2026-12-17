@@ -69,6 +69,8 @@ export function cleanPreviewSnippet(raw?: string | null): string {
   if (firstBlock.kind === "choice") return firstBlock.prompt;
   if (firstBlock.kind === "review") return firstBlock.title;
   if (firstBlock.kind === "run") return firstBlock.title;
+  if (firstBlock.kind === "result") return firstBlock.title || firstBlock.summary || `Result (${firstBlock.status})`;
+  if (firstBlock.kind === "finding") return `[${firstBlock.severity}] ${firstBlock.title}`;
   return `Secret required: ${firstBlock.name}`;
 }
 
@@ -93,6 +95,10 @@ export function getThreadNeedsYouReason(thread: BoardThread, humanActor: string)
     const review = parsed.blocks.find((b) => b.kind === "review");
     if (review && review.kind === "review") {
       return `Review requested: ${review.title}`;
+    }
+    const blockingFinding = parsed.blocks.find((b) => b.kind === "finding" && b.blocking);
+    if (blockingFinding && blockingFinding.kind === "finding") {
+      return `Blocking finding: ${blockingFinding.title}`;
     }
   }
 

@@ -1024,11 +1024,13 @@ export class BridgeStore {
             return {
               ok: false,
               message:
-                res.reason === "task_claimed"
-                  ? `Already claimed by ${res.claimedBy}`
-                  : res.reason === "nothing_ready"
-                    ? "No ready tasks match filter"
-                    : `Claim failed (${res.reason})`,
+                res.reason === "board_halted"
+                  ? "Board is halted — new task claims are frozen until /resume"
+                  : res.reason === "task_claimed"
+                    ? `Already claimed by ${res.claimedBy}`
+                    : res.reason === "nothing_ready"
+                      ? "No ready tasks match filter"
+                      : `Claim failed (${res.reason})`,
               data: { reason: res.reason, claimedBy: res.claimedBy },
             };
           }
@@ -1042,6 +1044,7 @@ export class BridgeStore {
             message: `Claimed ${res.thread!.id} (${res.thread!.title})`,
             data: {
               thread: res.thread,
+              claimEpoch: res.claimEpoch,
               ...(linkedSessionId ? { linkedSessionId } : {}),
             },
           };
@@ -1051,14 +1054,15 @@ export class BridgeStore {
             str("threadId"),
             actor,
             typeof args["leaseSec"] === "number" ? args["leaseSec"] : undefined,
+            typeof args["claimEpoch"] === "number" ? args["claimEpoch"] : undefined,
           );
           return res.ok
             ? {
                 ok: true,
                 message: `Lease renewed for ${res.threadId}`,
-                data: { threadId: res.threadId, leaseUntilMs: res.leaseUntilMs },
+                data: { threadId: res.threadId, leaseUntilMs: res.leaseUntilMs, claimEpoch: res.claimEpoch },
               }
-            : { ok: false, message: res.error || "Renew failed" };
+            : { ok: false, message: res.error || "Renew failed", data: { reason: res.reason } };
         }
         case "complete":
         case "fail":
@@ -1070,10 +1074,30 @@ export class BridgeStore {
             action: actionId as SettleAction,
             actor,
             summary: str("summary") || str("reason") || str("body"),
+            claimEpoch: typeof args["claimEpoch"] === "number" ? args["claimEpoch"] : undefined,
+            force: typeof args["force"] === "boolean" ? args["force"] : undefined,
           });
           return res.ok
             ? { ok: true, message: `Task ${res.thread!.id} → ${res.thread!.status}`, data: { thread: res.thread } }
-            : { ok: false, message: res.error || "Settle failed" };
+            : { ok: false, message: res.error || "Settle failed", data: { reason: res.reason } };
+        }
+        case "halt": {
+          const haltState = this.board.halt(actor, str("reason") || str("summary"));
+          return {
+            ok: true,
+            message: haltState.reason
+              ? `Board halted by ${actor}: ${haltState.reason}`
+              : `Board halted by ${actor} — dispatch and agent claims frozen`,
+            data: haltState,
+          };
+        }
+        case "resume": {
+          const haltState = this.board.resume(actor);
+          return {
+            ok: true,
+            message: `Board resumed by ${actor}`,
+            data: haltState,
+          };
         }
         case "approve": {
           const res = this.board.approveProposal(str("threadId"), {

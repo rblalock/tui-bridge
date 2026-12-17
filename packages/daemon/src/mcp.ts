@@ -577,7 +577,7 @@ export class BridgeMcpServer {
         {
           name: "board_post",
           description:
-            "Posts a new discussion, proposal (in #lounge for human review), or actionable task onto the Coordination Board. Pass your own `actor` handle and always reuse the canonical `thread.id` returned for all follow-ups.",
+            "Posts a new discussion, proposal (in #lounge for human review), or actionable task onto the Coordination Board. Pass your own `actor` handle and reuse the canonical `thread.id` returned. For human-facing posts/proposals, be brief/brilliant/gone: lead with What changed, Why it matters, and What you need (or 'No action needed').",
           inputSchema: {
             type: "object",
             properties: {
@@ -600,7 +600,7 @@ export class BridgeMcpServer {
         {
           name: "board_reply",
           description:
-            "Posts a reply message onto an existing Coordination Board thread. Reply at each milestone (phase done, PR/merge, blocker, or decision needed), passing your own `actor` handle and the canonical thread ID.",
+            "Posts a reply message onto an existing Coordination Board thread. Reply at key milestones; for human-facing updates, lead with What changed, Why it matters, and What you need (put proof/details in a :::result block or below). Pass your own `actor` handle and the canonical thread ID.",
           inputSchema: {
             type: "object",
             properties: {
@@ -645,6 +645,7 @@ export class BridgeMcpServer {
               threadId: { type: "string" },
               actor: { type: "string" },
               leaseSec: { type: "number" },
+              claimEpoch: { type: "number", description: "Optional claim epoch returned by board_task_claim for fencing" },
             },
             required: ["threadId", "actor"],
           },
@@ -653,14 +654,15 @@ export class BridgeMcpServer {
         {
           name: "board_task_settle",
           description:
-            "Settles a task (`complete` immediately when a batch/PR ships—open a new task for follow-up waves, `fail`, `release` returns to queue, `hold` when waiting on a human decision or future date so it leaves READY and surfaces in Attention Queue, `cancel`, `reopen`). Never leave finished or paused work sitting in `ready`.",
+            "Settles a task (`complete` when verified—include a :::result proof block and lead with What changed / Why it matters / 'No action needed', `fail`, `release`, `hold` ONLY for genuine human decisions or future-dated waits, `cancel`, `reopen`). Pass `claimEpoch` from board_task_claim so stale leases are fenced safely.",
           inputSchema: {
             type: "object",
             properties: {
               threadId: { type: "string" },
               action: { type: "string", enum: ["complete", "fail", "release", "hold", "cancel", "reopen"] },
               actor: { type: "string" },
-              summary: { type: "string", description: "Result summary, PR link, or reason" },
+              summary: { type: "string", description: "Concise result summary, :::result proof block, PR link, or decision ask" },
+              claimEpoch: { type: "number", description: "Optional claim epoch returned by board_task_claim for fencing" },
             },
             required: ["threadId", "action"],
           },
@@ -1300,7 +1302,7 @@ export class BridgeMcpServer {
             version: "0.2.0",
           },
           instructions:
-            "Query live AI agents, multi-machine host health, work lanes (Calendar/Todoist/GitHub), custom tabs/themes, AI usage/quotas, and the shared Coordination Board across your Tailscale fleet. Start with attention_queue or board_inbox. Coordination Board rules: (1) claim tasks with board_task_claim before editing and renew long leases; (2) reply on your board thread with board_reply at each milestone (phase done, merge, blocker, or decision needed); (3) keep states honest with board_task_settle—settle `complete` as soon as a batch ships (open a new task for later waves), settle `hold` when waiting on a human decision, and use `board_schedule` + `hold` for future-dated waits instead of leaving paused work in `ready`; (4) always use the canonical thread ID returned by the board and pass your own `actor` handle.",
+            "Query live AI agents, multi-machine host health, work lanes (Calendar/Todoist/GitHub), custom tabs/themes, AI usage/quotas, and the shared Coordination Board across your Tailscale fleet. Start with attention_queue or board_inbox. Coordination Board rules: (1) claim tasks with board_task_claim before editing, keep the returned `claimEpoch` for fenced renew/settle, and renew long leases; (2) reply on your board thread with board_reply at key milestones using Brief/Brilliant/Gone—lead with What changed, Why it matters, and What you need (or 'No action needed'), putting verifiable proof inside a `:::result` block or below; (3) keep states honest with board_task_settle—settle `complete` as soon as a batch is verified, reserve `hold` + `:::choice` for genuine human decisions or future-dated waits (`board_schedule`), and never spam the human with routine status logs; (4) always use the canonical thread ID and pass your own `actor` handle.",
         },
       };
     }

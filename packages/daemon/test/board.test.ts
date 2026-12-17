@@ -2749,4 +2749,193 @@ describe("@tui-bridge/daemon Coordination Board", () => {
       store.stop();
     }
   });
+
+  it("Phase 0 fault-injection: 30-worker claim fencing, zombie-lease rejection, persistent loop breaker, and /halt", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "tui-bridge-phase0-"));
+    const dbPath = join(dir, "board.db");
+    let fakeNow = 1_750_000_000_000;
+    const firedSchedules: string[] = [];
+
+    const makeBoard = () =>
+      new BoardEngine({
+        config: {
+          dbPath,
+          backend: "sqlite",
+          defaultLeaseSec: 60,
+          humanActor: "alice",
+          watchers: [
+            {
+              name: "bot-a-watch",
+              events: ["message.posted"],
+              channels: ["tasks", "ops"],
+              ignoreActors: ["bot-a"],
+              targetKind: "webhook",
+              target: "http://127.0.0.1:9999/a",
+              cooldownSec: 5,
+              maxHops: 4,
+              hopWindowSec: 600,
+            },
+          ],
+        },
+        nowFn: () => fakeNow,
+        acquireWriterLock: false,
+        onScheduleFired: (sch) => firedSchedules.push(sch.id),
+      });
+
+    let board = makeBoard();
+    await board.start();
+
+    try {
+      // 1. 30 workers race to claim 10 tasks (each with a blocked downstream dependent)
+      const roots: string[] = [];
+      const dependents: string[] = [];
+      for (let i = 0; i < 10; i++) {
+        const r = board.createThread({
+          channel: "tasks",
+          title: `Root task ${i}`,
+          kind: "task",
+          author: "alice",
+          priority: 10 + i,
+        });
+        const d = board.createThread({
+          channel: "tasks",
+          title: `Dependent task ${i}`,
+          kind: "task",
+          author: "alice",
+          dependsOn: [r.thread.id],
+        });
+        roots.push(r.thread.id);
+        dependents.push(d.thread.id);
+      }
+
+      const winners = new Map<string, { worker: string; epoch: number }>();
+      for (let w = 0; w < 30; w++) {
+        const worker = `worker-${w}`;
+        const claim = board.claimTask({ channel: "tasks", actor: worker, leaseSec: 60 });
+        if (claim.ok && claim.thread) {
+          assert.equal(winners.has(claim.thread.id), false, "No task may ever be double-claimed");
+          assert.equal(claim.claimEpoch, 1);
+          assert.equal(claim.thread.claimEpoch, 1);
+          winners.set(claim.thread.id, { worker, epoch: claim.claimEpoch! });
+        }
+      }
+      assert.equal(winners.size, 10, "Exactly 10 of 30 workers win the 10 ready tasks");
+
+      // 2. Non-holder cannot settle another worker's claimed task
+      const firstRoot = roots[0]!;
+      const firstDep = dependents[0]!;
+      const firstWinner = winners.get(firstRoot)!;
+      const hijack = board.settleTask(firstRoot, {
+        action: "complete",
+        actor: "rogue-worker",
+        summary: "Dishonest complete",
+      });
+      assert.equal(hijack.ok, false);
+      assert.equal(hijack.reason, "not_lease_holder");
+      assert.equal(board.getThread(firstDep)?.thread.status, "blocked");
+
+      // 3. Lease expires -> epoch increments -> zombie original worker is fenced out!
+      fakeNow += 61_000;
+      const zombieSettleWithEpoch = board.settleTask(firstRoot, {
+        action: "complete",
+        actor: firstWinner.worker,
+        claimEpoch: firstWinner.epoch,
+        summary: "Late zombie complete with stale epoch",
+      });
+      assert.equal(zombieSettleWithEpoch.ok, false);
+      assert.equal(zombieSettleWithEpoch.reason, "stale_epoch");
+      assert.equal(board.getThread(firstDep)?.thread.status, "blocked");
+
+      const zombieSettleNoEpoch = board.settleTask(firstRoot, {
+        action: "complete",
+        actor: firstWinner.worker,
+        summary: "Late zombie complete without epoch",
+      });
+      assert.equal(zombieSettleNoEpoch.ok, false);
+      assert.equal(zombieSettleNoEpoch.reason, "lease_expired");
+      assert.equal(board.getThread(firstDep)?.thread.status, "blocked");
+
+      // Replacement worker claims -> gets incremented epoch (3: 1 initial, 2 expiry, 3 new claim) -> settles cleanly!
+      const replacement = board.claimTask({ threadId: firstRoot, actor: "worker-replacement", leaseSec: 120 });
+      assert.equal(replacement.ok, true);
+      assert.equal(replacement.claimEpoch, 3);
+      assert.equal(board.renewLease(firstRoot, "worker-replacement", 120, 1).reason, "stale_epoch");
+      assert.equal(board.renewLease(firstRoot, "worker-replacement", 120, 3).ok, true);
+
+      const goodSettle = board.settleTask(firstRoot, {
+        action: "complete",
+        actor: "worker-replacement",
+        claimEpoch: 3,
+        summary: "Verified cleanly",
+      });
+      assert.equal(goodSettle.ok, true);
+      assert.equal(board.getThread(firstDep)?.thread.status, "ready", "Valid fenced settlement unblocks dependent");
+
+      // 4. Persistent watcher loop breaker survives daemon restart and resets on human reply
+      const pingThread = board.createThread({
+        channel: "ops",
+        title: "Ping-pong canary",
+        kind: "discussion",
+        author: "bot-b",
+      });
+      let fires = 0;
+      for (let hop = 0; hop < 8; hop++) {
+        fakeNow += 10_000; // past 5s cooldown
+        const rep = board.reply(pingThread.thread.id, { author: "bot-b", body: `Automated reply #${hop + 1}` });
+        const matched = board.matchWatchers(rep.event!);
+        fires += matched.length;
+      }
+      assert.equal(fires, 4, "Loop breaker must cap watcher fires at maxHops=4");
+      assert.equal(board.getWatcherHopCount(pingThread.thread.id, "bot-a-watch").tripped, true);
+      assert.equal(board.getThread(pingThread.thread.id)?.thread.status, "held", "Tripped loop auto-holds thread");
+
+      // Simulate daemon restart on same SQLite file: loop breaker remains tripped!
+      board.stop();
+      board = makeBoard();
+      await board.start();
+      fakeNow += 10_000;
+      const afterRestartRep = board.reply(pingThread.thread.id, { author: "bot-b", body: "Still looping after restart" });
+      assert.equal(board.matchWatchers(afterRestartRep.event!).length, 0, "Tripped loop must persist across restart");
+
+      // Human posts a reply -> resets hop counter so watcher can resume cleanly
+      fakeNow += 10_000;
+      const humanRep = board.reply(pingThread.thread.id, { author: "alice", body: "I stepped in — proceed with option A" });
+      assert.equal(board.getWatcherHopCount(pingThread.thread.id, "bot-a-watch").hopCount, 0);
+      assert.equal(board.matchWatchers(humanRep.event!).length, 1);
+
+      // 5. Global /halt freezes claims, watchers, schedules, and agent settlements — persists across restart
+      const schedThread = roots[1]!;
+      board.scheduleFollowUp({ threadId: schedThread, actor: "bot-a", prompt: "Check CI", inSec: 5 });
+      const halted = board.halt("alice", "Investigating prod deploy");
+      assert.equal(halted.halted, true);
+      assert.equal(board.getSnapshot().halted, true);
+
+      // Reopen DB to prove /halt persists across daemon restart
+      board.stop();
+      board = makeBoard();
+      await board.start();
+      assert.equal(board.isHalted(), true);
+      assert.equal(board.claimTask({ channel: "tasks", actor: "worker-x" }).reason, "board_halted");
+      const haltedAgentSettle = board.settleTask(roots[2]!, { action: "complete", actor: "worker-2", summary: "Nope" });
+      assert.equal(haltedAgentSettle.ok, false);
+      assert.equal(haltedAgentSettle.reason, "board_halted");
+      fakeNow += 20_000;
+      assert.equal(board.fireDueSchedules(fakeNow).length, 0, "Schedules must not fire while halted");
+      const haltedReply = board.reply(pingThread.thread.id, { author: "bot-b", body: "Ping during halt" });
+      assert.equal(board.matchWatchers(haltedReply.event!).length, 0, "Watchers must not fire while halted");
+
+      // Human operator can still override while halted
+      assert.equal(board.settleTask(roots[2]!, { action: "hold", actor: "alice", summary: "Paused manually" }).ok, true);
+
+      // Resume restores normal operations
+      board.resume("alice");
+      assert.equal(board.isHalted(), false);
+      assert.equal(board.fireDueSchedules(fakeNow).length, 1, "Schedules resume cleanly after /resume");
+      assert.equal(firedSchedules.length, 1);
+      assert.equal(board.claimTask({ threadId: firstDep, actor: "worker-after-resume" }).ok, true);
+    } finally {
+      board.stop();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

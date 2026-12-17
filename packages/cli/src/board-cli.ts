@@ -904,6 +904,24 @@ export async function runBoardCommand(
     return;
   }
 
+  if (sub === "halt") {
+    const reason = rest.slice(1).join(" ").trim();
+    const res = await runBoardRpc(cfg, flags, "halt", {
+      actor,
+      ...(reason ? { reason } : {}),
+    });
+    emit(res, () => process.stdout.write(`■ ${res.message}\n`));
+    return;
+  }
+
+  if (sub === "resume") {
+    const res = await runBoardRpc(cfg, flags, "resume", {
+      actor,
+    });
+    emit(res, () => process.stdout.write(`▶ ${res.message}\n`));
+    return;
+  }
+
   process.stderr.write(`Unknown board subcommand "${sub}". Run \`tui-bridge board --help\`.\n`);
   process.exit(1);
 }

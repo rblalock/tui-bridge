@@ -218,6 +218,7 @@ const SCHEMA_STATEMENTS: string[] = [
     author TEXT NOT NULL,
     assignee TEXT NOT NULL DEFAULT '',
     claimed_by TEXT NOT NULL DEFAULT '',
+    claim_epoch INTEGER NOT NULL DEFAULT 0,
     lease_until_ms INTEGER,
     priority INTEGER NOT NULL DEFAULT 50,
     labels_json TEXT NOT NULL DEFAULT '{}',
@@ -429,6 +430,8 @@ export interface BoardEngineOptions {
   outboxLeaseMs?: number;
   /** Periodic full message-ID reconcile interval in ms (default 30 minutes). */
   reconcileIntervalMs?: number;
+  /** Optional controllable clock for deterministic testing (default Date.now). */
+  nowFn?: () => number;
 }
 
 export interface BoardReconcileResult {
@@ -490,12 +493,22 @@ export interface ClaimTaskInput {
 
 export interface ClaimTaskResult {
   ok: boolean;
-  reason?: "claimed" | "task_claimed" | "nothing_ready" | "not_found" | "not_claimable";
+  reason?: "claimed" | "task_claimed" | "nothing_ready" | "not_found" | "not_claimable" | "board_halted";
   claimedBy?: string;
+  claimEpoch?: number;
   thread?: BoardThread;
 }
 
 export type SettleAction = "complete" | "fail" | "release" | "hold" | "cancel" | "reopen";
+
+export type SettleRejectReason = "not_found" | "board_halted" | "stale_epoch" | "not_lease_holder" | "lease_expired";
+
+export interface BoardHaltState {
+  halted: boolean;
+  haltedAt?: number;
+  haltedBy?: string;
+  reason?: string;
+}
 
 export interface BoardSearchOptions {
   q?: string;
@@ -543,6 +556,7 @@ export class BoardEngine {
   private readonly xorTransport?: XorSqlTransport;
   private readonly onChange?: (event?: BoardEvent) => void;
   private readonly onScheduleFired?: (schedule: BoardSchedule, channel: BoardChannel | null) => void;
+  private readonly nowFn: () => number;
   private backendActive: "sqlite" | "xor" = "sqlite";
   private xorPermanentReadOnly = false;
   private xorReconnectAttempts = 0;
@@ -587,6 +601,7 @@ export class BoardEngine {
     };
     this.onChange = opts.onChange;
     this.onScheduleFired = opts.onScheduleFired;
+    this.nowFn = opts.nowFn ?? (() => Date.now());
     this.instanceId = `${process.pid}:${randomUUID().slice(0, 8)}`;
     this.outboxLeaseMs = Math.max(250, opts.outboxLeaseMs ?? 30_000);
     this.reconcileIntervalMs = Math.max(1_000, opts.reconcileIntervalMs ?? c.reconcileIntervalMs ?? 30 * 60_000);
@@ -776,6 +791,28 @@ export class BoardEngine {
       updated_at INTEGER NOT NULL
     )`);
     this.db.exec(`CREATE INDEX IF NOT EXISTS idx_board_delivery_receipts_thread ON board_delivery_receipts (thread_id, updated_at DESC)`);
+    this.db.exec(`CREATE TABLE IF NOT EXISTS board_watcher_hops (
+      thread_id TEXT NOT NULL,
+      watcher_name TEXT NOT NULL,
+      window_start_ms INTEGER NOT NULL,
+      hop_count INTEGER NOT NULL DEFAULT 0,
+      last_actor TEXT NOT NULL DEFAULT '',
+      tripped INTEGER NOT NULL DEFAULT 0,
+      updated_at INTEGER NOT NULL,
+      PRIMARY KEY (thread_id, watcher_name)
+    )`);
+    // Idempotent schema upgrade for claim_epoch on existing board.db files
+    try {
+      const thCols = new Set(
+        (this.db.prepare(`PRAGMA table_info(board_threads)`).all() as Array<{ name?: string }>)
+          .map((c) => String(c.name ?? "")),
+      );
+      if (!thCols.has("claim_epoch")) {
+        this.db.exec(`ALTER TABLE board_threads ADD COLUMN claim_epoch INTEGER NOT NULL DEFAULT 0`);
+      }
+    } catch {
+      // ignore if already migrated
+    }
     try {
       const curRow = this.db.prepare(`SELECT value FROM board_sync_meta WHERE key = 'xor_last_cursor'`).get() as
         | { value?: string }
@@ -791,6 +828,78 @@ export class BoardEngine {
     } catch {
       // ignore meta load errors
     }
+  }
+
+  private now(): number {
+    return this.nowFn();
+  }
+
+  getHaltState(): BoardHaltState {
+    const raw = this.getSyncMeta("board_halted");
+    if (raw !== "1") return { halted: false };
+    const atRaw = Number(this.getSyncMeta("board_halted_at") ?? 0);
+    return {
+      halted: true,
+      haltedAt: Number.isFinite(atRaw) && atRaw > 0 ? atRaw : undefined,
+      haltedBy: this.getSyncMeta("board_halted_by") || undefined,
+      reason: this.getSyncMeta("board_halt_reason") || undefined,
+    };
+  }
+
+  isHalted(): boolean {
+    return this.getSyncMeta("board_halted") === "1";
+  }
+
+  halt(actor: string, reason = ""): BoardHaltState {
+    const now = this.now();
+    const cleanActor = actor.trim() || this.config.humanActor;
+    const cleanReason = reason.trim();
+    this.setSyncMeta("board_halted", "1");
+    this.setSyncMeta("board_halted_at", String(now));
+    this.setSyncMeta("board_halted_by", cleanActor);
+    this.setSyncMeta("board_halt_reason", cleanReason);
+    const ev = this.appendEvent(
+      "board.halted",
+      "ops",
+      "",
+      "",
+      cleanActor,
+      { reason: cleanReason || "Emergency halt activated" },
+      now,
+    );
+    this.onChange?.(ev.event);
+    return this.getHaltState();
+  }
+
+  resume(actor: string): BoardHaltState {
+    const now = this.now();
+    const cleanActor = actor.trim() || this.config.humanActor;
+    this.setSyncMeta("board_halted", "0");
+    this.setSyncMeta("board_halt_reason", "");
+    const ev = this.appendEvent("board.resumed", "ops", "", "", cleanActor, {}, now);
+    this.onChange?.(ev.event);
+    return { halted: false };
+  }
+
+  resetWatcherHops(rawThreadId: string): void {
+    if (this.stopped) return;
+    const threadId = this.resolveThreadId(rawThreadId);
+    try {
+      this.db.prepare(`DELETE FROM board_watcher_hops WHERE thread_id = ?`).run(threadId);
+    } catch {
+      // ignore
+    }
+  }
+
+  getWatcherHopCount(rawThreadId: string, watcherName: string): { hopCount: number; tripped: boolean } {
+    const threadId = this.resolveThreadId(rawThreadId);
+    const row = this.db
+      .prepare(`SELECT hop_count, tripped FROM board_watcher_hops WHERE thread_id = ? AND watcher_name = ?`)
+      .get(threadId, watcherName) as { hop_count?: number; tripped?: number } | undefined;
+    return {
+      hopCount: Number(row?.hop_count ?? 0),
+      tripped: Boolean(row?.tripped),
+    };
   }
 
   getSyncMeta(key: string): string | null {
@@ -2528,6 +2637,7 @@ export class BoardEngine {
       author: String(r["author"]),
       assignee: String(r["assignee"] ?? ""),
       claimedBy: String(r["claimed_by"] ?? ""),
+      claimEpoch: Number(r["claim_epoch"] ?? 0),
       leaseUntilMs:
         r["lease_until_ms"] === null || r["lease_until_ms"] === undefined ? null : Number(r["lease_until_ms"]),
       priority: Number(r["priority"] ?? 50),
@@ -2680,6 +2790,7 @@ export class BoardEngine {
       author,
       assignee,
       claimedBy: "",
+      claimEpoch: 0,
       leaseUntilMs: null,
       priority,
       labels,
@@ -2703,7 +2814,7 @@ export class BoardEngine {
       | undefined;
     if (!row) return { ok: false, error: `Thread ${rawThreadId} not found` };
 
-    const now = Date.now();
+    const now = this.now();
     const msgId = makeShortId("msg");
     const author = input.author.trim() || "agent";
     const body = input.body.trim();
@@ -2711,6 +2822,10 @@ export class BoardEngine {
     const dataJson = JSON.stringify(data);
     const noSync = input.noSync ? 1 : 0;
     const channel = String(row["channel"]);
+
+    if (author.toLowerCase() === this.config.humanActor.toLowerCase()) {
+      this.resetWatcherHops(threadId);
+    }
 
     const insMsgSql = `INSERT INTO board_messages (id, thread_id, author, body, data_json, no_sync, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`;
     const insMsgParams = [msgId, threadId, author, body, dataJson, noSync, now];
@@ -2772,26 +2887,36 @@ export class BoardEngine {
     };
   }
 
-  expireStaleLeases(now = Date.now()): number {
+  expireStaleLeases(now = this.now()): number {
     const stale = this.db
       .prepare(
-        `SELECT id, channel, claimed_by FROM board_threads WHERE status = 'claimed' AND lease_until_ms IS NOT NULL AND lease_until_ms <= ?`,
+        `SELECT id, channel, claimed_by, claim_epoch FROM board_threads WHERE status = 'claimed' AND lease_until_ms IS NOT NULL AND lease_until_ms <= ?`,
       )
       .all(now) as Record<string, unknown>[];
     if (stale.length === 0) return 0;
 
     const xorStmts: Array<{ sql: string; params: unknown[] }> = [];
     let lastEvent: BoardEvent | undefined;
-    const updSql = `UPDATE board_threads SET status = 'ready', claimed_by = '', lease_until_ms = NULL, updated_at = ? WHERE id = ? AND status = 'claimed'`;
-    const upd = this.db.prepare(updSql);
+    const localUpdSql = `UPDATE board_threads SET status = 'ready', claimed_by = '', claim_epoch = claim_epoch + 1, lease_until_ms = NULL, updated_at = ? WHERE id = ? AND status = 'claimed'`;
+    const xorUpdSql = `UPDATE board_threads SET status = 'ready', claimed_by = '', lease_until_ms = NULL, updated_at = ? WHERE id = ? AND status = 'claimed'`;
+    const upd = this.db.prepare(localUpdSql);
 
     for (const r of stale) {
       const id = String(r["id"]);
       const channel = String(r["channel"]);
       const prev = String(r["claimed_by"] ?? "");
+      const prevEpoch = Number(r["claim_epoch"] ?? 0);
       upd.run(now, id);
-      xorStmts.push({ sql: updSql, params: [now, id] });
-      const ev = this.appendEvent("task.expired", channel, id, "", "system", { previousHolder: prev }, now);
+      xorStmts.push({ sql: xorUpdSql, params: [now, id] });
+      const ev = this.appendEvent(
+        "task.expired",
+        channel,
+        id,
+        "",
+        "system",
+        { previousHolder: prev, previousEpoch: prevEpoch, claimEpoch: prevEpoch + 1 },
+        now,
+      );
       xorStmts.push(ev.sqlStmt);
       lastEvent = ev.event;
     }
@@ -2802,7 +2927,10 @@ export class BoardEngine {
   }
 
   claimTask(input: ClaimTaskInput): ClaimTaskResult {
-    const now = Date.now();
+    if (this.isHalted()) {
+      return { ok: false, reason: "board_halted" };
+    }
+    const now = this.now();
     this.expireStaleLeases(now);
 
     const actor = input.actor.trim() || "agent";
@@ -2868,11 +2996,16 @@ export class BoardEngine {
     const id = String(candidate["id"]);
     const channel = String(candidate["channel"]);
 
-    // Atomic conditional update so concurrent claims never double-claim
-    const updSql = `UPDATE board_threads
+    // Atomic conditional update so concurrent claims never double-claim; increments claim_epoch on fresh claim
+    const localUpdSql = `UPDATE board_threads
+      SET status = 'claimed', claimed_by = ?,
+          claim_epoch = CASE WHEN status = 'ready' THEN claim_epoch + 1 ELSE claim_epoch END,
+          lease_until_ms = ?, updated_at = ?
+      WHERE id = ? AND (status = 'ready' OR (status = 'claimed' AND claimed_by = ?))`;
+    const xorUpdSql = `UPDATE board_threads
       SET status = 'claimed', claimed_by = ?, lease_until_ms = ?, updated_at = ?
       WHERE id = ? AND (status = 'ready' OR (status = 'claimed' AND claimed_by = ?))`;
-    const info = this.db.prepare(updSql).run(actor, leaseUntil, now, id, actor);
+    const info = this.db.prepare(localUpdSql).run(actor, leaseUntil, now, id, actor);
     if (Number(info.changes) === 0) {
       const fresh = this.db.prepare(`SELECT claimed_by FROM board_threads WHERE id = ?`).get(id) as
         | Record<string, unknown>
@@ -2880,7 +3013,18 @@ export class BoardEngine {
       return { ok: false, reason: "task_claimed", claimedBy: String(fresh?.["claimed_by"] ?? "") };
     }
 
-    const ev = this.appendEvent("task.claimed", channel, id, "", actor, { leaseUntilMs: leaseUntil, leaseSec }, now);
+    const updated = this.db.prepare(`SELECT * FROM board_threads WHERE id = ?`).get(id) as Record<string, unknown>;
+    const claimEpoch = Number(updated["claim_epoch"] ?? 0);
+
+    const ev = this.appendEvent(
+      "task.claimed",
+      channel,
+      id,
+      "",
+      actor,
+      { leaseUntilMs: leaseUntil, leaseSec, claimEpoch },
+      now,
+    );
     // Guard XOR event insert with `changes() > 0` so concurrent remote claims stay atomic in one batch!
     const leaseMs = Math.min(86_400_000, Math.max(10_000, leaseSec * 1000));
     this.mirrorBoardOpToXor(
@@ -2893,37 +3037,61 @@ export class BoardEngine {
       () => {
         const resolvedId = this.resolveThreadId(id);
         return [
-          { sql: updSql, params: [actor, leaseUntil, now, resolvedId, actor] },
+          { sql: xorUpdSql, params: [actor, leaseUntil, now, resolvedId, actor] },
           {
             sql: `INSERT INTO board_events (type, channel, thread_id, message_id, actor, payload_json, created_at)
               SELECT 'task.claimed', channel, id, '', ?, ?, ?
               FROM board_threads WHERE id = ? AND changes() > 0`,
-            params: [actor, JSON.stringify({ leaseUntilMs: leaseUntil, leaseSec }), now, resolvedId],
+            params: [actor, JSON.stringify({ leaseUntilMs: leaseUntil, leaseSec, claimEpoch }), now, resolvedId],
           },
         ];
       },
     );
     this.onChange?.(ev.event);
 
-    const updated = this.db.prepare(`SELECT * FROM board_threads WHERE id = ?`).get(id) as Record<string, unknown>;
-    return { ok: true, reason: "claimed", thread: this.rowToThread(updated) };
+    return { ok: true, reason: "claimed", claimEpoch, thread: this.rowToThread(updated) };
   }
 
-  renewLease(rawThreadId: string, actor: string, leaseSec?: number): { ok: boolean; error?: string; threadId?: string; leaseUntilMs?: number } {
+  renewLease(
+    rawThreadId: string,
+    actor: string,
+    leaseSec?: number,
+    claimEpoch?: number,
+  ): { ok: boolean; error?: string; reason?: SettleRejectReason; threadId?: string; leaseUntilMs?: number; claimEpoch?: number } {
+    if (this.isHalted()) {
+      return { ok: false, reason: "board_halted", error: "Board is halted — lease renewals paused until /resume" };
+    }
     const threadId = this.resolveThreadId(rawThreadId);
-    const now = Date.now();
+    const now = this.now();
+    this.expireStaleLeases(now);
     const row = this.db.prepare(`SELECT * FROM board_threads WHERE id = ?`).get(threadId) as
       | Record<string, unknown>
       | undefined;
-    if (!row) return { ok: false, error: "Thread not found" };
+    if (!row) return { ok: false, reason: "not_found", error: "Thread not found" };
+    const currentEpoch = Number(row["claim_epoch"] ?? 0);
+    if (claimEpoch !== undefined && claimEpoch !== currentEpoch) {
+      return {
+        ok: false,
+        reason: "stale_epoch",
+        error: `Stale claim epoch ${claimEpoch} (current epoch is ${currentEpoch})`,
+      };
+    }
     if (String(row["status"]) !== "claimed" || String(row["claimed_by"]) !== actor) {
-      return { ok: false, error: `Task is not currently claimed by ${actor}` };
+      return { ok: false, reason: "not_lease_holder", error: `Task is not currently claimed by ${actor}` };
     }
     const sec = Math.max(30, leaseSec ?? this.config.defaultLeaseSec);
     const leaseUntil = now + sec * 1000;
     const updSql = `UPDATE board_threads SET lease_until_ms = ?, updated_at = ? WHERE id = ? AND claimed_by = ?`;
     this.db.prepare(updSql).run(leaseUntil, now, threadId, actor);
-    const ev = this.appendEvent("task.renewed", String(row["channel"]), threadId, "", actor, { leaseUntilMs: leaseUntil }, now);
+    const ev = this.appendEvent(
+      "task.renewed",
+      String(row["channel"]),
+      threadId,
+      "",
+      actor,
+      { leaseUntilMs: leaseUntil, claimEpoch: currentEpoch },
+      now,
+    );
     const leaseMs = Math.min(86_400_000, Math.max(10_000, sec * 1000));
     this.mirrorBoardOpToXor(
       "board_renew",
@@ -2944,7 +3112,7 @@ export class BoardEngine {
       },
     );
     this.onChange?.(ev.event);
-    return { ok: true, threadId, leaseUntilMs: leaseUntil };
+    return { ok: true, threadId, leaseUntilMs: leaseUntil, claimEpoch: currentEpoch };
   }
 
   private unblockDependents(completedThreadId: string, now: number, xorStmts: Array<{ sql: string; params: unknown[] }>): void {
@@ -2967,18 +3135,61 @@ export class BoardEngine {
 
   settleTask(
     rawThreadId: string,
-    input: { action: SettleAction; actor: string; summary?: string },
-  ): { ok: boolean; error?: string; thread?: BoardThread } {
+    input: { action: SettleAction; actor: string; summary?: string; claimEpoch?: number; force?: boolean },
+  ): { ok: boolean; error?: string; reason?: SettleRejectReason; thread?: BoardThread } {
+    const now = this.now();
+    this.expireStaleLeases(now);
+
     const threadId = this.resolveThreadId(rawThreadId);
     const row = this.db.prepare(`SELECT * FROM board_threads WHERE id = ?`).get(threadId) as
       | Record<string, unknown>
       | undefined;
-    if (!row) return { ok: false, error: `Thread ${rawThreadId} not found` };
+    if (!row) return { ok: false, reason: "not_found", error: `Thread ${rawThreadId} not found` };
 
-    const now = Date.now();
     const channel = String(row["channel"]);
     const actor = input.actor.trim() || "agent";
     const summary = (input.summary ?? "").trim();
+    const isHuman = actor.toLowerCase() === this.config.humanActor.toLowerCase();
+    const bypassFencing = Boolean(input.force) || isHuman;
+
+    if (this.isHalted() && !bypassFencing) {
+      return {
+        ok: false,
+        reason: "board_halted",
+        error: "Board is halted — agent settlements are frozen until /resume",
+      };
+    }
+
+    const currentStatus = String(row["status"] ?? "");
+    const currentHolder = String(row["claimed_by"] ?? "");
+    const currentEpoch = Number(row["claim_epoch"] ?? 0);
+    const threadKind = String(row["kind"] ?? "discussion");
+
+    if (!bypassFencing) {
+      if (input.claimEpoch !== undefined && input.claimEpoch !== currentEpoch) {
+        return {
+          ok: false,
+          reason: "stale_epoch",
+          error: `Stale claim epoch ${input.claimEpoch} (current epoch is ${currentEpoch})`,
+        };
+      }
+      if (threadKind === "task" && (input.action === "complete" || input.action === "fail" || input.action === "release")) {
+        if (currentStatus === "claimed" && currentHolder && currentHolder.toLowerCase() !== actor.toLowerCase()) {
+          return {
+            ok: false,
+            reason: "not_lease_holder",
+            error: `Task is currently claimed by ${currentHolder} (not ${actor})`,
+          };
+        }
+        if (currentStatus === "ready" && currentEpoch > 0) {
+          return {
+            ok: false,
+            reason: "lease_expired",
+            error: `Task lease expired or was released (epoch ${currentEpoch}) — re-claim before settling`,
+          };
+        }
+      }
+    }
 
     const statusMap: Record<SettleAction, BoardThreadStatus> = {
       complete: "completed",
@@ -2991,11 +3202,19 @@ export class BoardEngine {
     const nextStatus = statusMap[input.action];
     const xorStmts: Array<{ sql: string; params: unknown[] }> = [];
 
-    const updSql = `UPDATE board_threads
+    const bumpEpoch = input.action === "release" || input.action === "reopen" || input.action === "hold";
+    const localUpdSql = `UPDATE board_threads
+      SET status = ?, claimed_by = '',
+          claim_epoch = ${bumpEpoch ? "claim_epoch + 1" : "claim_epoch"},
+          lease_until_ms = NULL,
+          result_summary = CASE WHEN ? != '' THEN ? ELSE result_summary END,
+          updated_at = ?
+      WHERE id = ?`;
+    const xorUpdSql = `UPDATE board_threads
       SET status = ?, claimed_by = '', lease_until_ms = NULL, result_summary = CASE WHEN ? != '' THEN ? ELSE result_summary END, updated_at = ?
       WHERE id = ?`;
-    this.db.prepare(updSql).run(nextStatus, summary, summary, now, threadId);
-    xorStmts.push({ sql: updSql, params: [nextStatus, summary, summary, now, threadId] });
+    this.db.prepare(localUpdSql).run(nextStatus, summary, summary, now, threadId);
+    xorStmts.push({ sql: xorUpdSql, params: [nextStatus, summary, summary, now, threadId] });
 
     let msgId = "";
     if (summary) {
@@ -3397,11 +3616,12 @@ export class BoardEngine {
     };
   }
 
-  /** Evaluates configured zero-token `[[board.watchers]]` against a new BoardEvent (with cooldowns). */
+  /** Evaluates configured zero-token `[[board.watchers]]` against a new BoardEvent (with cooldowns & persistent loop breaker). */
   matchWatchers(event: BoardEvent): Array<{ watcher: BoardWatcherConfig; thread: BoardThread | null }> {
+    if (this.isHalted()) return [];
     const watchers = this.config.watchers ?? [];
     if (watchers.length === 0) return [];
-    const now = Date.now();
+    const now = this.now();
     const fullThread = event.threadId ? this.getThread(event.threadId) : null;
     const threadObj = fullThread?.thread ?? null;
     const msgPreview =
@@ -3475,6 +3695,61 @@ export class BoardEngine {
       if (now - lastFired < cooldownMs) continue;
       const lastTargetFired = this.watcherTargetCooldowns.get(targetEventKey) ?? 0;
       if (now - lastTargetFired < cooldownMs) continue;
+
+      // Persistent watcher loop breaker: cap repeated automated hops per thread within rolling window
+      if (event.threadId) {
+        const maxHops = Math.max(2, w.maxHops ?? 8);
+        const hopWindowMs = Math.max(60, w.hopWindowSec ?? 1800) * 1000;
+        const hopRow = this.db
+          .prepare(`SELECT window_start_ms, hop_count, tripped FROM board_watcher_hops WHERE thread_id = ? AND watcher_name = ?`)
+          .get(event.threadId, w.name) as { window_start_ms?: number; hop_count?: number; tripped?: number } | undefined;
+        const inWindow = hopRow ? now - Number(hopRow.window_start_ms ?? 0) < hopWindowMs : false;
+        const prevCount = inWindow ? Number(hopRow?.hop_count ?? 0) : 0;
+        const alreadyTripped = inWindow && Boolean(hopRow?.tripped);
+
+        if (alreadyTripped) continue;
+        if (prevCount >= maxHops) {
+          this.db
+            .prepare(
+              `INSERT INTO board_watcher_hops (thread_id, watcher_name, window_start_ms, hop_count, last_actor, tripped, updated_at)
+               VALUES (?, ?, ?, ?, ?, 1, ?)
+               ON CONFLICT(thread_id, watcher_name) DO UPDATE SET tripped = 1, last_actor = excluded.last_actor, updated_at = excluded.updated_at`,
+            )
+            .run(event.threadId, w.name, inWindow ? Number(hopRow?.window_start_ms ?? now) : now, prevCount, event.actor, now);
+          const brEv = this.appendEvent(
+            "watcher.loop_broken",
+            event.channel,
+            event.threadId,
+            event.messageId,
+            "system",
+            { watcher: w.name, hopCount: prevCount, maxHops, lastActor: event.actor },
+            now,
+          );
+          this.onChange?.(brEv.event);
+          if (
+            threadObj &&
+            (threadObj.status === "open" || threadObj.status === "ready" || threadObj.status === "claimed")
+          ) {
+            this.settleTask(event.threadId, {
+              action: "hold",
+              actor: "system",
+              force: true,
+              summary: `Paused by loop breaker after ${prevCount} automated turns (watcher: ${w.name}). Reply here to steer or resume.`,
+            });
+          }
+          continue;
+        }
+        const nextCount = prevCount + 1;
+        const winStart = inWindow ? Number(hopRow?.window_start_ms ?? now) : now;
+        this.db
+          .prepare(
+            `INSERT INTO board_watcher_hops (thread_id, watcher_name, window_start_ms, hop_count, last_actor, tripped, updated_at)
+             VALUES (?, ?, ?, ?, ?, 0, ?)
+             ON CONFLICT(thread_id, watcher_name) DO UPDATE SET window_start_ms = excluded.window_start_ms, hop_count = excluded.hop_count, last_actor = excluded.last_actor, tripped = 0, updated_at = excluded.updated_at`,
+          )
+          .run(event.threadId, w.name, winStart, nextCount, event.actor, now);
+      }
+
       seenTargetsInEvent.add(targetScope);
       this.watcherCooldowns.set(key, now);
       this.watcherTargetCooldowns.set(targetEventKey, now);
@@ -3497,7 +3772,7 @@ export class BoardEngine {
       | undefined;
     if (!row) return { ok: false, error: `Thread ${input.threadId} not found` };
 
-    const now = Date.now();
+    const now = this.now();
     const id = makeShortId("sch");
     const channel = String(row["channel"]);
     const runAtMs = input.runAtMs ?? now + Math.max(1, input.inSec ?? 300) * 1000;
@@ -3539,7 +3814,8 @@ export class BoardEngine {
     };
   }
 
-  fireDueSchedules(now = Date.now()): BoardSchedule[] {
+  fireDueSchedules(now = this.now()): BoardSchedule[] {
+    if (this.isHalted()) return [];
     const due = this.db
       .prepare(`SELECT * FROM board_schedules WHERE status = 'pending' AND run_at_ms <= ? ORDER BY run_at_ms ASC`)
       .all(now) as Record<string, unknown>[];
@@ -4038,6 +4314,7 @@ export class BoardEngine {
     }));
 
     const counts = this.getLocalCounts();
+    const halt = this.getHaltState();
     return {
       enabled: this.config.enabled,
       backendActive: this.backendActive,
@@ -4057,6 +4334,10 @@ export class BoardEngine {
       localMessageCount: counts.messages,
       writerLocked: this.hasWriterLock(),
       writerPid: this.writerLockHolderPid ?? undefined,
+      halted: halt.halted,
+      haltedAt: halt.haltedAt,
+      haltedBy: halt.haltedBy,
+      haltReason: halt.reason,
       channels: this.listChannels(),
       threads: this.listThreads({ limit: 80 }),
       recentEvents,

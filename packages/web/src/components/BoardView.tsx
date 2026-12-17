@@ -67,6 +67,9 @@ interface Props {
   machines: MachineInfo[];
   hasT3Plugin: boolean;
   snapshotGeneratedAt?: number;
+  boardHalted?: boolean;
+  boardHaltedBy?: string;
+  boardHaltReason?: string;
   humanActor: string;
   readOnly: boolean;
   selectedThreadId: string | null;
@@ -80,6 +83,7 @@ interface Props {
 
 type StatusPreset = "active" | "all" | "held" | "ready" | "completed";
 type KindPreset = "all" | "task" | "proposal" | "discussion";
+type InboxLens = "briefing" | "all";
 
 export function BoardView({
   channelFilter,
@@ -90,6 +94,9 @@ export function BoardView({
   machines,
   hasT3Plugin,
   snapshotGeneratedAt = 0,
+  boardHalted = false,
+  boardHaltedBy,
+  boardHaltReason,
   humanActor,
   readOnly,
   selectedThreadId,
@@ -100,11 +107,13 @@ export function BoardView({
   newDialogOpen,
   onNewDialogOpenChange,
 }: Props) {
+  const [lens, setLens] = useState<InboxLens>("briefing");
   const [filterText, setFilterText] = useState("");
   const [filterOpen, setFilterOpen] = useState(false);
   const [statusPreset, setStatusPreset] = useState<StatusPreset>("active");
   const [kindPreset, setKindPreset] = useState<KindPreset>("all");
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({ completed: true });
+  const [recapExpandedOverride, setRecapExpandedOverride] = useState<boolean | null>(null);
 
   const [searchResults, setSearchResults] = useState<BoardThread[] | null>(null);
   const [searchTotal, setSearchTotal] = useState<number | null>(null);
@@ -181,6 +190,11 @@ export function BoardView({
     return () => window.clearTimeout(timer);
   }, [filterText, statusPreset, kindPreset, channelFilter]);
 
+  const hasExplicitFilter = Boolean(
+    filterText.trim() || channelFilter || statusPreset !== "active" || kindPreset !== "all",
+  );
+  const effectiveLens: InboxLens = hasExplicitFilter ? "all" : lens;
+
   const filteredThreads = useMemo(() => {
     const base = searchResults ?? snapshotThreads;
     return base
@@ -196,6 +210,13 @@ export function BoardView({
       .sort((a, b) => b.updatedAt - a.updatedAt);
   }, [searchResults, snapshotThreads, channelFilter, kindPreset, statusPreset]);
 
+  const recentVerified = useMemo(() => {
+    return snapshotThreads
+      .filter((t) => t.status === "completed")
+      .sort((a, b) => b.updatedAt - a.updatedAt)
+      .slice(0, 12);
+  }, [snapshotThreads]);
+
   const groupedInbox = useMemo(() => {
     const needs: BoardThread[] = [];
     const active: BoardThread[] = [];
@@ -208,10 +229,14 @@ export function BoardView({
     return { needs, active, completed };
   }, [filteredThreads, humanActor]);
 
-  const flatOrder = useMemo(
-    () => [...groupedInbox.needs, ...groupedInbox.active, ...groupedInbox.completed],
-    [groupedInbox],
-  );
+  const recapOpen = recapExpandedOverride ?? groupedInbox.needs.length === 0;
+
+  const flatOrder = useMemo(() => {
+    if (effectiveLens === "briefing") {
+      return [...groupedInbox.needs, ...(recapOpen ? recentVerified : [])];
+    }
+    return [...groupedInbox.needs, ...groupedInbox.active, ...groupedInbox.completed];
+  }, [effectiveLens, groupedInbox, recapOpen, recentVerified]);
 
   const effectiveId =
     selectedThreadId && flatOrder.some((t) => t.id === selectedThreadId)
@@ -540,7 +565,29 @@ export function BoardView({
     }
   };
 
+  const toggleHalt = async (nextHalt: boolean, reason?: string) => {
+    onActivity("busy", nextHalt ? "Halting Board dispatch…" : "Resuming Board…");
+    try {
+      const res = await runBoardAction(nextHalt ? "halt" : "resume", {
+        actor: humanActor,
+        ...(reason ? { reason } : {}),
+      });
+      if (!res.ok) throw new Error(res.message);
+      onActivity("done", res.message);
+    } catch (err) {
+      onActivity("error", err instanceof Error ? err.message : "Halt toggle failed");
+    }
+  };
+
   const handleSlashCommand = async (cmd: ParsedSlashCommand) => {
+    if (cmd.kind === "halt") {
+      await toggleHalt(true, cmd.reason || undefined);
+      return;
+    }
+    if (cmd.kind === "resume") {
+      await toggleHalt(false);
+      return;
+    }
     if (!effectiveId) return;
     if (cmd.kind === "settle") {
       await settleThread(cmd.action, effectiveId, cmd.summary || undefined);
@@ -844,8 +891,63 @@ export function BoardView({
     );
   };
 
-  /* INBOX + CONVERSATION TWO-PANEL WORKSPACE (AffectUI Mail aesthetic) */
+  const renderRecapRow = (t: BoardThread) => {
+    const active = t.id === effectiveId;
+    const summaryLine = (t.resultSummary?.trim() || cleanPreviewSnippet(t.latestMessage?.body) || "No action needed").slice(0, 96);
+    return (
+      <button
+        key={t.id}
+        ref={(el) => {
+          if (el) rowRefs.current.set(t.id, el);
+          else rowRefs.current.delete(t.id);
+        }}
+        type="button"
+        onClick={() => onSelectThread(t.id)}
+        className={`flex w-full items-start gap-2.5 border-b border-[var(--border)] px-4 py-2.5 text-left transition ${
+          active ? "bg-[var(--surface-hover)]" : "hover:bg-[var(--surface-2)]"
+        }`}
+      >
+        <span className="tb-dot tb-dot-ok mt-1.5 shrink-0" />
+        <div className="min-w-0 flex-1">
+          <div className="flex items-center justify-between gap-2">
+            <span className="truncate text-[12.5px] font-medium text-[var(--fg)]">{t.title}</span>
+            <span className="mono shrink-0 text-[10.5px] text-[var(--fg-subtle)]">
+              {formatRelativeAge(t.updatedAt)}
+            </span>
+          </div>
+          <div className="mt-0.5 truncate text-[11.5px] text-[var(--fg-muted)]">{summaryLine}</div>
+        </div>
+      </button>
+    );
+  };
+
+  /* INBOX + CONVERSATION TWO-PANEL WORKSPACE (Chat-first + Calm Briefing lens) */
   return (
+    <div className="flex min-h-0 flex-1 flex-col gap-2">
+      {boardHalted && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--danger)]/40 bg-[var(--danger-soft)] px-3.5 py-2 text-[12.5px]">
+          <div className="flex items-center gap-2 text-[var(--fg)]">
+            <AlertIcon size={14} className="shrink-0 text-[var(--danger)]" />
+            <span className="font-semibold">Board halted</span>
+            <span className="text-[var(--fg-muted)]">
+              {boardHaltReason
+                ? `— ${boardHaltReason}`
+                : "— automated claims, watchers, and schedules are frozen"}
+              {boardHaltedBy ? ` (by ${boardHaltedBy})` : ""}
+            </span>
+          </div>
+          {!readOnly && (
+            <button
+              type="button"
+              className="tb-btn tb-btn-sm tb-btn-primary"
+              onClick={() => void toggleHalt(false)}
+            >
+              Resume
+            </button>
+          )}
+        </div>
+      )}
+
     <div className="grid min-h-0 flex-1 grid-cols-1 gap-2 lg:grid-cols-[360px_minmax(0,1fr)]">
       {/* Center Inbox Panel */}
       <section
@@ -857,7 +959,7 @@ export function BoardView({
               <span className="text-[var(--fg-muted)]">Board</span>
               <span className="text-[var(--fg-subtle)]">/</span>
               <span className="font-semibold text-[var(--fg)]">
-                {channelFilter ? `#${channelFilter}` : "Inbox"}
+                {channelFilter ? `#${channelFilter}` : effectiveLens === "briefing" ? "Briefing" : "All Threads"}
               </span>
               {channelFilter && (
                 <button
@@ -870,97 +972,200 @@ export function BoardView({
               )}
             </div>
 
-            <button
-              type="button"
-              className="tb-btn tb-btn-sm"
-              disabled={readOnly}
-              onClick={() => onNewDialogOpenChange(true)}
-            >
-              <PlusIcon size={13} />
-              <span>New task</span>
-            </button>
+            <div className="flex items-center gap-1.5">
+              {!readOnly && (
+                <button
+                  type="button"
+                  className={`tb-btn tb-btn-sm ${boardHalted ? "border-[var(--danger)]/50 text-[var(--danger)]" : ""}`}
+                  title={boardHalted ? "Resume Board dispatch (/resume)" : "Emergency kill switch: freeze claims & watchers (/halt)"}
+                  onClick={() => void toggleHalt(!boardHalted)}
+                >
+                  <span className="mono text-[11px]">{boardHalted ? "Resume" : "/halt"}</span>
+                </button>
+              )}
+              <button
+                type="button"
+                className="tb-btn tb-btn-sm"
+                disabled={readOnly}
+                onClick={() => onNewDialogOpenChange(true)}
+              >
+                <PlusIcon size={13} />
+                <span>New</span>
+              </button>
+            </div>
           </div>
 
-          {/* Explicit Filter popover (with text filter inside) — Needs you already lives as its own collapsible section */}
+          {/* Briefing vs All (Audit Trail) lens + Filter popover */}
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <Popover open={filterOpen} onOpenChange={setFilterOpen}>
-              <PopoverTrigger className="tb-btn tb-btn-sm">
-                <FilterIcon size={13} />
-                <span>Filter</span>
-                {(activeFilterCount > 0 || filterText.trim()) && (
-                  <span className="mono rounded bg-[var(--accent-soft)] px-1 text-[10.5px] text-[var(--accent)]">
-                    {activeFilterCount + (filterText.trim() ? 1 : 0)}
-                  </span>
-                )}
-                <ChevronDownIcon size={12} />
-              </PopoverTrigger>
-              <PopoverContent sideOffset={6} align="start" className="tb-popover flex w-72 flex-col gap-3">
-                <div className="relative">
-                  <SearchIcon
-                    size={13}
-                    className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-[var(--fg-subtle)]"
-                  />
-                  <input
-                    ref={searchInputRef}
-                    type="search"
-                    value={filterText}
-                    onChange={(e) => setFilterText(e.target.value)}
-                    placeholder="#chan, by:actor, or text…"
-                    className="tb-input h-8 pl-8 text-[12.5px]"
-                  />
-                </div>
-                <div>
-                  <div className="mb-1.5 text-[11px] font-semibold text-[var(--fg-muted)]">Status</div>
-                  <div className="flex flex-wrap gap-1.5">
-                    {(["active", "held", "ready", "completed", "all"] as const).map((st) => (
-                      <button
-                        key={st}
-                        type="button"
-                        onClick={() => setStatusPreset(st)}
-                        className={`tb-btn tb-btn-sm ${statusPreset === st ? "tb-btn-tonal" : ""}`}
-                      >
-                        {st}
-                      </button>
-                    ))}
+            <div className="flex items-center gap-1.5">
+              <div className="inline-flex items-center rounded-lg border border-[var(--border)] bg-[var(--bg)] p-0.5 text-[11.5px]">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setLens("briefing");
+                    if (channelFilter) onClearChannelFilter();
+                    if (filterText) setFilterText("");
+                    if (statusPreset !== "active") setStatusPreset("active");
+                    if (kindPreset !== "all") setKindPreset("all");
+                  }}
+                  className={`rounded-md px-2 py-0.5 font-medium transition ${
+                    effectiveLens === "briefing"
+                      ? "bg-[var(--surface-hover)] text-[var(--fg)]"
+                      : "text-[var(--fg-muted)] hover:text-[var(--fg)]"
+                  }`}
+                >
+                  Briefing
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setLens("all")}
+                  className={`rounded-md px-2 py-0.5 font-medium transition ${
+                    effectiveLens === "all"
+                      ? "bg-[var(--surface-hover)] text-[var(--fg)]"
+                      : "text-[var(--fg-muted)] hover:text-[var(--fg)]"
+                  }`}
+                >
+                  All
+                </button>
+              </div>
+
+              <Popover open={filterOpen} onOpenChange={setFilterOpen}>
+                <PopoverTrigger className="tb-btn tb-btn-sm">
+                  <FilterIcon size={13} />
+                  <span>Filter</span>
+                  {(activeFilterCount > 0 || filterText.trim()) && (
+                    <span className="mono rounded bg-[var(--accent-soft)] px-1 text-[10.5px] text-[var(--accent)]">
+                      {activeFilterCount + (filterText.trim() ? 1 : 0)}
+                    </span>
+                  )}
+                  <ChevronDownIcon size={12} />
+                </PopoverTrigger>
+                <PopoverContent sideOffset={6} align="start" className="tb-popover flex w-72 flex-col gap-3">
+                  <div className="relative">
+                    <SearchIcon
+                      size={13}
+                      className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-[var(--fg-subtle)]"
+                    />
+                    <input
+                      ref={searchInputRef}
+                      type="search"
+                      value={filterText}
+                      onChange={(e) => setFilterText(e.target.value)}
+                      placeholder="#chan, by:actor, or text…"
+                      className="tb-input h-8 pl-8 text-[12.5px]"
+                    />
                   </div>
-                </div>
-                <div>
-                  <div className="mb-1.5 text-[11px] font-semibold text-[var(--fg-muted)]">Kind</div>
-                  <div className="flex flex-wrap gap-1.5">
-                    {(["all", "task", "proposal", "discussion"] as const).map((k) => (
-                      <button
-                        key={k}
-                        type="button"
-                        onClick={() => setKindPreset(k)}
-                        className={`tb-btn tb-btn-sm ${kindPreset === k ? "tb-btn-tonal" : ""}`}
-                      >
-                        {k}
-                      </button>
-                    ))}
+                  <div>
+                    <div className="mb-1.5 text-[11px] font-semibold text-[var(--fg-muted)]">Status</div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {(["active", "held", "ready", "completed", "all"] as const).map((st) => (
+                        <button
+                          key={st}
+                          type="button"
+                          onClick={() => setStatusPreset(st)}
+                          className={`tb-btn tb-btn-sm ${statusPreset === st ? "tb-btn-tonal" : ""}`}
+                        >
+                          {st}
+                        </button>
+                      ))}
+                    </div>
                   </div>
-                </div>
-              </PopoverContent>
-            </Popover>
+                  <div>
+                    <div className="mb-1.5 text-[11px] font-semibold text-[var(--fg-muted)]">Kind</div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {(["all", "task", "proposal", "discussion"] as const).map((k) => (
+                        <button
+                          key={k}
+                          type="button"
+                          onClick={() => setKindPreset(k)}
+                          className={`tb-btn tb-btn-sm ${kindPreset === k ? "tb-btn-tonal" : ""}`}
+                        >
+                          {k}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                </PopoverContent>
+              </Popover>
+            </div>
 
             <span className="mono text-[11px] text-[var(--fg-subtle)]">
-              {flatOrder.length} {flatOrder.length === 1 ? "thread" : "threads"}
+              {effectiveLens === "briefing"
+                ? `${groupedInbox.needs.length} decision${groupedInbox.needs.length === 1 ? "" : "s"}`
+                : `${flatOrder.length} ${flatOrder.length === 1 ? "thread" : "threads"}`}
             </span>
           </div>
         </header>
 
         <div className="min-h-0 flex-1 overflow-y-auto">
-          {flatOrder.length === 0 ? (
+          {effectiveLens === "briefing" ? (
+            <>
+              {groupedInbox.needs.length === 0 ? (
+                <div className="border-b border-[var(--border)] px-4 py-6 text-center">
+                  <div className="inline-flex items-center gap-1.5 text-[13px] font-medium text-[var(--fg)]">
+                    <span className="tb-dot tb-dot-ok" />
+                    <span>No decisions waiting</span>
+                  </div>
+                  <p className="mt-1 text-[12px] text-[var(--fg-muted)]">
+                    Everything active is running quietly. Open any thread below to chat or inspect proof.
+                  </p>
+                </div>
+              ) : (
+                renderGroup("needs", "Needs decision", groupedInbox.needs, "warn")
+              )}
+
+              {recentVerified.length > 0 && (
+                <div>
+                  <button
+                    type="button"
+                    onClick={() => setRecapExpandedOverride(!recapOpen)}
+                    className="flex w-full items-center justify-between border-b border-[var(--border)] bg-[var(--surface-2)]/70 px-3.5 py-2 text-left text-[12px] font-medium text-[var(--fg-muted)] hover:text-[var(--fg)]"
+                  >
+                    <span className="inline-flex items-center gap-2">
+                      <ChevronDownIcon
+                        size={12}
+                        className={`transition-transform ${recapOpen ? "" : "-rotate-90"}`}
+                      />
+                      <span className="tb-dot tb-dot-ok" />
+                      <span>Verified recently</span>
+                      <span className="tb-badge mono h-[18px] px-1.5 text-[10.5px]">
+                        {recentVerified.length}
+                      </span>
+                    </span>
+                    <span className="text-[11px] text-[var(--fg-subtle)]">Recap</span>
+                  </button>
+                  {recapOpen && recentVerified.map(renderRecapRow)}
+                </div>
+              )}
+
+              {groupedInbox.active.length > 0 && (
+                <div className="flex items-center justify-between gap-2 px-4 py-3 text-[12px] text-[var(--fg-muted)]">
+                  <span>
+                    {groupedInbox.active.length} active machine{" "}
+                    {groupedInbox.active.length === 1 ? "thread" : "threads"} running quietly
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setLens("all")}
+                    className="font-medium text-[var(--accent)] hover:underline"
+                  >
+                    View all →
+                  </button>
+                </div>
+              )}
+            </>
+          ) : flatOrder.length === 0 ? (
             <div className="px-4 py-10 text-center text-[13px] text-[var(--fg-muted)]">
               No matching threads.
             </div>
           ) : (
             <>
-              {renderGroup("needs", "Needs you", groupedInbox.needs, "warn")}
+              {renderGroup("needs", "Needs decision", groupedInbox.needs, "warn")}
               {renderGroup("active", "Active", groupedInbox.active)}
               {renderGroup("completed", "Completed", groupedInbox.completed)}
             </>
           )}
-          {searchTotal !== null && searchTotal > flatOrder.length && (
+          {effectiveLens === "all" && searchTotal !== null && searchTotal > flatOrder.length && (
             <div className="mono px-4 py-2.5 text-[11px] text-[var(--fg-subtle)]">
               Showing {flatOrder.length} of {searchTotal} matches
             </div>
@@ -1457,6 +1662,7 @@ export function BoardView({
           </div>
         </DialogContent>
       </Dialog>
+    </div>
     </div>
   );
 }
