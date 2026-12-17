@@ -977,7 +977,8 @@ export function BoardView({
   const renderInboxRow = (t: BoardThread) => {
     const active = t.id === effectiveId;
     const needs = isThreadNeedsYou(t, humanActor);
-    const preview = cleanPreviewSnippet(t.latestMessage?.body);
+    const preview =
+      (t.status === "completed" && t.resultSummary?.trim()) || cleanPreviewSnippet(t.latestMessage?.body);
     const sender = t.latestMessage?.author || t.author;
 
     return (
@@ -1038,36 +1039,6 @@ export function BoardView({
         </button>
         {!isCollapsed && items.map(renderInboxRow)}
       </div>
-    );
-  };
-
-  const renderRecapRow = (t: BoardThread) => {
-    const active = t.id === effectiveId;
-    const summaryLine = (t.resultSummary?.trim() || cleanPreviewSnippet(t.latestMessage?.body) || "No action needed").slice(0, 96);
-    return (
-      <button
-        key={t.id}
-        ref={(el) => {
-          if (el) rowRefs.current.set(t.id, el);
-          else rowRefs.current.delete(t.id);
-        }}
-        type="button"
-        onClick={() => onSelectThread(t.id)}
-        className={`flex w-full items-start gap-2.5 border-b border-[var(--border)] px-4 py-2.5 text-left transition ${
-          active ? "bg-[var(--surface-hover)]" : "hover:bg-[var(--surface-2)]"
-        }`}
-      >
-        <span className="tb-dot tb-dot-ok mt-1.5 shrink-0" />
-        <div className="min-w-0 flex-1">
-          <div className="flex items-center justify-between gap-2">
-            <span className="truncate text-[12.5px] font-medium text-[var(--fg)]">{t.title}</span>
-            <span className="mono shrink-0 text-[10.5px] text-[var(--fg-subtle)]">
-              {formatRelativeAge(t.updatedAt)}
-            </span>
-          </div>
-          <div className="mt-0.5 truncate text-[11.5px] text-[var(--fg-muted)]">{summaryLine}</div>
-        </div>
-      </button>
     );
   };
 
@@ -1340,7 +1311,7 @@ export function BoardView({
                     </span>
                     <span className="text-[11px] text-[var(--fg-subtle)]">Recap</span>
                   </button>
-                  {recapOpen && recentVerified.map(renderRecapRow)}
+                  {recapOpen && recentVerified.map(renderInboxRow)}
                 </div>
               )}
 
