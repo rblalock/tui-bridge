@@ -130,6 +130,7 @@ export function FleetView({
 }: Props) {
   const [hostFilter, setHostFilter] = useState<string>("all");
   const [expandedId, setExpandedId] = useState<string | null>(selectedAgentId);
+  const [expandedFlowSubs, setExpandedFlowSubs] = useState<Record<string, boolean>>({});
   const [showRecent, setShowRecent] = useState(false);
 
   const [zoom, setZoom] = useState(1);
@@ -243,27 +244,95 @@ export function FleetView({
     [onActivity],
   );
 
-  // Canvas geometry for Flows: single horizontal fan-out row so all Hub peers sit on the same tier
-  const flowAgents = leadAgents;
+  // Canvas geometry for Flows: Hub -> Active Machines -> Lead Sessions -> Expandable Sub-agents
+  const flowMachineGroups = useMemo(() => {
+    const byHost = new Map<string, AgentItem[]>();
+    for (const a of leadAgents) {
+      const hostKey = (a.host || "local").trim() || "local";
+      const list = byHost.get(hostKey) ?? [];
+      list.push(a);
+      byHost.set(hostKey, list);
+    }
+    const machineByHost = new Map<string, MachineInfo>();
+    for (const m of machines) machineByHost.set(m.hostname.toLowerCase(), m);
+
+    const hosts = [...byHost.keys()].sort((a, b) => {
+      const aCloud = a.toLowerCase() === "cloud";
+      const bCloud = b.toLowerCase() === "cloud";
+      if (aCloud !== bCloud) return aCloud ? 1 : -1;
+      const aHub = a.toLowerCase() === hubHost.toLowerCase();
+      const bHub = b.toLowerCase() === hubHost.toLowerCase();
+      if (aHub !== bHub) return aHub ? -1 : 1;
+      return a.localeCompare(b);
+    });
+
+    return hosts.map((host) => {
+      const info = machineByHost.get(host.toLowerCase());
+      const isCloud = host.toLowerCase() === "cloud";
+      return {
+        host,
+        isCloud,
+        online: isCloud ? true : (info?.online ?? true),
+        role: isCloud ? "Cloud" : host.toLowerCase() === hubHost.toLowerCase() ? "Hub" : "Spoke",
+        agents: byHost.get(host) ?? [],
+      };
+    });
+  }, [leadAgents, machines, hubHost]);
+
+  const flowAgents = useMemo(
+    () => flowMachineGroups.flatMap((g) => g.agents),
+    [flowMachineGroups],
+  );
+
   const flowCardW = 256;
-  const flowGapX = 20;
-  const flowCanvasW = Math.max(640, flowAgents.length * flowCardW + (flowAgents.length + 1) * flowGapX);
-  const flowRowYStart = 172;
-  const flowCanvasH = useMemo(() => {
-    let maxH = 160;
+  const flowGapX = 18;
+  const flowGroupGapX = 40;
+  const flowMachineW = 220;
+  const flowRowYStart = 254;
+
+  const flowLayout = useMemo(() => {
+    const groupWidths = flowMachineGroups.map((g) =>
+      Math.max(flowCardW, g.agents.length * flowCardW + Math.max(0, g.agents.length - 1) * flowGapX),
+    );
+    const totalGroupsW =
+      groupWidths.reduce((sum, w) => sum + w, 0) +
+      Math.max(0, flowMachineGroups.length - 1) * flowGroupGapX;
+    const canvasW = Math.max(680, totalGroupsW + 56);
+    const startX = (canvasW - totalGroupsW) / 2;
+
+    let cursorX = startX;
+    const groups = flowMachineGroups.map((g, gi) => {
+      const groupW = groupWidths[gi]!;
+      const groupLeft = cursorX;
+      const machineCenterX = groupLeft + groupW / 2;
+      const sessions = g.agents.map((agent, si) => {
+        const left = groupLeft + si * (flowCardW + flowGapX);
+        return { agent, left, centerX: left + flowCardW / 2 };
+      });
+      cursorX += groupW + flowGroupGapX;
+      return { ...g, groupLeft, groupW, machineCenterX, sessions };
+    });
+
+    let maxSessionH = 160;
     for (const agent of flowAgents) {
       const isNeeds = agentNeedsAction(agent);
       const linked = agent.jump?.sessionId ? threadBySessionId.get(agent.jump.sessionId) : null;
       const subs = childMap.get(agent.id) ?? [];
-      const subCount = subs.length > 0 ? subs.length : Math.min(4, (agent.graph ?? []).length);
+      const totalSubs = subs.length + (agent.graph?.length ?? 0);
+      const isExp = Boolean(expandedFlowSubs[agent.id]);
+      const visibleSubs = isExp ? Math.min(totalSubs, 8) : Math.min(totalSubs, 3);
       let h = 136;
       if (isNeeds && (linked || agent.jump?.url)) h += 108;
       else if (!isNeeds && linked) h += 64;
-      if (subCount > 0) h += 14 + subCount * 36;
-      if (h > maxH) maxH = h;
+      if (visibleSubs > 0) h += 16 + visibleSubs * 36 + (totalSubs > 3 ? 34 : 0);
+      if (h > maxSessionH) maxSessionH = h;
     }
-    return Math.max(400, flowRowYStart + maxH + 48);
-  }, [flowAgents, agentNeedsAction, threadBySessionId, childMap]);
+    const canvasH = Math.max(460, flowRowYStart + maxSessionH + 56);
+    return { groups, canvasW, canvasH };
+  }, [flowMachineGroups, flowAgents, agentNeedsAction, threadBySessionId, childMap, expandedFlowSubs]);
+
+  const flowCanvasW = flowLayout.canvasW;
+  const flowCanvasH = flowLayout.canvasH;
 
   const fitCanvasToView = useCallback(() => {
     const vp = viewportRef.current;
@@ -299,6 +368,11 @@ export function FleetView({
     const vp = viewportRef.current;
     if (!vp) return;
     const onWheel = (e: WheelEvent) => {
+      const target = e.target as HTMLElement | null;
+      const scrollable = target?.closest("[data-flow-scroll='true']") as HTMLElement | null;
+      if (scrollable && scrollable.scrollHeight > scrollable.clientHeight && !e.ctrlKey && !e.metaKey) {
+        return;
+      }
       e.preventDefault();
       if (e.ctrlKey || e.metaKey) {
         const rect = vp.getBoundingClientRect();
@@ -927,15 +1001,20 @@ export function FleetView({
 
   if (mode === "flows") {
     const cardW = flowCardW;
-    const gapX = flowGapX;
     const canvasW = flowCanvasW;
-    const rootW = 264;
+    const rootW = 272;
     const rootX = (canvasW - rootW) / 2;
-    const rootY = 24;
-    const rootH = 92;
+    const rootY = 20;
+    const rootH = 88;
+    const machineW = flowMachineW;
+    const machineY = 152;
+    const machineH = 54;
     const rowY = flowRowYStart;
-    const rowTotalW = flowAgents.length * cardW + Math.max(0, flowAgents.length - 1) * gapX;
-    const rowStartX = (canvasW - rowTotalW) / 2;
+    const rootCenterX = rootX + rootW / 2;
+    const rootBottomY = rootY + rootH;
+    const bus1Y = rootBottomY + 22;
+    const machineBottomY = machineY + machineH;
+    const bus2Y = machineBottomY + 22;
 
     const handleCanvasPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
       // Allow left-click or middle-click drag anywhere on the canvas (except controls/links/inputs)
@@ -1046,56 +1125,96 @@ export function FleetView({
                 }}
                 className="relative will-change-transform"
               >
-                {/* SVG Orthogonal Connector Layer: single clean horizontal fan-out from Hub to all peer sessions */}
+                {/* SVG Orthogonal Connector Layer: Hub -> Machines -> Lead Sessions */}
                 <svg
                   width={canvasW}
                   height={flowCanvasH}
                   className="pointer-events-none absolute inset-0"
                 >
-                  {flowAgents
-                    .map((agent, idx) => ({ agent, idx }))
+                  {/* Tier 0 -> Tier 1: Hub to each active Machine */}
+                  {[...flowLayout.groups]
                     .sort((a, b) => {
-                      const rank = (ag: AgentItem) => (agentNeedsAction(ag) ? 2 : ag.status === "working" ? 1 : 0);
-                      return rank(a.agent) - rank(b.agent);
+                      const rank = (g: (typeof flowLayout.groups)[number]) =>
+                        g.agents.some(agentNeedsAction) ? 2 : g.agents.some((ag) => ag.status === "working") ? 1 : 0;
+                      return rank(a) - rank(b);
                     })
-                    .map(({ agent, idx }) => {
-                      const startX = rootX + rootW / 2;
-                      const startY = rootY + rootH;
-                      const topBusY = startY + 26;
-                      const nodeX = rowStartX + idx * (cardW + gapX) + cardW / 2;
-                      const nodeY = rowY;
-                      const meta = statusMeta(agent);
-                      const isNeeds = agentNeedsAction(agent);
-                      const isWorking = agent.status === "working";
-                      const strokeColor = isNeeds ? "var(--warn)" : isWorking ? meta.edgeColor : "var(--border-strong)";
-                      const strokeOpacity = isNeeds || isWorking ? 0.85 : 0.45;
-                      const strokeWidth = isNeeds || isWorking ? 1.6 : 1.2;
-                      const d = `M ${startX} ${startY} L ${startX} ${topBusY} L ${nodeX} ${topBusY} L ${nodeX} ${nodeY}`;
+                    .map((group) => {
+                      const hasNeeds = group.agents.some(agentNeedsAction);
+                      const hasWorking = group.agents.some((ag) => ag.status === "working");
+                      const strokeColor = hasNeeds
+                        ? "var(--warn)"
+                        : hasWorking
+                          ? "var(--accent)"
+                          : "var(--border-strong)";
+                      const strokeOpacity = hasNeeds || hasWorking ? 0.85 : 0.45;
+                      const strokeWidth = hasNeeds || hasWorking ? 1.6 : 1.2;
+                      const d = `M ${rootCenterX} ${rootBottomY} L ${rootCenterX} ${bus1Y} L ${group.machineCenterX} ${bus1Y} L ${group.machineCenterX} ${machineY}`;
                       return (
-                        <g key={agent.id}>
+                        <g key={`hub-${group.host}`}>
                           <path
                             d={d}
                             fill="none"
                             stroke={strokeColor}
                             strokeOpacity={strokeOpacity}
                             strokeWidth={strokeWidth}
-                            strokeDasharray={isNeeds ? "5 4" : undefined}
+                            strokeDasharray={hasNeeds ? "5 4" : undefined}
                           />
                           <circle
-                            cx={nodeX}
-                            cy={nodeY}
+                            cx={group.machineCenterX}
+                            cy={machineY}
                             r={3.5}
-                            fill={isNeeds ? "var(--warn)" : isWorking ? meta.edgeColor : "var(--fg-subtle)"}
+                            fill={hasNeeds ? "var(--warn)" : hasWorking ? "var(--accent)" : "var(--fg-subtle)"}
                           />
                         </g>
                       );
                     })}
+
+                  {/* Tier 1 -> Tier 2: Each Machine to its Lead Sessions */}
+                  {flowLayout.groups.flatMap((group) =>
+                    [...group.sessions]
+                      .sort((a, b) => {
+                        const rank = (ag: AgentItem) =>
+                          agentNeedsAction(ag) ? 2 : ag.status === "working" ? 1 : 0;
+                        return rank(a.agent) - rank(b.agent);
+                      })
+                      .map(({ agent, centerX }) => {
+                        const meta = statusMeta(agent);
+                        const isNeeds = agentNeedsAction(agent);
+                        const isWorking = agent.status === "working";
+                        const strokeColor = isNeeds
+                          ? "var(--warn)"
+                          : isWorking
+                            ? meta.edgeColor
+                            : "var(--border-strong)";
+                        const strokeOpacity = isNeeds || isWorking ? 0.85 : 0.45;
+                        const strokeWidth = isNeeds || isWorking ? 1.6 : 1.2;
+                        const d = `M ${group.machineCenterX} ${machineBottomY} L ${group.machineCenterX} ${bus2Y} L ${centerX} ${bus2Y} L ${centerX} ${rowY}`;
+                        return (
+                          <g key={`sess-${agent.id}`}>
+                            <path
+                              d={d}
+                              fill="none"
+                              stroke={strokeColor}
+                              strokeOpacity={strokeOpacity}
+                              strokeWidth={strokeWidth}
+                              strokeDasharray={isNeeds ? "5 4" : undefined}
+                            />
+                            <circle
+                              cx={centerX}
+                              cy={rowY}
+                              r={3.5}
+                              fill={isNeeds ? "var(--warn)" : isWorking ? meta.edgeColor : "var(--fg-subtle)"}
+                            />
+                          </g>
+                        );
+                      }),
+                  )}
                 </svg>
 
                 {/* Root Hub Orchestrator Card */}
                 <div
                   style={{ left: rootX, top: rootY, width: rootW }}
-                  className="tb-card absolute rounded-[14px] px-4 py-3.5 shadow-[0_8px_24px_rgba(0,0,0,0.3)]"
+                  className="tb-card absolute rounded-[14px] px-4 py-3 shadow-[0_8px_24px_rgba(0,0,0,0.3)]"
                 >
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-[13.5px] font-semibold text-[var(--fg)]">Hub · {hubHost}</span>
@@ -1117,148 +1236,307 @@ export function FleetView({
                   </div>
                 </div>
 
-                {/* Lead Agent Nodes + Docked Action Cards + Unified Sub-Agent Group */}
-                {flowAgents.map((agent, idx) => {
-                  const left = rowStartX + idx * (cardW + gapX);
-                  const top = rowY;
-                  const meta = statusMeta(agent);
-                  const isSel = selected?.id === agent.id;
-                  const isNeeds = agentNeedsAction(agent);
-                  const isRecessed = agent.status === "done" || agent.status === "idle";
-                  const subs = childMap.get(agent.id) ?? [];
-                  const graphSubs = subs.length === 0 ? (agent.graph ?? []) : [];
-                  const linked = agent.jump?.sessionId ? threadBySessionId.get(agent.jump.sessionId) : null;
-                  const subtitleText =
-                    agent.status === "review" && agent.activity === "Waiting for your response"
-                      ? "Turn complete · ready for next prompt"
-                      : agent.activity;
-
+                {/* Tier 1: Active Machine Nodes */}
+                {flowLayout.groups.map((group) => {
+                  const workingCount = group.agents.filter((a) => a.status === "working").length;
+                  const needsCount = group.agents.filter(agentNeedsAction).length;
                   return (
                     <div
-                      key={agent.id}
-                      style={{ left, top, width: cardW }}
-                      className={`absolute flex flex-col gap-2.5 transition-opacity duration-150 ${
-                        isRecessed && !isSel ? "opacity-55 hover:opacity-100" : "opacity-100"
+                      key={`machine-${group.host}`}
+                      style={{
+                        left: group.machineCenterX - machineW / 2,
+                        top: machineY,
+                        width: machineW,
+                        height: machineH,
+                      }}
+                      className={`tb-card absolute flex items-center justify-between gap-2 rounded-[12px] px-3.5 py-2.5 shadow-[0_6px_18px_rgba(0,0,0,0.22)] ${
+                        needsCount > 0 ? "border-[var(--warn-border)]" : ""
                       }`}
                     >
-                      <button
-                        type="button"
-                        onClick={() => onSelectAgent(agent.id)}
-                        className={`tb-card w-full rounded-[14px] px-4 py-4 text-left shadow-[0_8px_24px_rgba(0,0,0,0.28)] transition ${
-                          isNeeds
-                            ? "border-[var(--warn-border)] shadow-[0_0_0_1px_rgba(245,158,11,0.18)]"
-                            : isSel
-                              ? "border-[var(--border-strong)] bg-[var(--surface-hover)]"
-                              : ""
-                        }`}
-                      >
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="truncate text-[14px] font-semibold text-[var(--fg)]">
-                            {agent.name}
-                          </span>
-                          <span className={`${meta.badgeClass} shrink-0 text-[10.5px]`}>
-                            {agent.status === "working" && <SpinnerIcon size={10} />}
-                            {meta.label}
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1.5">
+                          <span
+                            className={`tb-dot ${
+                              needsCount > 0
+                                ? "tb-dot-warn"
+                                : workingCount > 0
+                                  ? "tb-dot-accent"
+                                  : group.online
+                                    ? "tb-dot-ok"
+                                    : "tb-dot-muted"
+                            }`}
+                          />
+                          <span className="mono truncate text-[12.5px] font-semibold text-[var(--fg)]">
+                            {group.host}
                           </span>
                         </div>
-
-                        <div className="mt-1.5 line-clamp-2 text-[12.5px] leading-relaxed text-[var(--fg-muted)]">
-                          {subtitleText}
+                        <div className="mt-0.5 text-[11px] text-[var(--fg-muted)]">
+                          {group.role} · {group.agents.length}{" "}
+                          {group.agents.length === 1 ? "session" : "sessions"}
                         </div>
-
-                        <div className="mono mt-3 flex items-center justify-between border-t border-[var(--border)] pt-2.5 text-[11px] text-[var(--fg-subtle)]">
-                          <span className="truncate">
-                            {agent.host} · {agent.usageModel || agent.kind}
-                          </span>
-                          <span className="shrink-0 pl-2">{formatRelativeAge(agent.sinceMs)}</span>
-                        </div>
-                      </button>
-
-                      {/* Docked Actionable Decision Card beneath Needs-You nodes (matches Img 3) */}
-                      {isNeeds && (linked || agent.jump?.url) && (
-                        <div className="rounded-[10px] border border-[var(--warn-border)] bg-[var(--surface)] p-3">
-                          <div className="flex items-center gap-1.5 text-[11.5px] font-medium text-[var(--warn)]">
-                            <AlertIcon size={12} />
-                            <span>Action required</span>
-                          </div>
-                          {linked && (
-                            <div className="mt-1 line-clamp-1 text-[12px] text-[var(--fg-muted)]">
-                              {linked.title}
-                            </div>
-                          )}
-                          <div className="mt-2.5 flex items-center gap-2">
-                            {linked && (
-                              <button
-                                type="button"
-                                className="tb-btn tb-btn-sm tb-btn-primary"
-                                onClick={() => onOpenThread(linked.id)}
-                              >
-                                Review &amp; approve
-                              </button>
-                            )}
-                            {agent.jump?.url && (
-                              <a href={agent.jump.url} className="tb-btn tb-btn-sm">
-                                {openLabelForAgent(agent, true)}
-                              </a>
-                            )}
-                          </div>
-                        </div>
-                      )}
-
-                      {/* Non-blocking Linked Board Thread pill */}
-                      {!isNeeds && linked && (
-                        <button
-                          type="button"
-                          onClick={() => onOpenThread(linked.id)}
-                          className="rounded-[10px] border border-[var(--border)] bg-[var(--surface)] px-3 py-2.5 text-left transition hover:border-[var(--border-strong)]"
-                        >
-                          <div className="text-[11px] font-medium text-[var(--accent)]">Board thread</div>
-                          <div className="mt-0.5 truncate text-[12px] text-[var(--fg)]">{linked.title}</div>
-                        </button>
-                      )}
-
-                      {/* Unified Sub-Agent Crew Group (one container, zero border ladder) */}
-                      {(subs.length > 0 || graphSubs.length > 0) && (
-                        <div className="divide-y divide-[var(--border)] rounded-[10px] border border-[var(--border)] bg-[var(--surface)]">
-                          {subs.map((sub) => (
-                            <button
-                              key={sub.id}
-                              type="button"
-                              onClick={() => onSelectAgent(sub.id)}
-                              className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left text-[12px] hover:bg-[var(--surface-hover)]"
-                            >
-                              <span className="inline-flex min-w-0 items-center gap-2">
-                                <span
-                                  className={`tb-dot ${sub.status === "working" ? "tb-dot-accent" : "tb-dot-ok"}`}
-                                />
-                                <span className="truncate font-medium text-[var(--fg)]">{sub.name}</span>
-                              </span>
-                              <span className="mono shrink-0 text-[10.5px] text-[var(--fg-muted)]">
-                                {sub.statusLabel}
-                              </span>
-                            </button>
-                          ))}
-                          {graphSubs.slice(0, 4).map((g) => (
-                            <div
-                              key={g.id}
-                              className="flex items-center justify-between gap-2 px-3 py-2 text-[12px]"
-                            >
-                              <span className="inline-flex min-w-0 items-center gap-2">
-                                <span
-                                  className={`tb-dot ${g.status === "working" ? "tb-dot-accent" : "tb-dot-ok"}`}
-                                />
-                                <span className="truncate text-[var(--fg)]">{g.label}</span>
-                              </span>
-                              <span className="mono shrink-0 text-[10.5px] text-[var(--fg-subtle)]">
-                                {g.status}
-                              </span>
-                            </div>
-                          ))}
-                        </div>
+                      </div>
+                      {workingCount > 0 ? (
+                        <span className="tb-badge tb-badge-accent shrink-0 text-[10px]">
+                          {workingCount} active
+                        </span>
+                      ) : needsCount > 0 ? (
+                        <span className="tb-badge tb-badge-warn shrink-0 text-[10px]">
+                          {needsCount} waiting
+                        </span>
+                      ) : (
+                        <span className="tb-badge shrink-0 text-[10px]">Ready</span>
                       )}
                     </div>
                   );
                 })}
+
+                {/* Tier 2 & 3: Lead Agent Nodes + Docked Action Cards + Expandable Sub-Agent Crew */}
+                {flowLayout.groups.flatMap((group) =>
+                  group.sessions.map(({ agent, left }) => {
+                    const top = rowY;
+                    const meta = statusMeta(agent);
+                    const isSel = selected?.id === agent.id;
+                    const isNeeds = agentNeedsAction(agent);
+                    const isRecessed = agent.status === "done" || agent.status === "idle";
+                    const liveSubs = childMap.get(agent.id) ?? [];
+                    const liveSubNames = new Set(liveSubs.map((s) => s.name.trim().toLowerCase()));
+                    const extraGraphSubs = (agent.graph ?? []).filter(
+                      (g) => !liveSubNames.has(g.label.trim().toLowerCase()),
+                    );
+                    type SubEntry =
+                      | { kind: "live"; agent: AgentItem; active: boolean; grandchildren: AgentItem[] }
+                      | { kind: "graph"; id: string; label: string; status: string; active: boolean };
+                    const mergedSubs: SubEntry[] = [
+                      ...liveSubs.map((sub) => ({
+                        kind: "live" as const,
+                        agent: sub,
+                        active: sub.status === "working" || sub.status === "blocked",
+                        grandchildren: childMap.get(sub.id) ?? [],
+                      })),
+                      ...extraGraphSubs.map((g) => ({
+                        kind: "graph" as const,
+                        id: g.id,
+                        label: g.label,
+                        status: g.status,
+                        active: g.status === "working" || g.status === "blocked",
+                      })),
+                    ].sort((a, b) => Number(b.active) - Number(a.active));
+
+                    const activeSubCount = mergedSubs.filter((s) => s.active).length;
+                    const collapsedLimit = Math.max(3, activeSubCount);
+                    const isSubsExpanded = Boolean(expandedFlowSubs[agent.id]);
+                    const visibleSubs = isSubsExpanded ? mergedSubs : mergedSubs.slice(0, collapsedLimit);
+                    const hiddenSubCount = Math.max(0, mergedSubs.length - visibleSubs.length);
+
+                    const linked = agent.jump?.sessionId ? threadBySessionId.get(agent.jump.sessionId) : null;
+                    const subtitleText =
+                      agent.status === "review" && agent.activity === "Waiting for your response"
+                        ? "Turn complete · ready for next prompt"
+                        : agent.activity;
+
+                    return (
+                      <div
+                        key={agent.id}
+                        style={{ left, top, width: cardW }}
+                        className={`absolute flex flex-col gap-2.5 transition-opacity duration-150 ${
+                          isRecessed && !isSel ? "opacity-55 hover:opacity-100" : "opacity-100"
+                        }`}
+                      >
+                        <button
+                          type="button"
+                          onClick={() => onSelectAgent(agent.id)}
+                          className={`tb-card w-full rounded-[14px] px-4 py-4 text-left shadow-[0_8px_24px_rgba(0,0,0,0.28)] transition ${
+                            isNeeds
+                              ? "border-[var(--warn-border)] shadow-[0_0_0_1px_rgba(245,158,11,0.18)]"
+                              : isSel
+                                ? "border-[var(--border-strong)] bg-[var(--surface-hover)]"
+                                : ""
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="truncate text-[14px] font-semibold text-[var(--fg)]">
+                              {agent.name}
+                            </span>
+                            <span className={`${meta.badgeClass} shrink-0 text-[10.5px]`}>
+                              {agent.status === "working" && <SpinnerIcon size={10} />}
+                              {meta.label}
+                            </span>
+                          </div>
+
+                          <div className="mt-1.5 line-clamp-2 text-[12.5px] leading-relaxed text-[var(--fg-muted)]">
+                            {subtitleText}
+                          </div>
+
+                          <div className="mono mt-3 flex items-center justify-between border-t border-[var(--border)] pt-2.5 text-[11px] text-[var(--fg-subtle)]">
+                            <span className="truncate">{agent.usageModel || agent.kindLabel}</span>
+                            <span className="shrink-0 pl-2">{formatRelativeAge(agent.sinceMs)}</span>
+                          </div>
+                        </button>
+
+                        {/* Docked Actionable Decision Card beneath Needs-You nodes */}
+                        {isNeeds && (linked || agent.jump?.url) && (
+                          <div className="rounded-[10px] border border-[var(--warn-border)] bg-[var(--surface)] p-3">
+                            <div className="flex items-center gap-1.5 text-[11.5px] font-medium text-[var(--warn)]">
+                              <AlertIcon size={12} />
+                              <span>Action required</span>
+                            </div>
+                            {linked && (
+                              <div className="mt-1 line-clamp-1 text-[12px] text-[var(--fg-muted)]">
+                                {linked.title}
+                              </div>
+                            )}
+                            <div className="mt-2.5 flex items-center gap-2">
+                              {linked && (
+                                <button
+                                  type="button"
+                                  className="tb-btn tb-btn-sm tb-btn-primary"
+                                  onClick={() => onOpenThread(linked.id)}
+                                >
+                                  Review &amp; approve
+                                </button>
+                              )}
+                              {agent.jump?.url && (
+                                <a href={agent.jump.url} className="tb-btn tb-btn-sm">
+                                  {openLabelForAgent(agent, true)}
+                                </a>
+                              )}
+                            </div>
+                          </div>
+                        )}
+
+                        {/* Non-blocking Linked Board Thread pill */}
+                        {!isNeeds && linked && (
+                          <button
+                            type="button"
+                            onClick={() => onOpenThread(linked.id)}
+                            className="rounded-[10px] border border-[var(--border)] bg-[var(--surface)] px-3 py-2.5 text-left transition hover:border-[var(--border-strong)]"
+                          >
+                            <div className="text-[11px] font-medium text-[var(--accent)]">Board thread</div>
+                            <div className="mt-0.5 truncate text-[12px] text-[var(--fg)]">{linked.title}</div>
+                          </button>
+                        )}
+
+                        {/* Expandable Sub-Agent & Child Session Tree */}
+                        {mergedSubs.length > 0 && (
+                          <div
+                            data-canvas-control="true"
+                            className="overflow-hidden rounded-[10px] border border-[var(--border)] bg-[var(--surface)]"
+                          >
+                            <div
+                              data-flow-scroll="true"
+                              className={`divide-y divide-[var(--border)] ${
+                                isSubsExpanded ? "max-h-[260px] overflow-y-auto" : ""
+                              }`}
+                            >
+                              {visibleSubs.map((entry) => {
+                                if (entry.kind === "live") {
+                                  const sub = entry.agent;
+                                  const crossHost =
+                                    sub.host && agent.host && sub.host.toLowerCase() !== agent.host.toLowerCase();
+                                  return (
+                                    <div key={sub.id}>
+                                      <button
+                                        type="button"
+                                        onClick={() => onSelectAgent(sub.id)}
+                                        className={`flex w-full items-center justify-between gap-2 px-3 py-2 text-left text-[12px] hover:bg-[var(--surface-hover)] ${
+                                          selected?.id === sub.id ? "bg-[var(--surface-hover)]" : ""
+                                        }`}
+                                      >
+                                        <span className="inline-flex min-w-0 items-center gap-2">
+                                          <span
+                                            className={`tb-dot shrink-0 ${
+                                              sub.status === "blocked"
+                                                ? "tb-dot-warn"
+                                                : sub.status === "working"
+                                                  ? "tb-dot-accent"
+                                                  : "tb-dot-ok"
+                                            }`}
+                                          />
+                                          <span className="truncate font-medium text-[var(--fg)]">{sub.name}</span>
+                                        </span>
+                                        <span className="mono flex shrink-0 items-center gap-1.5 text-[10.5px] text-[var(--fg-muted)]">
+                                          {crossHost && (
+                                            <span className="rounded border border-[var(--border)] bg-[var(--surface-2)] px-1 text-[9.5px] text-[var(--fg-subtle)]">
+                                              {sub.host}
+                                            </span>
+                                          )}
+                                          <span>{sub.statusLabel}</span>
+                                        </span>
+                                      </button>
+                                      {entry.grandchildren.length > 0 && (
+                                        <div className="border-t border-[var(--border)]/60 bg-[var(--surface-2)]/40 pl-4">
+                                          {entry.grandchildren.map((gc) => (
+                                            <button
+                                              key={gc.id}
+                                              type="button"
+                                              onClick={() => onSelectAgent(gc.id)}
+                                              className="flex w-full items-center justify-between gap-2 px-3 py-1.5 text-left text-[11.5px] hover:bg-[var(--surface-hover)]"
+                                            >
+                                              <span className="inline-flex min-w-0 items-center gap-1.5">
+                                                <span className="text-[var(--fg-subtle)]">↳</span>
+                                                <span
+                                                  className={`tb-dot shrink-0 ${
+                                                    gc.status === "working" ? "tb-dot-accent" : "tb-dot-ok"
+                                                  }`}
+                                                />
+                                                <span className="truncate text-[var(--fg-muted)]">{gc.name}</span>
+                                              </span>
+                                              <span className="mono shrink-0 text-[10px] text-[var(--fg-subtle)]">
+                                                {gc.statusLabel}
+                                              </span>
+                                            </button>
+                                          ))}
+                                        </div>
+                                      )}
+                                    </div>
+                                  );
+                                }
+                                return (
+                                  <div
+                                    key={entry.id}
+                                    className="flex items-center justify-between gap-2 px-3 py-2 text-[12px]"
+                                  >
+                                    <span className="inline-flex min-w-0 items-center gap-2">
+                                      <span
+                                        className={`tb-dot shrink-0 ${
+                                          entry.status === "blocked"
+                                            ? "tb-dot-warn"
+                                            : entry.status === "working"
+                                              ? "tb-dot-accent"
+                                              : "tb-dot-ok"
+                                        }`}
+                                      />
+                                      <span className="truncate text-[var(--fg)]">{entry.label}</span>
+                                    </span>
+                                    <span className="mono shrink-0 text-[10.5px] text-[var(--fg-subtle)]">
+                                      {entry.status}
+                                    </span>
+                                  </div>
+                                );
+                              })}
+                            </div>
+                            {mergedSubs.length > collapsedLimit && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setExpandedFlowSubs((prev) => ({ ...prev, [agent.id]: !isSubsExpanded }))
+                                }
+                                className="flex w-full items-center justify-between border-t border-[var(--border)] bg-[var(--surface-2)]/70 px-3 py-1.5 text-[11px] font-medium text-[var(--fg-muted)] transition hover:bg-[var(--surface-hover)] hover:text-[var(--fg)]"
+                              >
+                                <span>
+                                  {isSubsExpanded
+                                    ? "Show fewer"
+                                    : `+${hiddenSubCount} more (${mergedSubs.length} total)`}
+                                </span>
+                                <span>{isSubsExpanded ? "▴" : "▾"}</span>
+                              </button>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  }),
+                )}
               </div>
             )}
           </div>
