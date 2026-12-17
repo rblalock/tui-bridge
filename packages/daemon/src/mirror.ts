@@ -213,6 +213,12 @@ function threadMatchesWorkspaceSlug(
   return best;
 }
 
+interface PersistedMirrorState {
+  lastPostedAt: number;
+  lastHash: string;
+  recentTurnKeys: string[];
+}
+
 interface MirrorThreadState {
   lastPostedAt: number;
   lastHash: string;
@@ -220,6 +226,7 @@ interface MirrorThreadState {
     actor: string;
     formattedBody: string;
     hash: string;
+    turnKey: string;
     agentId: string;
     sessionId?: string;
     timer: NodeJS.Timeout;
@@ -317,6 +324,34 @@ export class BoardProgressMirror {
     return best ? { boardThreadId: best.boardThreadId, actor: best.actor } : null;
   }
 
+  private loadPersistedState(canonicalThreadId: string): PersistedMirrorState {
+    const raw = this.board.getSyncMeta(`mirror_state:${canonicalThreadId}`);
+    if (!raw) return { lastPostedAt: 0, lastHash: "", recentTurnKeys: [] };
+    try {
+      const parsed = JSON.parse(raw) as Partial<PersistedMirrorState>;
+      return {
+        lastPostedAt: typeof parsed.lastPostedAt === "number" && Number.isFinite(parsed.lastPostedAt) ? parsed.lastPostedAt : 0,
+        lastHash: typeof parsed.lastHash === "string" ? parsed.lastHash : "",
+        recentTurnKeys: Array.isArray(parsed.recentTurnKeys)
+          ? parsed.recentTurnKeys.filter((k): k is string => typeof k === "string").slice(-16)
+          : [],
+      };
+    } catch {
+      return { lastPostedAt: 0, lastHash: "", recentTurnKeys: [] };
+    }
+  }
+
+  private savePersistedState(canonicalThreadId: string, lastPostedAt: number, lastHash: string, turnKey: string): void {
+    const prev = this.loadPersistedState(canonicalThreadId);
+    const nextKeys = [...prev.recentTurnKeys.filter((k) => k !== turnKey), turnKey].slice(-16);
+    const next: PersistedMirrorState = {
+      lastPostedAt: Math.max(prev.lastPostedAt, lastPostedAt),
+      lastHash,
+      recentTurnKeys: nextKeys,
+    };
+    this.board.setSyncMeta(`mirror_state:${canonicalThreadId}`, JSON.stringify(next));
+  }
+
   /**
    * Evaluates a live agent transition / turn completion and posts (or coalesces) a redacted
    * `[auto]` progress reply to the agent's linked active Board thread.
@@ -328,6 +363,9 @@ export class BoardProgressMirror {
   ): MirrorObserveResult {
     if (this.stopped || !this.config.enabled) {
       return { posted: false, skippedReason: "disabled" };
+    }
+    if (!this.board.hasWriterLock()) {
+      return { posted: false, skippedReason: "not_writer" };
     }
 
     const transitionedToDone =
@@ -358,14 +396,32 @@ export class BoardProgressMirror {
     const canonicalThreadId = this.board.resolveThreadId(target.boardThreadId);
     const formattedBody = formatMirroredSummary(rawSummary, this.config.maxChars);
     const hash = createHash("sha256").update(formattedBody).digest("hex").slice(0, 16);
-
-    const st = this.stateByThread.get(canonicalThreadId) ?? { lastPostedAt: 0, lastHash: "" };
-    if (st.lastHash === hash || st.pending?.hash === hash) {
-      return { posted: false, skippedReason: "duplicate", threadId: canonicalThreadId, actor: target.actor };
-    }
+    const turnKey = `${agent.id}:${agent.lastTurnAt ?? 0}:${hash}`;
 
     const now = this.nowFn();
     const minIntervalMs = this.config.minIntervalSec * 1000;
+    const persisted = this.loadPersistedState(canonicalThreadId);
+    const st = this.stateByThread.get(canonicalThreadId) ?? {
+      lastPostedAt: persisted.lastPostedAt,
+      lastHash: persisted.lastHash,
+    };
+    if (persisted.lastPostedAt > st.lastPostedAt) {
+      st.lastPostedAt = persisted.lastPostedAt;
+    }
+    if (persisted.lastHash && !st.lastHash) {
+      st.lastHash = persisted.lastHash;
+    }
+
+    if (
+      st.lastHash === hash ||
+      persisted.lastHash === hash ||
+      st.pending?.hash === hash ||
+      persisted.recentTurnKeys.includes(turnKey) ||
+      this.board.hasRecentMessageWithBody(canonicalThreadId, target.actor, formattedBody, Math.max(minIntervalMs, 600_000), now)
+    ) {
+      return { posted: false, skippedReason: "duplicate", threadId: canonicalThreadId, actor: target.actor };
+    }
+
     const elapsed = now - st.lastPostedAt;
 
     if (st.lastPostedAt > 0 && minIntervalMs > 0 && elapsed < minIntervalMs) {
@@ -380,6 +436,7 @@ export class BoardProgressMirror {
         actor: target.actor,
         formattedBody,
         hash,
+        turnKey,
         agentId: agent.id,
         sessionId: agent.jump?.sessionId,
         timer,
@@ -399,12 +456,13 @@ export class BoardProgressMirror {
     st.lastPostedAt = now;
     st.lastHash = hash;
     this.stateByThread.set(canonicalThreadId, st);
+    this.savePersistedState(canonicalThreadId, now, hash, turnKey);
     return { posted: true, threadId: canonicalThreadId, actor: target.actor };
   }
 
   /** Flushes a coalesced pending update immediately if one exists (also useful in tests). */
   flushPending(rawThreadId: string): boolean {
-    if (this.stopped) return false;
+    if (this.stopped || !this.board.hasWriterLock()) return false;
     const canonicalThreadId = this.board.resolveThreadId(rawThreadId);
     const st = this.stateByThread.get(canonicalThreadId);
     if (!st?.pending) return false;
@@ -416,7 +474,22 @@ export class BoardProgressMirror {
     if (!full || !ACTIVE_STATUSES.has(full.thread.status) || isMirrorOptedOut(full.thread)) {
       return false;
     }
-    if (st.lastHash === pending.hash) return false;
+    const now = this.nowFn();
+    const persisted = this.loadPersistedState(canonicalThreadId);
+    if (
+      st.lastHash === pending.hash ||
+      persisted.lastHash === pending.hash ||
+      persisted.recentTurnKeys.includes(pending.turnKey) ||
+      this.board.hasRecentMessageWithBody(
+        canonicalThreadId,
+        pending.actor,
+        pending.formattedBody,
+        Math.max(this.config.minIntervalSec * 1000, 600_000),
+        now,
+      )
+    ) {
+      return false;
+    }
 
     const ok = this.postMirrorReply(
       canonicalThreadId,
@@ -426,9 +499,10 @@ export class BoardProgressMirror {
       pending.sessionId,
     );
     if (ok) {
-      st.lastPostedAt = this.nowFn();
+      st.lastPostedAt = now;
       st.lastHash = pending.hash;
       this.stateByThread.set(canonicalThreadId, st);
+      this.savePersistedState(canonicalThreadId, now, pending.hash, pending.turnKey);
     }
     return ok;
   }

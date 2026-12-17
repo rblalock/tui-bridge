@@ -555,7 +555,27 @@ export interface BoardSnapshot {
   xorDb?: string;
   xorSyncedAt?: number;
   xorError?: string;
+  /** Local SQLite board_events monotonic cursor (NOT comparable to XOR's latestCursor). */
   cursor: number;
+  /** Last XOR board_events cursor persisted by the Hub (directly comparable to XOR latestCursor). */
+  xorLastCursor?: number;
+  /** Pending outbound writes waiting in local board_xor_outbox. */
+  outboxPending?: number;
+  /** Remaining message/thread ID diffs from the most recent full XOR ID reconcile (0 = in sync). */
+  reconcileDiffCount?: number;
+  /** Count of missing messages/threads additively repaired on the most recent full XOR reconcile. */
+  reconcileRepaired?: number;
+  /** Epoch ms of the most recent full XOR ID reconcile. */
+  reconcileAt?: number;
+  /** Last reconcile error, if any. */
+  reconcileError?: string;
+  /** Local thread and message totals for steward ID-count comparison. */
+  localThreadCount?: number;
+  localMessageCount?: number;
+  /** Whether this process holds the exclusive single-writer board.db lock. */
+  writerLocked?: boolean;
+  /** PID holding the single-writer board.db lock, if known. */
+  writerPid?: number;
   channels: BoardChannel[];
   threads: BoardThread[];
   recentEvents: BoardEvent[];
@@ -644,6 +664,8 @@ export interface BoardConfig {
   xorProject: string;
   xorDb: string;
   syncIntervalMs: number;
+  /** Periodic full message-ID reconcile interval against XOR (default 30 minutes). */
+  reconcileIntervalMs?: number;
   defaultLeaseSec: number;
   humanActor: string;
   channels?: BoardChannelConfig[];

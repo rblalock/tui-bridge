@@ -494,6 +494,21 @@ export class BridgeMcpServer {
     if (this.store.board) {
       tools.push(
         {
+          name: "board_status",
+          description:
+            "Returns Coordination Board sync health for steward checks: xorLastCursor (comparable to XOR latestCursor), outboxPending, reconcileDiffCount (exact message-ID diff count), reconcileAt, localThreadCount, localMessageCount, writerLocked, and localCursor (local-only sequence).",
+          inputSchema: {
+            type: "object",
+            properties: {
+              reconcile: {
+                type: "boolean",
+                description: "Optional: trigger an immediate additive full message-ID reconcile against XOR before returning status",
+              },
+            },
+          },
+          annotations: { readOnlyHint: true, destructiveHint: false },
+        },
+        {
           name: "board_channels",
           description:
             "Lists Coordination Board channels (#tasks, #lounge, #ops, #general, etc.) with live ready/claimed/proposal/held counts.",
@@ -1106,6 +1121,7 @@ export class BridgeMcpServer {
             role: snap.role,
             inSync: onlineCommits.length <= 1 && rows.every((r) => !r.online || r.commit !== "unknown"),
             commits: onlineCommits,
+            boardSync: this.store.board?.getSyncStatus() ?? null,
             machines: rows,
           },
         };
@@ -1153,6 +1169,16 @@ export class BridgeMcpServer {
             : {};
         const res = await this.store.runAction(pluginId, actionId, actionArgs, hostFilter);
         return { ok: res.ok, data: res };
+      }
+
+      case "board_status": {
+        if (!this.store.board) return { ok: false, data: { error: "Board not enabled on this node" } };
+        if (args["reconcile"]) {
+          const res = await this.store.runAction("board", "reconcile", {});
+          return { ok: res.ok, data: res.data ?? { error: res.message } };
+        }
+        const res = await this.store.runAction("board", "status", {});
+        return { ok: res.ok, data: res.ok ? res.data : { error: res.message } };
       }
 
       case "board_channels": {

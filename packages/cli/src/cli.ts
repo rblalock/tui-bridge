@@ -4,7 +4,7 @@ import { createConnection } from "node:net";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { BridgeDaemon, loadAllPlugins } from "@tui-bridge/daemon";
+import { BridgeDaemon, checkBoardWriterLock, loadAllPlugins } from "@tui-bridge/daemon";
 import {
   configDir,
   formatCompactNumber,
@@ -30,6 +30,7 @@ import {
   serveTuiAgentMcp,
 } from "@tui-bridge/tui";
 import { runInitCommand, runOnboardCommand } from "./onboard.ts";
+import { resolveMcpRuntimeMode } from "./mcp-mode.ts";
 import { acquireUpdateLock, describeVersion, performUpdate } from "./update.ts";
 import { runBoardCommand } from "./board-cli.ts";
 import { runHerdrCommand } from "./herdr-cli.ts";
@@ -111,15 +112,27 @@ function localDaemonBaseUrl(cfg: BridgeConfig): string {
   return `http://${host}:${cfg.port}`;
 }
 
-async function isLocalHttpDaemonAlive(cfg: BridgeConfig): Promise<boolean> {
-  try {
-    const resp = await fetch(`${localDaemonBaseUrl(cfg)}/health`, {
-      signal: AbortSignal.timeout(600),
-    });
-    return resp.ok;
-  } catch {
-    return false;
+async function isLocalHttpDaemonAlive(
+  cfg: BridgeConfig,
+  opts: { retries?: number; timeoutMs?: number; retryDelayMs?: number } = {},
+): Promise<boolean> {
+  const retries = Math.max(0, opts.retries ?? 2);
+  const timeoutMs = Math.max(500, opts.timeoutMs ?? 2000);
+  const retryDelayMs = Math.max(50, opts.retryDelayMs ?? 250);
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    try {
+      const resp = await fetch(`${localDaemonBaseUrl(cfg)}/health`, {
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      if (resp.ok) return true;
+    } catch {
+      // retry on transient startup/busy delay
+    }
+    if (attempt < retries) {
+      await new Promise((r) => setTimeout(r, retryDelayMs));
+    }
   }
+  return false;
 }
 
 function isUnixSocketAlive(path: string): Promise<boolean> {
@@ -245,7 +258,10 @@ async function runUi(cfg: BridgeConfig, flags: Record<string, string | boolean>)
       },
     });
     client.start();
-  } else if (await isLocalHttpDaemonAlive(cfg)) {
+  } else if (
+    (await isLocalHttpDaemonAlive(cfg, { retries: 1, timeoutMs: 1500 })) ||
+    checkBoardWriterLock(cfg.board?.dbPath).locked
+  ) {
     state.connectionLabel = "local daemon";
     client = new DaemonClient({
       hubUrl: localDaemonBaseUrl(cfg),
@@ -337,8 +353,17 @@ async function runUi(cfg: BridgeConfig, flags: Record<string, string | boolean>)
 }
 
 async function runDaemon(cfg: BridgeConfig): Promise<void> {
+  if (cfg.role !== "spoke" && cfg.board?.enabled !== false) {
+    const lock = checkBoardWriterLock(cfg.board?.dbPath);
+    if (lock.locked) {
+      process.stderr.write(
+        `[tui-bridge] Refusing to start duplicate daemon: board writer lock (${lock.lockPath}) is already held by live PID ${lock.pid ?? "unknown"}.\n`,
+      );
+      process.exit(1);
+    }
+  }
   const daemon = new BridgeDaemon(cfg);
-  await daemon.start({ enableHttp: true, enableUnix: true });
+  await daemon.start({ enableHttp: true, enableUnix: true, strictBoardWriterLock: true });
   process.stderr.write(
     `[tui-bridge] daemon online (${cfg.role}) on http://${cfg.bindHost}:${cfg.port} (MCP: /mcp, Unix: ${cfg.socketPath})\n`,
   );
@@ -433,22 +458,41 @@ async function runDomainMcp(cfg: BridgeConfig, flags: Record<string, string | bo
     cfg.mcp.authToken ||
     cfg.authToken ||
     "";
-  const remoteHub = flags["local"]
+  const explicitLocal = Boolean(flags["local"]);
+  const remoteHub = explicitLocal
     ? ""
     : (typeof flags["hub"] === "string" ? flags["hub"] : "") ||
       process.env["TUI_BRIDGE_MCP_HUB"] ||
       cfg.hubUrl ||
       "";
-  if (remoteHub) {
-    serveRemoteMcpStdio(remoteHub, token);
+  const writerLock = checkBoardWriterLock(cfg.board?.dbPath);
+  const [localHttpAlive, localSocketAlive] = remoteHub || explicitLocal
+    ? [false, false]
+    : await Promise.all([
+        cfg.mcp.enabled ? isLocalHttpDaemonAlive(cfg, { retries: 2, timeoutMs: 2000, retryDelayMs: 250 }) : Promise.resolve(false),
+        isUnixSocketAlive(cfg.socketPath),
+      ]);
+
+  const decision = resolveMcpRuntimeMode({
+    cfg,
+    explicitLocal,
+    remoteHub,
+    localBaseUrl: localDaemonBaseUrl(cfg),
+    localHttpAlive,
+    localSocketAlive,
+    writerLock,
+  });
+
+  if (decision.mode === "proxy") {
+    serveRemoteMcpStdio(decision.url, token);
     return;
   }
-  if (!flags["local"] && cfg.mcp.enabled && (await isLocalHttpDaemonAlive(cfg))) {
-    serveRemoteMcpStdio(localDaemonBaseUrl(cfg), token);
-    return;
+  if (decision.mode === "refuse") {
+    process.stderr.write(`[tui-bridge mcp] ${decision.error}\n`);
+    process.exit(1);
   }
   const daemon = new BridgeDaemon(cfg);
-  await daemon.start({ enableHttp: false, enableUnix: false });
+  await daemon.start({ enableHttp: false, enableUnix: false, strictBoardWriterLock: true });
   daemon.mcp.serveStdio();
 }
 
@@ -492,8 +536,14 @@ async function runStatus(
 ): Promise<void> {
   let snap = isDemo ? createDemoSnapshot() : await fetchLiveSnapshot(cfg, flags);
   if (!snap) {
+    if (checkBoardWriterLock(cfg.board?.dbPath).locked) {
+      process.stderr.write(
+        `[tui-bridge] Local daemon holds board writer lock but did not respond on ${localDaemonBaseUrl(cfg)}/api/snapshot.\n`,
+      );
+      process.exit(1);
+    }
     const daemon = new BridgeDaemon(cfg);
-    await daemon.start({ enableHttp: false, enableUnix: false });
+    await daemon.start({ enableHttp: false, enableUnix: false, strictBoardWriterLock: true });
     snap = daemon.store.getBridgeSnapshot();
     await daemon.stop();
   }

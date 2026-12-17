@@ -4,9 +4,15 @@ export { BridgeMcpServer } from "./mcp.ts";
 export { BridgeDaemon, resolveCorsOrigin } from "./server.ts";
 export {
   BoardEngine,
+  checkBoardWriterLock,
   createHttpXorSqlTransport,
+  isLocalTempMessageId,
   matchesLabelFilter,
   matchesChannelPatterns,
+  resolveBoardDbPath,
+  type BoardReconcileResult,
+  type BoardSyncStatus,
+  type BoardWriterLockInfo,
   type XorBoardOpResult,
   type XorSqlTransport,
   type BoardSearchOptions,

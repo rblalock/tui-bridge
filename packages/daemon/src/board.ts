@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { mkdirSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, unlinkSync, writeSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import {
@@ -313,6 +313,71 @@ function makeShortId(prefix: string): string {
 }
 
 /**
+ * Returns true ONLY for Hub-generated temporary pre-rekey local message IDs (`msg_` + 10 hex chars = length 14).
+ * Canonical XOR message IDs are `msg_` + 16 hex chars (length 20) and must NEVER match `findLocalDup`.
+ */
+export function isLocalTempMessageId(id: string): boolean {
+  return /^msg_[0-9a-f]{10}$/i.test(id);
+}
+
+const activeBoardLockOwners = new Map<string, string>();
+
+function isProcessAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException)?.code === "EPERM";
+  }
+}
+
+export function resolveBoardDbPath(dbPath?: string): string {
+  return dbPath || join(stateDir(), "board.db");
+}
+
+export interface BoardWriterLockInfo {
+  locked: boolean;
+  pid?: number;
+  instanceId?: string;
+  lockPath: string;
+}
+
+/**
+ * Checks whether an active live process currently holds the exclusive single-writer lock for `board.db`.
+ */
+export function checkBoardWriterLock(dbPath?: string): BoardWriterLockInfo {
+  const targetPath = resolveBoardDbPath(dbPath);
+  if (targetPath === ":memory:") {
+    return { locked: false, lockPath: "" };
+  }
+  const lockPath = `${targetPath}.writer.lock`;
+  const inProcOwner = activeBoardLockOwners.get(lockPath);
+  if (inProcOwner) {
+    return { locked: true, pid: process.pid, instanceId: inProcOwner, lockPath };
+  }
+  if (!existsSync(lockPath)) {
+    return { locked: false, lockPath };
+  }
+  try {
+    const raw = readFileSync(lockPath, "utf8");
+    const parsed = safeJsonParse<{ pid?: number; instanceId?: string; acquiredAt?: number }>(raw, {});
+    const pid = typeof parsed.pid === "number" ? parsed.pid : 0;
+    if (pid > 0 && isProcessAlive(pid)) {
+      return {
+        locked: true,
+        pid,
+        instanceId: typeof parsed.instanceId === "string" ? parsed.instanceId : undefined,
+        lockPath,
+      };
+    }
+  } catch {
+    // unreadable lockfile treated as stale
+  }
+  return { locked: false, lockPath };
+}
+
+/**
  * Vercel Board-style label filter matching:
  * - `"*"` or `""` matches any thread that has the key present (any non-empty value)
  * - `"open|draft"` matches if the actual value equals any `|`-separated candidate
@@ -354,6 +419,48 @@ export interface BoardEngineOptions {
   xorTransport?: XorSqlTransport;
   onChange?: (event?: BoardEvent) => void;
   onScheduleFired?: (schedule: BoardSchedule, channel: BoardChannel | null) => void;
+  /** Acquire exclusive single-writer lock on file-backed board.db (default true; false for :memory:). */
+  acquireWriterLock?: boolean;
+  /** Throw in constructor if another live writer already holds the board.db lock (default false). */
+  strictWriterLock?: boolean;
+  /** Outbox row claim lease duration in ms (default 30_000). */
+  outboxLeaseMs?: number;
+  /** Periodic full message-ID reconcile interval in ms (default 30 minutes). */
+  reconcileIntervalMs?: number;
+}
+
+export interface BoardReconcileResult {
+  ok: boolean;
+  repairedThreads: number;
+  repairedMessages: number;
+  diffCount: number;
+  remoteThreadCount: number;
+  remoteMessageCount: number;
+  localThreadCount: number;
+  localMessageCount: number;
+  error?: string;
+}
+
+export interface BoardSyncStatus {
+  backendActive: "sqlite" | "xor";
+  backendConfigured: BoardBackendKind;
+  xorProject?: string;
+  xorDb?: string;
+  /** Local SQLite board_events AUTOINCREMENT cursor (independent from XOR's cursor; never compare directly). */
+  localCursor: number;
+  /** Persisted XOR board_events watermark (`xor_last_cursor`); directly comparable to XOR `latestCursor`. */
+  xorLastCursor: number;
+  outboxPending: number;
+  localThreadCount: number;
+  localMessageCount: number;
+  reconcileDiffCount: number | null;
+  reconcileRepaired: number;
+  reconcileAt: number | null;
+  reconcileError: string | null;
+  xorSyncedAt: number | null;
+  xorError: string | null;
+  writerLocked: boolean;
+  writerPid: number | null;
 }
 
 export interface CreateThreadInput {
@@ -422,6 +529,15 @@ function buildFtsMatchExpr(rawQuery: string): string {
 export class BoardEngine {
   readonly config: BoardConfig;
   private readonly db: DatabaseSync;
+  private readonly dbTargetPath: string;
+  private readonly instanceId: string;
+  private readonly outboxLeaseMs: number;
+  private readonly reconcileIntervalMs: number;
+  private readonly lockPath: string;
+  private ownsWriterLock = false;
+  private writerLocked = true;
+  private writerLockHolderPid: number | null = process.pid;
+  private exitUnlockHandler?: () => void;
   private readonly xorTransport?: XorSqlTransport;
   private readonly onChange?: (event?: BoardEvent) => void;
   private readonly onScheduleFired?: (schedule: BoardSchedule, channel: BoardChannel | null) => void;
@@ -433,6 +549,11 @@ export class BoardEngine {
   private xorError?: string;
   private xorLastCursor = 0;
   private xorLastActivityMs = Date.now();
+  private reconcileAt?: number;
+  private reconcileDiffCount?: number;
+  private reconcileRepaired = 0;
+  private reconcileError?: string;
+  private reconcileInFlight: Promise<BoardReconcileResult> | null = null;
   private xorWriteQueue: Promise<void> = Promise.resolve();
   private readonly outboxCallbacks = new Map<number, (res: XorBoardOpResult) => void>();
   private readonly idAliases = new Map<string, string>();
@@ -442,6 +563,7 @@ export class BoardEngine {
   private readonly watcherTargetCooldowns = new Map<string, number>();
   private sweepTimer?: NodeJS.Timeout;
   private xorSyncTimer?: NodeJS.Timeout;
+  private reconcileTimer?: NodeJS.Timeout;
   private stopped = false;
 
   constructor(opts: BoardEngineOptions = {}) {
@@ -455,6 +577,7 @@ export class BoardEngine {
       xorProject: c.xorProject || "board",
       xorDb: c.xorDb || "default",
       syncIntervalMs: Math.max(5_000, c.syncIntervalMs ?? 20_000),
+      reconcileIntervalMs: c.reconcileIntervalMs,
       defaultLeaseSec: Math.max(30, c.defaultLeaseSec ?? 900),
       humanActor: c.humanActor || process.env["USER"] || "human",
       channels: c.channels,
@@ -462,11 +585,25 @@ export class BoardEngine {
     };
     this.onChange = opts.onChange;
     this.onScheduleFired = opts.onScheduleFired;
+    this.instanceId = `${process.pid}:${randomUUID().slice(0, 8)}`;
+    this.outboxLeaseMs = Math.max(250, opts.outboxLeaseMs ?? 30_000);
+    this.reconcileIntervalMs = Math.max(1_000, opts.reconcileIntervalMs ?? c.reconcileIntervalMs ?? 30 * 60_000);
 
-    const targetPath = this.config.dbPath || join(stateDir(), "board.db");
+    const targetPath = resolveBoardDbPath(this.config.dbPath);
+    this.dbTargetPath = targetPath;
+    this.lockPath = targetPath === ":memory:" ? "" : `${targetPath}.writer.lock`;
     if (targetPath !== ":memory:") {
       mkdirSync(dirname(targetPath), { recursive: true, mode: 0o700 });
     }
+
+    const shouldAcquireLock = targetPath !== ":memory:" && opts.acquireWriterLock !== false;
+    if (shouldAcquireLock) {
+      this.acquireSingleWriterLock(Boolean(opts.strictWriterLock));
+    } else {
+      this.writerLocked = true;
+      this.writerLockHolderPid = process.pid;
+    }
+
     this.db = new DatabaseSync(targetPath);
     if (targetPath !== ":memory:") {
       this.db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 5000;");
@@ -488,6 +625,102 @@ export class BoardEngine {
     }
   }
 
+  private acquireSingleWriterLock(strict: boolean): void {
+    if (!this.lockPath) {
+      this.writerLocked = true;
+      return;
+    }
+    const payload = JSON.stringify({
+      pid: process.pid,
+      instanceId: this.instanceId,
+      acquiredAt: Date.now(),
+    });
+
+    const tryCreate = (): boolean => {
+      if (activeBoardLockOwners.has(this.lockPath)) {
+        this.writerLocked = false;
+        this.writerLockHolderPid = process.pid;
+        return false;
+      }
+      try {
+        const fd = openSync(this.lockPath, "wx", 0o600);
+        try {
+          writeSync(fd, payload);
+        } finally {
+          closeSync(fd);
+        }
+        activeBoardLockOwners.set(this.lockPath, this.instanceId);
+        this.ownsWriterLock = true;
+        this.writerLocked = true;
+        this.writerLockHolderPid = process.pid;
+        this.exitUnlockHandler = () => {
+          this.releaseSingleWriterLock();
+        };
+        process.once("exit", this.exitUnlockHandler);
+        return true;
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException)?.code !== "EEXIST") {
+          this.writerLocked = false;
+          this.writerLockHolderPid = null;
+          return false;
+        }
+        return false;
+      }
+    };
+
+    if (tryCreate()) return;
+
+    // Lockfile exists: check if its PID is still alive; clean up if stale.
+    const existing = checkBoardWriterLock(this.dbTargetPath);
+    if (!existing.locked && !activeBoardLockOwners.has(this.lockPath)) {
+      try {
+        unlinkSync(this.lockPath);
+      } catch {
+        // ignore race
+      }
+      if (tryCreate()) return;
+    }
+
+    const holder = checkBoardWriterLock(this.dbTargetPath);
+    this.writerLocked = false;
+    this.writerLockHolderPid = holder.pid ?? null;
+    if (strict) {
+      throw new Error(
+        `Board single-writer lock (${this.lockPath}) is already held by live PID ${holder.pid ?? "unknown"}. Refusing to start a second writer on ${this.dbTargetPath}.`,
+      );
+    }
+  }
+
+  private releaseSingleWriterLock(): void {
+    if (!this.ownsWriterLock || !this.lockPath) return;
+    this.ownsWriterLock = false;
+    if (activeBoardLockOwners.get(this.lockPath) === this.instanceId) {
+      activeBoardLockOwners.delete(this.lockPath);
+    }
+    try {
+      if (existsSync(this.lockPath)) {
+        const parsed = safeJsonParse<{ instanceId?: string }>(readFileSync(this.lockPath, "utf8"), {});
+        if (parsed.instanceId === this.instanceId) {
+          unlinkSync(this.lockPath);
+        }
+      }
+    } catch {
+      // ignore unlock errors
+    }
+    if (this.exitUnlockHandler) {
+      process.off("exit", this.exitUnlockHandler);
+      this.exitUnlockHandler = undefined;
+    }
+  }
+
+  hasWriterLock(): boolean {
+    return this.writerLocked && !this.stopped;
+  }
+
+  getWriterLockPid(): number | null {
+    return this.writerLockHolderPid;
+  }
+
   private initLocalSyncTables(): void {
     this.db.exec(`CREATE TABLE IF NOT EXISTS board_xor_outbox (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -495,6 +728,9 @@ export class BoardEngine {
       op TEXT NOT NULL DEFAULT '',
       local_thread_id TEXT NOT NULL DEFAULT '',
       local_msg_id TEXT NOT NULL DEFAULT '',
+      idempotency_key TEXT NOT NULL DEFAULT '',
+      claimed_by TEXT NOT NULL DEFAULT '',
+      lease_until_ms INTEGER NOT NULL DEFAULT 0,
       params_json TEXT NOT NULL DEFAULT '{}',
       fallback_sql_json TEXT NOT NULL DEFAULT '[]',
       attempts INTEGER NOT NULL DEFAULT 0,
@@ -502,7 +738,26 @@ export class BoardEngine {
       last_error TEXT NOT NULL DEFAULT '',
       created_at INTEGER NOT NULL
     )`);
+    // Idempotent schema upgrade for existing board.db files
+    try {
+      const cols = new Set(
+        (this.db.prepare(`PRAGMA table_info(board_xor_outbox)`).all() as Array<{ name?: string }>)
+          .map((c) => String(c.name ?? "")),
+      );
+      if (!cols.has("idempotency_key")) {
+        this.db.exec(`ALTER TABLE board_xor_outbox ADD COLUMN idempotency_key TEXT NOT NULL DEFAULT ''`);
+      }
+      if (!cols.has("claimed_by")) {
+        this.db.exec(`ALTER TABLE board_xor_outbox ADD COLUMN claimed_by TEXT NOT NULL DEFAULT ''`);
+      }
+      if (!cols.has("lease_until_ms")) {
+        this.db.exec(`ALTER TABLE board_xor_outbox ADD COLUMN lease_until_ms INTEGER NOT NULL DEFAULT 0`);
+      }
+    } catch {
+      // ignore if already migrated
+    }
     this.db.exec(`CREATE INDEX IF NOT EXISTS idx_board_xor_outbox_retry ON board_xor_outbox(next_retry_at, id)`);
+    this.db.exec(`CREATE INDEX IF NOT EXISTS idx_board_xor_outbox_claim ON board_xor_outbox(claimed_by, lease_until_ms, next_retry_at, id)`);
     this.db.exec(`CREATE TABLE IF NOT EXISTS board_sync_meta (
       key TEXT PRIMARY KEY,
       value TEXT NOT NULL
@@ -524,7 +779,19 @@ export class BoardEngine {
     }
   }
 
-  private setSyncMeta(key: string, value: string): void {
+  getSyncMeta(key: string): string | null {
+    if (this.stopped) return null;
+    try {
+      const row = this.db.prepare(`SELECT value FROM board_sync_meta WHERE key = ?`).get(key) as
+        | { value?: string }
+        | undefined;
+      return typeof row?.value === "string" ? row.value : null;
+    } catch {
+      return null;
+    }
+  }
+
+  setSyncMeta(key: string, value: string): void {
     if (this.stopped) return;
     try {
       this.db
@@ -633,7 +900,7 @@ export class BoardEngine {
   }
 
   async start(): Promise<void> {
-    if (!this.config.enabled) return;
+    if (!this.config.enabled || !this.writerLocked) return;
     if (this.xorTransport && (this.config.backend === "xor" || this.config.backend === "auto")) {
       await this.initXorBackend();
     }
@@ -648,6 +915,11 @@ export class BoardEngine {
     // Always schedule XOR sync/reconnect loop when XOR is configured (never permanently latch offline after a boot-time fetch failure!)
     if (this.isXorConfigured()) {
       this.scheduleNextXorSync();
+      this.reconcileTimer = setInterval(() => {
+        if (this.stopped || this.backendActive !== "xor") return;
+        void this.reconcileWithXor();
+      }, this.reconcileIntervalMs);
+      this.reconcileTimer.unref?.();
     }
   }
 
@@ -691,15 +963,17 @@ export class BoardEngine {
     this.stopped = true;
     if (this.sweepTimer) clearInterval(this.sweepTimer);
     if (this.xorSyncTimer) clearTimeout(this.xorSyncTimer);
+    if (this.reconcileTimer) clearInterval(this.reconcileTimer);
     try {
       this.db.close();
     } catch {
       // ignore double close
     }
+    this.releaseSingleWriterLock();
   }
 
   private async initXorBackend(): Promise<boolean> {
-    if (!this.xorTransport || this.xorPermanentReadOnly) return false;
+    if (!this.xorTransport || this.xorPermanentReadOnly || !this.writerLocked) return false;
     const ensure = await this.xorTransport.ensureDatabase(
       this.config.xorProject,
       this.config.xorDb,
@@ -743,6 +1017,7 @@ export class BoardEngine {
     await this.enqueueDrainXorOutbox();
     await this.reconcileRemoteXorDeletes();
     await this.pullRemoteXorEvents();
+    await this.reconcileWithXor();
     return true;
   }
 
@@ -990,17 +1265,18 @@ export class BoardEngine {
   private mirrorToXor(statements: Array<{ sql: string; params?: unknown[] }>): void {
     if (!this.isXorConfigured() || statements.length === 0) return;
     this.xorLastActivityMs = Date.now();
+    const idempotencyKey = `sql_${randomUUID().replace(/-/g, "").slice(0, 16)}`;
     try {
       this.db
         .prepare(
-          `INSERT INTO board_xor_outbox (kind, op, local_thread_id, local_msg_id, params_json, fallback_sql_json, attempts, next_retry_at, last_error, created_at)
-           VALUES ('sql_batch', '', '', '', '{}', ?, 0, 0, '', ?)`,
+          `INSERT INTO board_xor_outbox (kind, op, local_thread_id, local_msg_id, idempotency_key, claimed_by, lease_until_ms, params_json, fallback_sql_json, attempts, next_retry_at, last_error, created_at)
+           VALUES ('sql_batch', '', '', '', ?, '', 0, '{}', ?, 0, 0, '', ?)`,
         )
-        .run(JSON.stringify(statements), Date.now());
+        .run(idempotencyKey, JSON.stringify(statements), Date.now());
     } catch {
       // ignore outbox enqueue failure
     }
-    if (this.backendActive === "xor") {
+    if (this.backendActive === "xor" && this.writerLocked) {
       void this.enqueueDrainXorOutbox();
     }
   }
@@ -1010,7 +1286,7 @@ export class BoardEngine {
     buildParams: () => Record<string, unknown>,
     fallbackStatements: () => Array<{ sql: string; params?: unknown[] }>,
     onSuccess?: (res: XorBoardOpResult) => void,
-    meta?: { localThreadId?: string; localMsgId?: string },
+    meta?: { localThreadId?: string; localMsgId?: string; idempotencyKey?: string },
   ): void {
     if (!this.isXorConfigured()) return;
     this.xorLastActivityMs = Date.now();
@@ -1021,13 +1297,23 @@ export class BoardEngine {
       meta?.localThreadId ||
       (typeof params["thread_id"] === "string" ? params["thread_id"] : "");
     const localMsgId = meta?.localMsgId || "";
+    const idempotencyKey = meta?.idempotencyKey || localMsgId || `op_${randomUUID().replace(/-/g, "").slice(0, 16)}`;
     try {
       const info = this.db
         .prepare(
-          `INSERT INTO board_xor_outbox (kind, op, local_thread_id, local_msg_id, params_json, fallback_sql_json, attempts, next_retry_at, last_error, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, 0, 0, '', ?)`,
+          `INSERT INTO board_xor_outbox (kind, op, local_thread_id, local_msg_id, idempotency_key, claimed_by, lease_until_ms, params_json, fallback_sql_json, attempts, next_retry_at, last_error, created_at)
+           VALUES (?, ?, ?, ?, ?, '', 0, ?, ?, 0, 0, '', ?)`,
         )
-        .run(kind, op, localThreadId, localMsgId, JSON.stringify(params), JSON.stringify(fallbackSql), Date.now());
+        .run(
+          kind,
+          op,
+          localThreadId,
+          localMsgId,
+          idempotencyKey,
+          JSON.stringify(params),
+          JSON.stringify(fallbackSql),
+          Date.now(),
+        );
       const rowId = Number(info.lastInsertRowid);
       if (onSuccess && rowId > 0) {
         this.outboxCallbacks.set(rowId, onSuccess);
@@ -1035,7 +1321,7 @@ export class BoardEngine {
     } catch {
       // ignore outbox enqueue failure
     }
-    if (this.backendActive === "xor") {
+    if (this.backendActive === "xor" && this.writerLocked) {
       void this.enqueueDrainXorOutbox();
     }
   }
@@ -1057,7 +1343,7 @@ export class BoardEngine {
   }
 
   private enqueueDrainXorOutbox(forceDue = false): Promise<void> {
-    if (!this.isXorConfigured() || this.backendActive !== "xor" || !this.xorTransport) {
+    if (!this.isXorConfigured() || this.backendActive !== "xor" || !this.xorTransport || !this.writerLocked) {
       return Promise.resolve();
     }
     this.xorWriteQueue = this.xorWriteQueue
@@ -1068,30 +1354,143 @@ export class BoardEngine {
     return this.xorWriteQueue;
   }
 
+  /**
+   * Atomically claims the next eligible outbox row inside a SQLite `BEGIN IMMEDIATE` transaction
+   * with a time-bounded lease so concurrent processes can never dispatch the same row in parallel.
+   */
+  private claimNextOutboxRow(
+    forceDue: boolean,
+  ): { row: Record<string, unknown>; recoveredLease: boolean } | null {
+    if (this.stopped) return null;
+    const now = Date.now();
+    const leaseUntil = now + this.outboxLeaseMs;
+    try {
+      this.db.exec("BEGIN IMMEDIATE");
+      const row = this.db
+        .prepare(
+          forceDue
+            ? `SELECT * FROM board_xor_outbox
+               WHERE (claimed_by = '' OR claimed_by = ? OR lease_until_ms <= ?)
+               ORDER BY id ASC LIMIT 1`
+            : `SELECT * FROM board_xor_outbox
+               WHERE next_retry_at <= ?
+                 AND (claimed_by = '' OR claimed_by = ? OR lease_until_ms <= ?)
+               ORDER BY id ASC LIMIT 1`,
+        )
+        .get(...(forceDue ? [this.instanceId, now] : [now, this.instanceId, now])) as
+        | Record<string, unknown>
+        | undefined;
+      if (!row) {
+        this.db.exec("COMMIT");
+        return null;
+      }
+      const prevClaimedBy = String(row["claimed_by"] ?? "");
+      const prevLeaseUntil = Number(row["lease_until_ms"] ?? 0);
+      const recoveredLease = Boolean(prevClaimedBy && prevClaimedBy !== this.instanceId && prevLeaseUntil <= now);
+      this.db
+        .prepare(`UPDATE board_xor_outbox SET claimed_by = ?, lease_until_ms = ? WHERE id = ?`)
+        .run(this.instanceId, leaseUntil, Number(row["id"]));
+      this.db.exec("COMMIT");
+      return { row, recoveredLease };
+    } catch {
+      try {
+        this.db.exec("ROLLBACK");
+      } catch {
+        // ignore rollback error
+      }
+      return null;
+    }
+  }
+
+  /**
+   * Client-side idempotency guard for retried or lease-recovered outbox sends:
+   * checks whether XOR already committed this exact message/thread (by `clientMessageId` in `data_json`
+   * or matching settle summary) before re-sending, preventing duplicate rows on retry/timeout.
+   */
+  private async findAlreadyCommittedXorWrite(
+    op: string,
+    params: Record<string, unknown>,
+    idempotencyKey: string,
+    createdAt: number,
+  ): Promise<{ remoteThreadId?: string; remoteMsgId?: string } | null> {
+    if (!this.xorTransport || this.stopped) return null;
+    const project = this.config.xorProject;
+    const dbName = this.config.xorDb;
+    try {
+      if (op === "board_post" && idempotencyKey) {
+        const res = await this.xorTransport.sqlRead(
+          project,
+          dbName,
+          `SELECT id, thread_id FROM board_messages
+           WHERE json_extract(data_json, '$.clientMessageId') = ?
+           ORDER BY created_at ASC LIMIT 1`,
+          [idempotencyKey],
+        );
+        const hit = res.ok ? res.rows[0] : undefined;
+        if (hit && typeof hit["thread_id"] === "string" && typeof hit["id"] === "string") {
+          return { remoteThreadId: hit["thread_id"], remoteMsgId: hit["id"] };
+        }
+      } else if (op === "board_reply") {
+        const threadId = typeof params["thread_id"] === "string" ? params["thread_id"] : "";
+        if (threadId && idempotencyKey) {
+          const res = await this.xorTransport.sqlRead(
+            project,
+            dbName,
+            `SELECT id FROM board_messages
+             WHERE thread_id = ? AND json_extract(data_json, '$.clientMessageId') = ?
+             ORDER BY created_at ASC LIMIT 1`,
+            [threadId, idempotencyKey],
+          );
+          const hit = res.ok ? res.rows[0] : undefined;
+          if (hit && typeof hit["id"] === "string") {
+            return { remoteThreadId: threadId, remoteMsgId: hit["id"] };
+          }
+        }
+      } else if (op === "board_settle") {
+        const threadId = typeof params["thread_id"] === "string" ? params["thread_id"] : "";
+        const actor = typeof params["actor"] === "string" ? params["actor"] : "";
+        const body = typeof params["body"] === "string" ? params["body"] : typeof params["summary"] === "string" ? params["summary"] : "";
+        if (threadId && actor && body) {
+          const res = await this.xorTransport.sqlRead(
+            project,
+            dbName,
+            `SELECT id FROM board_messages
+             WHERE thread_id = ? AND author = ? AND body = ? AND created_at >= ?
+             ORDER BY created_at DESC LIMIT 1`,
+            [threadId, actor, body, Math.max(0, createdAt - 5_000)],
+          );
+          const hit = res.ok ? res.rows[0] : undefined;
+          if (hit && typeof hit["id"] === "string") {
+            return { remoteThreadId: threadId, remoteMsgId: hit["id"] };
+          }
+        }
+      }
+    } catch {
+      // fall through to normal dispatch if pre-flight lookup fails
+    }
+    return null;
+  }
+
   private async drainXorOutboxInternal(forceDue = false): Promise<void> {
-    if (this.stopped || this.backendActive !== "xor" || !this.xorTransport) return;
+    if (this.stopped || this.backendActive !== "xor" || !this.xorTransport || !this.writerLocked) return;
     const transport = this.xorTransport;
     const project = this.config.xorProject;
     const dbName = this.config.xorDb;
 
     for (let step = 0; step < 200; step++) {
       if (this.stopped) return;
-      const now = Date.now();
-      const row = this.db
-        .prepare(
-          forceDue
-            ? `SELECT * FROM board_xor_outbox ORDER BY id ASC LIMIT 1`
-            : `SELECT * FROM board_xor_outbox WHERE next_retry_at <= ? ORDER BY id ASC LIMIT 1`,
-        )
-        .get(...(forceDue ? [] : [now])) as Record<string, unknown> | undefined;
-      if (!row) return;
+      const claimed = this.claimNextOutboxRow(forceDue);
+      if (!claimed) return;
+      const { row, recoveredLease } = claimed;
 
       const rowId = Number(row["id"]);
       const kind = String(row["kind"]);
       const op = String(row["op"] ?? "");
       const localThreadId = String(row["local_thread_id"] ?? "");
       const localMsgId = String(row["local_msg_id"] ?? "");
+      const idempotencyKey = String(row["idempotency_key"] ?? "") || localMsgId;
       const attempts = Number(row["attempts"] ?? 0);
+      const rowCreatedAt = Number(row["created_at"] ?? 0);
       const params = safeJsonParse<Record<string, unknown>>(row["params_json"], {});
       const fallbackSql = safeJsonParse<Array<{ sql: string; params?: unknown[] }>>(row["fallback_sql_json"], []);
 
@@ -1106,7 +1505,9 @@ export class BoardEngine {
       const completeRow = () => {
         this.outboxCallbacks.delete(rowId);
         if (!this.stopped) {
-          this.db.prepare(`DELETE FROM board_xor_outbox WHERE id = ?`).run(rowId);
+          this.db
+            .prepare(`DELETE FROM board_xor_outbox WHERE id = ? AND claimed_by = ?`)
+            .run(rowId, this.instanceId);
         }
         this.xorSyncedAt = Date.now();
         this.xorError = undefined;
@@ -1118,8 +1519,12 @@ export class BoardEngine {
           const backoffMs = Math.min(60_000, 2_000 * Math.pow(2, Math.min(nextAttempts - 1, 5)));
           if (!this.stopped) {
             this.db
-              .prepare(`UPDATE board_xor_outbox SET attempts = ?, next_retry_at = ?, last_error = ? WHERE id = ?`)
-              .run(nextAttempts, Date.now() + backoffMs, errText.slice(0, 400), rowId);
+              .prepare(
+                `UPDATE board_xor_outbox
+                 SET attempts = ?, next_retry_at = ?, last_error = ?, claimed_by = '', lease_until_ms = 0
+                 WHERE id = ? AND claimed_by = ?`,
+              )
+              .run(nextAttempts, Date.now() + backoffMs, errText.slice(0, 400), rowId, this.instanceId);
           }
           this.xorError = errText;
           return "stop" as const;
@@ -1127,7 +1532,9 @@ export class BoardEngine {
         // Non-retriable conflict (e.g. stale offline claim rejected by remote): drop so later queued ops aren't blocked.
         this.outboxCallbacks.delete(rowId);
         if (!this.stopped) {
-          this.db.prepare(`DELETE FROM board_xor_outbox WHERE id = ?`).run(rowId);
+          this.db
+            .prepare(`DELETE FROM board_xor_outbox WHERE id = ? AND claimed_by = ?`)
+            .run(rowId, this.instanceId);
         }
         this.xorError = errText;
         return "continue" as const;
@@ -1135,6 +1542,20 @@ export class BoardEngine {
 
       try {
         if (kind === "board_op" && transport.boardOp) {
+          // On retry or recovered lease, verify XOR did not already commit this clientMessageId before re-sending!
+          if (attempts > 0 || recoveredLease) {
+            const existing = await this.findAlreadyCommittedXorWrite(op, params, idempotencyKey, rowCreatedAt);
+            if (existing) {
+              if (op === "board_post" && localThreadId && existing.remoteThreadId) {
+                this.rekeyLocalThread(localThreadId, existing.remoteThreadId, localMsgId || undefined, existing.remoteMsgId);
+              } else if (localMsgId && existing.remoteMsgId) {
+                this.rekeyLocalMessage(localMsgId, existing.remoteMsgId);
+              }
+              completeRow();
+              continue;
+            }
+          }
+
           const res = await transport.boardOp(project, dbName, op, params);
           if (res.ok) {
             this.rememberOwnXorCursor(res.fields?.["cursor"]);
@@ -1352,7 +1773,9 @@ export class BoardEngine {
         const hasMsg = this.db.prepare(`SELECT 1 FROM board_messages WHERE id = ? LIMIT 1`);
         const findLocalDup = this.db.prepare(
           `SELECT id FROM board_messages
-           WHERE thread_id = ? AND author = ? AND body = ? AND ABS(created_at - ?) <= 120000
+           WHERE thread_id = ? AND author = ? AND body = ?
+             AND ABS(created_at - ?) <= 120000
+             AND LENGTH(id) = 14 AND id LIKE 'msg_%'
            LIMIT 1`,
         );
         const upMsg = this.db.prepare(
@@ -1374,13 +1797,24 @@ export class BoardEngine {
             const remoteThreadId = String(m["thread_id"]);
             const remoteAuthor = String(m["author"] ?? "remote");
             const remoteBody = String(m["body"] ?? "");
+            const remoteDataJson = String(m["data_json"] ?? "{}");
             const remoteCreatedAt = Number(m["created_at"] ?? Date.now());
             if (hasMsg.get(remoteId)) continue;
 
+            // 1. Deterministic clientMessageId match for Hub-originated pre-rekey 10-char temp IDs
+            const remoteData = safeJsonParse<Record<string, unknown>>(remoteDataJson, {});
+            const clientMsgId = typeof remoteData["clientMessageId"] === "string" ? remoteData["clientMessageId"] : "";
+            if (clientMsgId && isLocalTempMessageId(clientMsgId) && hasMsg.get(clientMsgId)) {
+              this.rekeyLocalMessage(clientMsgId, remoteId);
+              continue;
+            }
+
+            // 2. In-memory pending rekey map (pre-rekey local temp IDs only)
             if (this.pendingMsgReconcile.size > 0) {
               let matchedLocalId: string | undefined;
               for (const [localMsgId, pending] of this.pendingMsgReconcile.entries()) {
                 if (
+                  isLocalTempMessageId(localMsgId) &&
                   this.resolveThreadId(pending.threadId) === remoteThreadId &&
                   pending.author === remoteAuthor &&
                   pending.body === remoteBody
@@ -1395,11 +1829,12 @@ export class BoardEngine {
               }
             }
 
-            // Restart-safe content+timestamp dedupe for pre-rekey local msg_ rows (10-char hex)
+            // 3. Restart-safe content+timestamp dedupe STRICTLY for un-rekeyed local temp msg_ rows (10-char hex).
+            // Canonical 16-char XOR message IDs are NEVER overwritten or rekeyed by content matching!
             const dup = findLocalDup.get(remoteThreadId, remoteAuthor, remoteBody, remoteCreatedAt) as
               | { id?: string }
               | undefined;
-            if (dup?.id && dup.id !== remoteId) {
+            if (dup?.id && dup.id !== remoteId && isLocalTempMessageId(dup.id)) {
               this.rekeyLocalMessage(dup.id, remoteId);
               continue;
             }
@@ -1409,7 +1844,7 @@ export class BoardEngine {
               remoteThreadId,
               remoteAuthor,
               remoteBody,
-              String(m["data_json"] ?? "{}"),
+              remoteDataJson,
               Number(m["no_sync"] ?? 0),
               remoteCreatedAt,
             );
@@ -1422,8 +1857,11 @@ export class BoardEngine {
       }
 
       // Record any remote events we haven't already stored locally
-      const checkEv = this.db.prepare(
+      const checkEvExact = this.db.prepare(
         `SELECT 1 FROM board_events WHERE type = ? AND thread_id = ? AND message_id = ? AND created_at = ? LIMIT 1`,
+      );
+      const checkEvByMsg = this.db.prepare(
+        `SELECT 1 FROM board_events WHERE type = ? AND thread_id = ? AND message_id = ? LIMIT 1`,
       );
       const insEv = this.db.prepare(
         `INSERT INTO board_events (type, channel, thread_id, message_id, actor, payload_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
@@ -1438,7 +1876,10 @@ export class BoardEngine {
         const actor = String(r["actor"] ?? "remote");
         const payloadJson = String(r["payload_json"] ?? "{}");
         const createdAt = Number(r["created_at"] ?? Date.now());
-        if (!checkEv.get(type, threadId, messageId, createdAt)) {
+        const alreadyStored = messageId
+          ? Boolean(checkEvByMsg.get(type, threadId, messageId))
+          : Boolean(checkEvExact.get(type, threadId, messageId, createdAt));
+        if (!alreadyStored) {
           const info = insEv.run(type, channel, threadId, messageId, actor, payloadJson, createdAt);
           allNewLocalEvents.push({
             cursor: Number(info.lastInsertRowid),
@@ -1472,6 +1913,280 @@ export class BoardEngine {
       }
     }
     return { merged: totalMerged };
+  }
+
+  /**
+   * Periodic & startup additive-only full message-ID reconcile against XOR.
+   * Paginates all existing XOR thread IDs and message IDs, inserts any missing rows via `INSERT OR IGNORE`
+   * without touching `board_xor_outbox`, deleting anything, or firing duplicate watcher events.
+   */
+  async reconcileWithXor(): Promise<BoardReconcileResult> {
+    if (this.reconcileInFlight) return this.reconcileInFlight;
+    const run = this.reconcileWithXorInternal().finally(() => {
+      this.reconcileInFlight = null;
+    });
+    this.reconcileInFlight = run;
+    return run;
+  }
+
+  private async reconcileWithXorInternal(): Promise<BoardReconcileResult> {
+    const localCounts = this.getLocalCounts();
+    if (this.stopped || this.backendActive !== "xor" || !this.xorTransport || !this.writerLocked) {
+      return {
+        ok: false,
+        repairedThreads: 0,
+        repairedMessages: 0,
+        diffCount: this.reconcileDiffCount ?? 0,
+        remoteThreadCount: 0,
+        remoteMessageCount: 0,
+        localThreadCount: localCounts.threads,
+        localMessageCount: localCounts.messages,
+        error: "XOR backend not active",
+      };
+    }
+
+    try {
+      // 1. Paginate all existing remote thread IDs + updated_at
+      const remoteThreads = new Map<string, number>();
+      for (let offset = 0; offset < 50_000; offset += 500) {
+        if (this.stopped) break;
+        const res = await this.xorTransport.sqlRead(
+          this.config.xorProject,
+          this.config.xorDb,
+          `SELECT id, updated_at FROM board_threads ORDER BY id ASC LIMIT 500 OFFSET ?`,
+          [offset],
+        );
+        if (!res.ok) {
+          this.reconcileError = res.error || "reconcile thread list failed";
+          this.reconcileAt = Date.now();
+          return {
+            ok: false,
+            repairedThreads: 0,
+            repairedMessages: 0,
+            diffCount: this.reconcileDiffCount ?? 0,
+            remoteThreadCount: remoteThreads.size,
+            remoteMessageCount: 0,
+            localThreadCount: localCounts.threads,
+            localMessageCount: localCounts.messages,
+            error: this.reconcileError,
+          };
+        }
+        for (const r of res.rows) {
+          const tid = String(r["id"] ?? "");
+          if (tid) remoteThreads.set(tid, Number(r["updated_at"] ?? 0));
+        }
+        if (res.rows.length < 500) break;
+      }
+
+      // 2. Paginate all remote message IDs belonging to existing remote threads (skips deleted-thread orphans)
+      const remoteMsgIds = new Map<string, string>();
+      for (let offset = 0; offset < 200_000; offset += 500) {
+        if (this.stopped) break;
+        const res = await this.xorTransport.sqlRead(
+          this.config.xorProject,
+          this.config.xorDb,
+          `SELECT id, thread_id FROM board_messages ORDER BY created_at ASC, id ASC LIMIT 500 OFFSET ?`,
+          [offset],
+        );
+        if (!res.ok) {
+          this.reconcileError = res.error || "reconcile message list failed";
+          this.reconcileAt = Date.now();
+          return {
+            ok: false,
+            repairedThreads: 0,
+            repairedMessages: 0,
+            diffCount: this.reconcileDiffCount ?? 0,
+            remoteThreadCount: remoteThreads.size,
+            remoteMessageCount: remoteMsgIds.size,
+            localThreadCount: localCounts.threads,
+            localMessageCount: localCounts.messages,
+            error: this.reconcileError,
+          };
+        }
+        for (const r of res.rows) {
+          const mid = String(r["id"] ?? "");
+          const tid = String(r["thread_id"] ?? "");
+          if (mid && tid && remoteThreads.has(tid)) {
+            remoteMsgIds.set(mid, tid);
+          }
+        }
+        if (res.rows.length < 500) break;
+      }
+
+      if (this.stopped) {
+        return {
+          ok: false,
+          repairedThreads: 0,
+          repairedMessages: 0,
+          diffCount: 0,
+          remoteThreadCount: remoteThreads.size,
+          remoteMessageCount: remoteMsgIds.size,
+          localThreadCount: localCounts.threads,
+          localMessageCount: localCounts.messages,
+          error: "stopped",
+        };
+      }
+
+      // 3. Diff threads (additive upsert of missing or newer remote threads)
+      const localThreadMap = new Map<string, number>();
+      for (const r of this.db.prepare(`SELECT id, updated_at FROM board_threads`).all() as Array<{
+        id: string;
+        updated_at: number;
+      }>) {
+        localThreadMap.set(String(r.id), Number(r.updated_at ?? 0));
+      }
+      const missingOrNewerThreadIds: string[] = [];
+      for (const [tid, remoteUpdatedAt] of remoteThreads.entries()) {
+        const localUpdatedAt = localThreadMap.get(tid);
+        if (localUpdatedAt === undefined || remoteUpdatedAt > localUpdatedAt) {
+          missingOrNewerThreadIds.push(tid);
+        }
+      }
+
+      const touchedThreads = new Set<string>();
+      let repairedThreads = 0;
+      if (missingOrNewerThreadIds.length > 0) {
+        const upTh = this.db.prepare(
+          `INSERT INTO board_threads
+           (id, channel, title, kind, status, author, assignee, claimed_by, lease_until_ms, priority, labels_json, depends_on_json, external_ref, result_summary, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(id) DO UPDATE SET
+             channel=excluded.channel, title=excluded.title, kind=excluded.kind, status=excluded.status,
+             assignee=excluded.assignee, claimed_by=excluded.claimed_by, lease_until_ms=excluded.lease_until_ms,
+             priority=excluded.priority, labels_json=excluded.labels_json, depends_on_json=excluded.depends_on_json,
+             external_ref=excluded.external_ref, result_summary=excluded.result_summary, updated_at=excluded.updated_at
+           WHERE excluded.updated_at >= board_threads.updated_at`,
+        );
+        for (let i = 0; i < missingOrNewerThreadIds.length; i += 40) {
+          const chunk = missingOrNewerThreadIds.slice(i, i + 40);
+          const ph = chunk.map(() => "?").join(",");
+          const res = await this.xorTransport.sqlRead(
+            this.config.xorProject,
+            this.config.xorDb,
+            `SELECT * FROM board_threads WHERE id IN (${ph})`,
+            chunk,
+          );
+          if (!res.ok) continue;
+          for (const t of res.rows) {
+            const tid = String(t["id"]);
+            const wasMissing = !localThreadMap.has(tid);
+            upTh.run(
+              tid,
+              String(t["channel"]),
+              String(t["title"]),
+              String(t["kind"] ?? "discussion"),
+              String(t["status"] ?? "open"),
+              String(t["author"] ?? "remote"),
+              String(t["assignee"] ?? ""),
+              String(t["claimed_by"] ?? ""),
+              t["lease_until_ms"] === null || t["lease_until_ms"] === undefined ? null : Number(t["lease_until_ms"]),
+              Number(t["priority"] ?? 50),
+              String(t["labels_json"] ?? "{}"),
+              String(t["depends_on_json"] ?? "[]"),
+              String(t["external_ref"] ?? ""),
+              String(t["result_summary"] ?? ""),
+              Number(t["created_at"] ?? Date.now()),
+              Number(t["updated_at"] ?? Date.now()),
+            );
+            if (wasMissing) repairedThreads++;
+            touchedThreads.add(tid);
+          }
+        }
+      }
+
+      // 4. Diff messages (strict additive INSERT OR IGNORE by exact ID — never overwrites canonical IDs)
+      const localMsgSet = new Set<string>(
+        (this.db.prepare(`SELECT id FROM board_messages`).all() as Array<{ id: string }>).map((r) => String(r.id)),
+      );
+      const missingMsgIds: string[] = [];
+      for (const mid of remoteMsgIds.keys()) {
+        if (!localMsgSet.has(mid)) missingMsgIds.push(mid);
+      }
+
+      let repairedMessages = 0;
+      if (missingMsgIds.length > 0) {
+        const insMsg = this.db.prepare(
+          `INSERT OR IGNORE INTO board_messages (id, thread_id, author, body, data_json, no_sync, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        );
+        for (let i = 0; i < missingMsgIds.length; i += 40) {
+          const chunk = missingMsgIds.slice(i, i + 40);
+          const ph = chunk.map(() => "?").join(",");
+          const res = await this.xorTransport.sqlRead(
+            this.config.xorProject,
+            this.config.xorDb,
+            `SELECT * FROM board_messages WHERE id IN (${ph}) ORDER BY created_at ASC`,
+            chunk,
+          );
+          if (!res.ok) continue;
+          for (const m of res.rows) {
+            const mid = String(m["id"]);
+            const tid = String(m["thread_id"]);
+            const info = insMsg.run(
+              mid,
+              tid,
+              String(m["author"] ?? "remote"),
+              String(m["body"] ?? ""),
+              String(m["data_json"] ?? "{}"),
+              Number(m["no_sync"] ?? 0),
+              Number(m["created_at"] ?? Date.now()),
+            );
+            if (Number(info.changes) > 0) {
+              repairedMessages++;
+              localMsgSet.add(mid);
+              touchedThreads.add(tid);
+            }
+          }
+        }
+      }
+
+      for (const tid of touchedThreads) {
+        this.reindexThreadFts(tid);
+      }
+
+      // 5. Compute exact remaining ID diff after additive repair (excluding unsent local temp msg_ rows)
+      let remainingDiff = 0;
+      for (const mid of remoteMsgIds.keys()) {
+        if (!localMsgSet.has(mid)) remainingDiff++;
+      }
+      for (const mid of localMsgSet) {
+        if (!isLocalTempMessageId(mid) && !remoteMsgIds.has(mid)) remainingDiff++;
+      }
+
+      const afterCounts = this.getLocalCounts();
+      this.reconcileAt = Date.now();
+      this.reconcileDiffCount = remainingDiff;
+      this.reconcileRepaired = repairedThreads + repairedMessages;
+      this.reconcileError = undefined;
+      if (repairedThreads > 0 || repairedMessages > 0) {
+        this.onChange?.();
+      }
+      return {
+        ok: true,
+        repairedThreads,
+        repairedMessages,
+        diffCount: remainingDiff,
+        remoteThreadCount: remoteThreads.size,
+        remoteMessageCount: remoteMsgIds.size,
+        localThreadCount: afterCounts.threads,
+        localMessageCount: afterCounts.messages,
+      };
+    } catch (err) {
+      this.reconcileAt = Date.now();
+      this.reconcileError = err instanceof Error ? err.message : String(err);
+      const afterCounts = this.getLocalCounts();
+      return {
+        ok: false,
+        repairedThreads: 0,
+        repairedMessages: 0,
+        diffCount: this.reconcileDiffCount ?? 0,
+        remoteThreadCount: 0,
+        remoteMessageCount: 0,
+        localThreadCount: afterCounts.threads,
+        localMessageCount: afterCounts.messages,
+        error: this.reconcileError,
+      };
+    }
   }
 
   private appendEvent(
@@ -1684,7 +2399,7 @@ export class BoardEngine {
     const author = input.author.trim() || "agent";
     const title = input.title.trim();
     const body = (input.body ?? input.title).trim();
-    const data = input.data ?? {};
+    const data: Record<string, unknown> = { ...(input.data ?? {}), clientMessageId: msgId };
     const dataJson = JSON.stringify(data);
     const assignee = (input.assignee ?? "").trim();
     const externalRef = (input.externalRef ?? "").trim();
@@ -1757,7 +2472,7 @@ export class BoardEngine {
           this.rekeyLocalThread(id, remoteThreadId, msgId, remoteMsgId);
         }
       },
-      { localThreadId: id, localMsgId: msgId },
+      { localThreadId: id, localMsgId: msgId, idempotencyKey: msgId },
     );
     this.onChange?.(ev.event);
 
@@ -1806,7 +2521,7 @@ export class BoardEngine {
     const msgId = makeShortId("msg");
     const author = input.author.trim() || "agent";
     const body = input.body.trim();
-    const data = input.data ?? {};
+    const data: Record<string, unknown> = { ...(input.data ?? {}), clientMessageId: msgId };
     const dataJson = JSON.stringify(data);
     const noSync = input.noSync ? 1 : 0;
     const channel = String(row["channel"]);
@@ -1817,6 +2532,7 @@ export class BoardEngine {
 
     this.db.prepare(insMsgSql).run(...(insMsgParams as (string | number)[]));
     this.db.prepare(updThSql).run(now, threadId);
+    this.pendingMsgReconcile.set(msgId, { threadId, author, body });
 
     const ev = this.appendEvent("message.posted", channel, threadId, msgId, author, { preview: body.slice(0, 140) }, now);
     this.mirrorBoardOpToXor(
@@ -1851,7 +2567,7 @@ export class BoardEngine {
           this.rekeyLocalMessage(msgId, remoteMsgId);
         }
       },
-      { localThreadId: threadId, localMsgId: msgId },
+      { localThreadId: threadId, localMsgId: msgId, idempotencyKey: msgId },
     );
     this.onChange?.(ev.event);
 
@@ -2782,6 +3498,58 @@ export class BoardEngine {
     return Number(row?.["c"] ?? 0);
   }
 
+  private getLocalCounts(): { threads: number; messages: number } {
+    if (this.stopped) return { threads: 0, messages: 0 };
+    try {
+      const th = this.db.prepare(`SELECT COUNT(*) AS c FROM board_threads`).get() as { c?: number } | undefined;
+      const ms = this.db.prepare(`SELECT COUNT(*) AS c FROM board_messages`).get() as { c?: number } | undefined;
+      return { threads: Number(th?.c ?? 0), messages: Number(ms?.c ?? 0) };
+    } catch {
+      return { threads: 0, messages: 0 };
+    }
+  }
+
+  hasRecentMessageWithBody(rawThreadId: string, author: string, body: string, windowMs: number, nowMs = Date.now()): boolean {
+    if (this.stopped) return false;
+    const threadId = this.resolveThreadId(rawThreadId);
+    const minCreatedAt = Math.max(0, nowMs - Math.max(0, windowMs));
+    try {
+      const row = this.db
+        .prepare(
+          `SELECT 1 FROM board_messages
+           WHERE thread_id = ? AND author = ? AND body = ? AND created_at >= ?
+           LIMIT 1`,
+        )
+        .get(threadId, author.trim(), body.trim(), minCreatedAt);
+      return Boolean(row);
+    } catch {
+      return false;
+    }
+  }
+
+  getSyncStatus(): BoardSyncStatus {
+    const counts = this.getLocalCounts();
+    return {
+      backendActive: this.backendActive,
+      backendConfigured: this.config.backend as BoardBackendKind,
+      xorProject: this.backendActive === "xor" ? this.config.xorProject : undefined,
+      xorDb: this.backendActive === "xor" ? this.config.xorDb : undefined,
+      localCursor: this.getLatestCursor(),
+      xorLastCursor: this.xorLastCursor,
+      outboxPending: this.getPendingOutboxCount(),
+      localThreadCount: counts.threads,
+      localMessageCount: counts.messages,
+      reconcileDiffCount: this.reconcileDiffCount ?? null,
+      reconcileRepaired: this.reconcileRepaired,
+      reconcileAt: this.reconcileAt ?? null,
+      reconcileError: this.reconcileError ?? null,
+      xorSyncedAt: this.xorSyncedAt ?? null,
+      xorError: this.xorError ?? null,
+      writerLocked: this.hasWriterLock(),
+      writerPid: this.writerLockHolderPid,
+    };
+  }
+
   getSnapshot(): BoardSnapshot {
     this.expireStaleLeases();
     const recentEvRows = this.db
@@ -2813,6 +3581,7 @@ export class BoardEngine {
       createdAt: Number(r["created_at"]),
     }));
 
+    const counts = this.getLocalCounts();
     return {
       enabled: this.config.enabled,
       backendActive: this.backendActive,
@@ -2822,6 +3591,16 @@ export class BoardEngine {
       xorSyncedAt: this.xorSyncedAt,
       xorError: this.xorError,
       cursor: this.getLatestCursor(),
+      xorLastCursor: this.xorLastCursor,
+      outboxPending: this.getPendingOutboxCount(),
+      reconcileDiffCount: this.reconcileDiffCount,
+      reconcileRepaired: this.reconcileRepaired,
+      reconcileAt: this.reconcileAt,
+      reconcileError: this.reconcileError,
+      localThreadCount: counts.threads,
+      localMessageCount: counts.messages,
+      writerLocked: this.hasWriterLock(),
+      writerPid: this.writerLockHolderPid ?? undefined,
       channels: this.listChannels(),
       threads: this.listThreads({ limit: 80 }),
       recentEvents,

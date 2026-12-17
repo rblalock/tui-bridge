@@ -107,7 +107,11 @@ export class BridgeStore {
   private readonly resolvedStateDir: string;
   private cachedBridgeVersion?: { info: BridgeVersionInfo; fetchedAt: number };
 
-  constructor(config: BridgeConfig, plugins: LoadedPlugin[]) {
+  constructor(
+    config: BridgeConfig,
+    plugins: LoadedPlugin[],
+    opts: { strictBoardWriterLock?: boolean } = {},
+  ) {
     this.config = config;
     this.hostname = config.machineName;
     this.machineId = stableMachineId(this.hostname);
@@ -134,6 +138,7 @@ export class BridgeStore {
     if (config.role !== "spoke" && config.board?.enabled !== false) {
       this.board = new BoardEngine({
         config: config.board,
+        strictWriterLock: opts.strictBoardWriterLock,
         onChange: (ev) => {
           if (ev) {
             this.pushEvent(
@@ -163,6 +168,11 @@ export class BridgeStore {
       });
       this.boardMirror = new BoardProgressMirror(this.board, config.board?.mirror);
     }
+  }
+
+  /** Lightweight machine count for /health without triggering a full Board/SQLite snapshot. */
+  getMachineCount(): number {
+    return 1 + this.remoteNodes.size;
   }
 
   setRemoteActionDispatcher(fn: RemoteActionDispatcher): void {
@@ -725,7 +735,29 @@ export class BridgeStore {
     try {
       switch (actionId) {
         case "channels": {
-          return { ok: true, message: "Board channels", data: { channels: this.board.listChannels() } };
+          return {
+            ok: true,
+            message: "Board channels",
+            data: { channels: this.board.listChannels(), sync: this.board.getSyncStatus() },
+          };
+        }
+        case "status": {
+          const sync = this.board.getSyncStatus();
+          return {
+            ok: true,
+            message: `Board ${sync.backendActive} · xor_cursor=${sync.xorLastCursor} · outbox=${sync.outboxPending} · diff=${sync.reconcileDiffCount ?? "pending"}`,
+            data: sync,
+          };
+        }
+        case "reconcile": {
+          const res = await this.board.reconcileWithXor();
+          return {
+            ok: res.ok,
+            message: res.ok
+              ? `Reconciled XOR: repaired ${res.repairedThreads} threads, ${res.repairedMessages} messages, diff=${res.diffCount}`
+              : `Reconcile failed: ${res.error || "unknown error"}`,
+            data: { ...res, sync: this.board.getSyncStatus() },
+          };
         }
         case "inbox": {
           const channels = Array.isArray(args["channels"])
@@ -1064,7 +1096,7 @@ export class BridgeStore {
   }
 
   private dispatchBoardWatchers(ev: BoardEvent): void {
-    if (!this.board) return;
+    if (!this.board || !this.board.hasWriterLock()) return;
     const matches = this.board.matchWatchers(ev);
     if (matches.length === 0) return;
 

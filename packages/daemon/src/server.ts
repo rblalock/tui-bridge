@@ -162,11 +162,13 @@ export class BridgeDaemon {
     this.config = config;
   }
 
-  async start(options: { enableHttp?: boolean; enableUnix?: boolean } = {}): Promise<void> {
+  async start(options: { enableHttp?: boolean; enableUnix?: boolean; strictBoardWriterLock?: boolean } = {}): Promise<void> {
     const plugins = await loadAllPlugins(this.config, (msg) => {
       process.stderr.write(`[tui-bridge] ${msg}\n`);
     });
-    this.store = new BridgeStore(this.config, plugins);
+    this.store = new BridgeStore(this.config, plugins, {
+      strictBoardWriterLock: options.strictBoardWriterLock,
+    });
     this.mcp = new BridgeMcpServer(this.store);
 
     this.store.setRemoteActionDispatcher((targetHost, pluginId, actionId, args) =>
@@ -358,7 +360,7 @@ export class BridgeDaemon {
           ok: true,
           host: this.store.hostname,
           role: this.config.role,
-          machines: this.store.getBridgeSnapshot().machines.length,
+          machines: this.store.getMachineCount(),
         }),
       );
       return;

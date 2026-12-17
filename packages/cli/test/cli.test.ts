@@ -6,6 +6,7 @@ import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import { loadConfig, parseToml } from "@tui-bridge/sdk";
 import { renderInitConfigToml } from "../src/onboard.ts";
+import { resolveMcpRuntimeMode } from "../src/mcp-mode.ts";
 import {
   buildAgentPluginPrompt,
   installPluginFromSource,
@@ -125,5 +126,75 @@ describe("@tui-bridge/cli onboarding & plugin flywheel", () => {
     assert.match(prompt, /tui-bridge plugin verify/);
     assert.match(prompt, /tui-bridge service restart/);
     assert.match(prompt, /work-source/);
+  });
+
+  it("never spawns an in-process BridgeDaemon from tui-bridge mcp when hub/daemon/lock exists, requiring explicit --local", () => {
+    const hubCfg = { role: "hub" as const, port: 7742, bindHost: "127.0.0.1", mcp: { enabled: true, allowActions: [] } };
+    const standaloneCfg = { role: "standalone" as const, port: 7742, bindHost: "127.0.0.1", mcp: { enabled: true, allowActions: [] } };
+    const unlocked = { locked: false, lockPath: "/tmp/board.db.writer.lock" };
+    const locked = { locked: true, pid: 12345, lockPath: "/tmp/board.db.writer.lock" };
+
+    // 1. Hub role ALWAYS proxies even if /health and socket momentarily timed out
+    const hubUnreachable = resolveMcpRuntimeMode({
+      cfg: hubCfg,
+      explicitLocal: false,
+      remoteHub: "",
+      localBaseUrl: "http://127.0.0.1:7742",
+      localHttpAlive: false,
+      localSocketAlive: false,
+      writerLock: unlocked,
+    });
+    assert.equal(hubUnreachable.mode, "proxy");
+    assert.equal(hubUnreachable.url, "http://127.0.0.1:7742");
+
+    // 2. Active writer lock ALWAYS forces proxy (never a second daemon!)
+    const lockHeldProxy = resolveMcpRuntimeMode({
+      cfg: standaloneCfg,
+      explicitLocal: false,
+      remoteHub: "",
+      localBaseUrl: "http://127.0.0.1:7742",
+      localHttpAlive: false,
+      localSocketAlive: false,
+      writerLock: locked,
+    });
+    assert.equal(lockHeldProxy.mode, "proxy");
+
+    // 3. Explicit --local refused when writer lock is held by another live PID
+    const localWithLock = resolveMcpRuntimeMode({
+      cfg: standaloneCfg,
+      explicitLocal: true,
+      remoteHub: "",
+      localBaseUrl: "http://127.0.0.1:7742",
+      localHttpAlive: false,
+      localSocketAlive: false,
+      writerLock: locked,
+    });
+    assert.equal(localWithLock.mode, "refuse");
+    assert.match(localWithLock.error, /12345/);
+
+    // 4. Standalone with no running daemon refuses without explicit --local
+    const standaloneStopped = resolveMcpRuntimeMode({
+      cfg: standaloneCfg,
+      explicitLocal: false,
+      remoteHub: "",
+      localBaseUrl: "http://127.0.0.1:7742",
+      localHttpAlive: false,
+      localSocketAlive: false,
+      writerLock: unlocked,
+    });
+    assert.equal(standaloneStopped.mode, "refuse");
+    assert.match(standaloneStopped.error, /--local/);
+
+    // 5. Embedded daemon allowed ONLY with explicit --local and no lock held
+    const explicitLocalOk = resolveMcpRuntimeMode({
+      cfg: standaloneCfg,
+      explicitLocal: true,
+      remoteHub: "",
+      localBaseUrl: "http://127.0.0.1:7742",
+      localHttpAlive: false,
+      localSocketAlive: false,
+      writerLock: unlocked,
+    });
+    assert.equal(explicitLocalOk.mode, "embedded");
   });
 });

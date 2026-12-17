@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, it } from "node:test";
 import { DatabaseSync } from "node:sqlite";
 import type { AgentItem, BridgeConfig } from "@tui-bridge/sdk";
@@ -8,8 +11,10 @@ import {
   BoardProgressMirror,
   BridgeMcpServer,
   BridgeStore,
+  checkBoardWriterLock,
   extractSessionRefs,
   formatMirroredSummary,
+  isLocalTempMessageId,
   isTrivialTurnSummary,
   matchesChannelPatterns,
   matchesLabelFilter,
@@ -2272,6 +2277,357 @@ describe("@tui-bridge/daemon Coordination Board", () => {
       assert.deepEqual(firedEvents[0]!.matchedNames, ["spb-thread"]);
     } finally {
       board.stop();
+    }
+  });
+
+  it("enforces exclusive single-writer lock on file-backed board.db and cleans up stale locks", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "tui-bridge-board-lock-"));
+    const dbPath = join(dir, "board.db");
+    try {
+      // Stale lockfile with a dead PID should be automatically recovered
+      writeFileSync(
+        `${dbPath}.writer.lock`,
+        JSON.stringify({ pid: 999999999, instanceId: "dead:0000", acquiredAt: Date.now() - 60_000 }),
+        "utf8",
+      );
+      assert.equal(checkBoardWriterLock(dbPath).locked, false);
+
+      const primary = new BoardEngine({ config: { enabled: true, backend: "sqlite", dbPath } });
+      await primary.start();
+      assert.equal(primary.hasWriterLock(), true);
+      assert.equal(checkBoardWriterLock(dbPath).locked, true);
+      assert.equal(checkBoardWriterLock(dbPath).pid, process.pid);
+
+      // Non-strict second instance opens without writer lock (cannot drain/mirror/watch)
+      const secondary = new BoardEngine({ config: { enabled: true, backend: "sqlite", dbPath } });
+      assert.equal(secondary.hasWriterLock(), false);
+      secondary.stop();
+
+      // Strict second instance throws immediately
+      assert.throws(
+        () => new BoardEngine({ config: { enabled: true, backend: "sqlite", dbPath }, strictWriterLock: true }),
+        /single-writer lock/i,
+      );
+
+      // Primary stop releases lock cleanly
+      primary.stop();
+      assert.equal(checkBoardWriterLock(dbPath).locked, false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("preserves identical canonical 16-char XOR messages without over-rekeying while still rekeying 10-char temp IDs", async () => {
+    const xor = makeInMemoryXorTransport();
+    const board = new BoardEngine({
+      config: { enabled: true, backend: "xor", dbPath: ":memory:" },
+      xorTransport: xor.transport,
+    });
+    await board.start();
+    try {
+      const now = Date.now();
+      assert.equal(isLocalTempMessageId("msg_a1b2c3d4e5"), true);
+      assert.equal(isLocalTempMessageId("msg_e1e3a24f32734db8"), false);
+
+      // Seed remote XOR with a thread and TWO identical canonical 16-char messages 173ms apart
+      // (reproducing the exact Dec 16 Isengard bug where findLocalDup overwrote copy #1 with copy #2!)
+      xor.remoteDb
+        .prepare(
+          `INSERT INTO board_threads (id, channel, title, kind, status, author, assignee, claimed_by, lease_until_ms, priority, labels_json, depends_on_json, external_ref, result_summary, created_at, updated_at)
+           VALUES ('thr_3776ee2af9cb4d5a', 'tasks', 'Isengard', 'task', 'completed', 'codex-hobbiton', '', '', NULL, 50, '{}', '[]', '', '', ?, ?)`,
+        )
+        .run(now - 5000, now);
+      xor.remoteDb
+        .prepare(
+          `INSERT INTO board_messages (id, thread_id, author, body, data_json, no_sync, created_at)
+           VALUES ('msg_e1e3a24f32734db8', 'thr_3776ee2af9cb4d5a', 'codex-hobbiton', '50c997d is on origin/greater-shire.', '{}', 0, ?)`,
+        )
+        .run(now - 200);
+      xor.remoteDb
+        .prepare(
+          `INSERT INTO board_messages (id, thread_id, author, body, data_json, no_sync, created_at)
+           VALUES ('msg_621f5478c4cd4ff9', 'thr_3776ee2af9cb4d5a', 'codex-hobbiton', '50c997d is on origin/greater-shire.', '{}', 0, ?)`,
+        )
+        .run(now - 27);
+      xor.remoteDb
+        .prepare(
+          `INSERT INTO board_events (type, channel, thread_id, message_id, actor, payload_json, created_at)
+           VALUES ('message.posted', 'tasks', 'thr_3776ee2af9cb4d5a', 'msg_e1e3a24f32734db8', 'codex-hobbiton', '{}', ?)`,
+        )
+        .run(now - 200);
+      xor.remoteDb
+        .prepare(
+          `INSERT INTO board_events (type, channel, thread_id, message_id, actor, payload_json, created_at)
+           VALUES ('message.posted', 'tasks', 'thr_3776ee2af9cb4d5a', 'msg_621f5478c4cd4ff9', 'codex-hobbiton', '{}', ?)`,
+        )
+        .run(now - 27);
+
+      await board.syncFromXor();
+
+      const full = board.getThread("thr_3776ee2af9cb4d5a");
+      assert.ok(full);
+      const ids = full.messages.map((m) => m.id).sort();
+      assert.deepEqual(ids, ["msg_621f5478c4cd4ff9", "msg_e1e3a24f32734db8"]);
+    } finally {
+      board.stop();
+    }
+  });
+
+  it("serializes two-process outbox drains via atomic claim/lease and deduplicates retries by clientMessageId", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "tui-bridge-outbox-race-"));
+    const dbPath = join(dir, "board.db");
+    const xor = makeInMemoryXorTransport();
+    let replyCalls = 0;
+    let failFirstWithCommit = false;
+    let msgSeq = 1;
+
+    const transport: XorSqlTransport = {
+      ...xor.transport,
+      async boardOp(_project, _db, op, params) {
+        if (op === "board_post") {
+          const tid = "thr_race000000000001";
+          const mid = "msg_0000000000000001";
+          const now = Date.now();
+          xor.remoteDb
+            .prepare(
+              `INSERT OR IGNORE INTO board_threads (id, channel, title, kind, status, author, assignee, claimed_by, lease_until_ms, priority, labels_json, depends_on_json, external_ref, result_summary, created_at, updated_at)
+               VALUES (?, ?, ?, 'discussion', 'open', ?, '', '', NULL, 50, '{}', '[]', '', '', ?, ?)`,
+            )
+            .run(tid, String(params["channel"]), String(params["title"]), String(params["actor"]), now, now);
+          xor.remoteDb
+            .prepare(
+              `INSERT OR IGNORE INTO board_messages (id, thread_id, author, body, data_json, no_sync, created_at)
+               VALUES (?, ?, ?, ?, ?, 0, ?)`,
+            )
+            .run(mid, tid, String(params["actor"]), String(params["body"]), JSON.stringify(params["data"] ?? {}), now);
+          return { ok: true, fields: { thread_id: tid, message_id: mid, cursor: 1 }, data: { thread: { id: tid }, message: { id: mid } } };
+        }
+        if (op === "board_reply") {
+          replyCalls++;
+          // Simulate slow network round-trip so concurrent drainers overlap in time
+          await new Promise((r) => setTimeout(r, 80));
+          const mid = `msg_${String(++msgSeq).padStart(16, "0")}`;
+          const now = Date.now();
+          xor.remoteDb
+            .prepare(
+              `INSERT INTO board_messages (id, thread_id, author, body, data_json, no_sync, created_at)
+               VALUES (?, ?, ?, ?, ?, 0, ?)`,
+            )
+            .run(
+              mid,
+              String(params["thread_id"]),
+              String(params["actor"]),
+              String(params["body"]),
+              JSON.stringify(params["data"] ?? {}),
+              now,
+            );
+          if (failFirstWithCommit) {
+            // Simulate response timeout AFTER XOR already committed the row!
+            failFirstWithCommit = false;
+            return { ok: false, error: "fetch failed: timeout" };
+          }
+          return { ok: true, fields: { message_id: mid, cursor: msgSeq }, data: { message: { id: mid } } };
+        }
+        return { ok: true };
+      },
+    };
+
+    const procA = new BoardEngine({
+      config: { enabled: true, backend: "xor", dbPath },
+      xorTransport: transport,
+      acquireWriterLock: false,
+      outboxLeaseMs: 10_000,
+    });
+    const procB = new BoardEngine({
+      config: { enabled: true, backend: "xor", dbPath },
+      xorTransport: transport,
+      acquireWriterLock: false,
+      outboxLeaseMs: 10_000,
+    });
+    await procA.start();
+    await procB.start();
+    try {
+      const created = procA.createThread({ channel: "tasks", title: "Race test", body: "Root", author: "codex" });
+      await procA.flushXor();
+
+      // 1. Enqueue one reply on procA and race procA + procB draining the SAME board.db concurrently
+      procA.reply(created.thread.id, { author: "codex", body: "Single reply under concurrent drain" });
+      await Promise.all([procA.flushXor(), procB.flushXor()]);
+
+      assert.equal(replyCalls, 1, "atomic claim/lease must ensure only one drainer sends the outbox row");
+      assert.equal(procA.getPendingOutboxCount(), 0);
+
+      // 2. Simulate timeout AFTER XOR commits -> retry must detect clientMessageId and NOT post a 2nd copy
+      failFirstWithCommit = true;
+      procA.reply(created.thread.id, { author: "codex", body: "Committed before timeout" });
+      await (procA as unknown as { xorWriteQueue: Promise<void> }).xorWriteQueue; // attempt 1 commits to XOR then returns transient timeout
+      assert.equal(replyCalls, 2);
+      assert.equal(procA.getPendingOutboxCount(), 1);
+
+      // Force retry: findAlreadyCommittedXorWrite finds clientMessageId and rekeys WITHOUT calling boardOp again!
+      await procA.flushXor();
+      assert.equal(replyCalls, 2, "idempotency pre-flight lookup must prevent duplicate XOR post on retry");
+      assert.equal(procA.getPendingOutboxCount(), 0);
+
+      const remoteRows = xor.remoteDb
+        .prepare(`SELECT id FROM board_messages WHERE thread_id = 'thr_race000000000001' AND body = 'Committed before timeout'`)
+        .all();
+      assert.equal(remoteRows.length, 1);
+    } finally {
+      procA.stop();
+      procB.stop();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("persists BoardProgressMirror dedupe state across restarts and blocks non-writer mirroring", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "tui-bridge-mirror-persist-"));
+    const dbPath = join(dir, "board.db");
+    let nowMs = 1_700_000_000_000;
+    try {
+      const board1 = new BoardEngine({ config: { enabled: true, backend: "sqlite", dbPath } });
+      await board1.start();
+      const th = board1.createThread({
+        channel: "general",
+        title: "Hobbiton",
+        body: "Start",
+        author: "codex-hobbiton",
+      }).thread;
+      board1.setSessionLink("sess-hob-1", th.id, "codex-hobbiton");
+
+      const agent: AgentItem = {
+        id: "t3:arch1:sess-hob-1",
+        name: "Hobbiton",
+        kind: "t3",
+        kindLabel: "T3",
+        host: "arch1",
+        workspace: "hobbiton",
+        status: "review",
+        statusLabel: "Review",
+        activity: "Idle",
+        latest: "Done",
+        sinceMs: nowMs - 5000,
+        lastTurnAt: nowMs,
+        lastTurnSummary: "The Orc overhaul is finished and pushed to greater-shire.",
+        jump: { kind: "t3code", sessionId: "sess-hob-1", cwd: "/repos/hobbiton" },
+      };
+
+      const mirror1 = new BoardProgressMirror(board1, { enabled: true, minIntervalSec: 600, maxChars: 600 }, () => nowMs);
+      const first = mirror1.observeAgent(agent, "working", nowMs - 5000);
+      assert.equal(first.posted, true);
+
+      // Non-writer second engine on the same DB must NOT mirror at all
+      const nonWriter = new BoardEngine({ config: { enabled: true, backend: "sqlite", dbPath } });
+      const mirrorNonWriter = new BoardProgressMirror(nonWriter, { enabled: true, minIntervalSec: 600, maxChars: 600 }, () => nowMs + 100);
+      const blocked = mirrorNonWriter.observeAgent(agent, "working", nowMs - 5000);
+      assert.equal(blocked.posted, false);
+      assert.equal(blocked.skippedReason, "not_writer");
+      mirrorNonWriter.stop();
+      nonWriter.stop();
+
+      // Simulate clean daemon restart: new BoardEngine + new BoardProgressMirror reading persisted mirror_state
+      mirror1.stop();
+      board1.stop();
+
+      const board2 = new BoardEngine({ config: { enabled: true, backend: "sqlite", dbPath } });
+      await board2.start();
+      const mirror2 = new BoardProgressMirror(board2, { enabled: true, minIntervalSec: 600, maxChars: 600 }, () => nowMs + 15_000);
+      const afterRestart = mirror2.observeAgent(agent, "working", nowMs - 5000);
+      assert.equal(afterRestart.posted, false);
+      assert.equal(afterRestart.skippedReason, "duplicate");
+
+      const full = board2.getThread(th.id);
+      assert.equal(full?.messages.length, 2, "must contain only root + 1 mirrored message");
+      mirror2.stop();
+      board2.stop();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("additively reconciles missing XOR messages by ID and exposes steward sync status via board_status and bridge_versions", async () => {
+    const xor = makeInMemoryXorTransport();
+    const cfg: BridgeConfig = {
+      machineName: "arch1",
+      role: "hub",
+      port: 0,
+      bindHost: "127.0.0.1",
+      socketPath: "/tmp/tui-bridge-test-reconcile.sock",
+      hubUrl: "",
+      authToken: "",
+      mcp: { enabled: true, allowActions: ["*"] },
+      plugins: { disabled: [], userDirs: [], config: {} },
+      ui: { tabs: [], placement: {}, themes: {} },
+      board: {
+        enabled: true,
+        backend: "xor",
+        dbPath: ":memory:",
+        xorProject: "board",
+        xorDb: "default",
+        syncIntervalMs: 60_000,
+        defaultLeaseSec: 900,
+        humanActor: "rblalock",
+      },
+    };
+
+    const store = new BridgeStore(cfg, []);
+    (store.board as unknown as { xorTransport: XorSqlTransport }).xorTransport = xor.transport;
+    await store.start();
+    const mcp = new BridgeMcpServer(store);
+    try {
+      const now = Date.now();
+      // Seed XOR with an existing thread + 2 messages AND an orphaned message whose thread was deleted
+      xor.remoteDb
+        .prepare(
+          `INSERT INTO board_threads (id, channel, title, kind, status, author, assignee, claimed_by, lease_until_ms, priority, labels_json, depends_on_json, external_ref, result_summary, created_at, updated_at)
+           VALUES ('thr_reconcile00001', 'tasks', 'Drift test', 'task', 'open', 'grok-bot', '', '', NULL, 50, '{}', '[]', '', '', ?, ?)`,
+        )
+        .run(now - 2000, now - 1000);
+      xor.remoteDb
+        .prepare(
+          `INSERT INTO board_messages (id, thread_id, author, body, data_json, no_sync, created_at)
+           VALUES ('msg_reconcile00001', 'thr_reconcile00001', 'grok-bot', 'First message', '{}', 0, ?),
+                  ('msg_reconcile00002', 'thr_reconcile00001', 'grok-bot', 'Missed historical message', '{}', 0, ?),
+                  ('msg_orphan_demo01', 'thr_deleted_demo01', 'grok-bot', 'Deleted demo orphan', '{}', 0, ?)`,
+        )
+        .run(now - 2000, now - 1000, now - 5000);
+
+      // Even with NO board_events (simulating cursor already past historical drift), reconcile heals both messages!
+      const statusRes = await mcp.callTool("board_status", { reconcile: true });
+      assert.equal(statusRes.ok, true);
+      const rec = statusRes.data as {
+        ok: boolean;
+        repairedThreads: number;
+        repairedMessages: number;
+        diffCount: number;
+        sync: {
+          xorLastCursor: number;
+          outboxPending: number;
+          reconcileDiffCount: number;
+          localThreadCount: number;
+          localMessageCount: number;
+          writerLocked: boolean;
+        };
+      };
+      assert.equal(rec.repairedThreads, 1);
+      assert.equal(rec.repairedMessages, 2);
+      assert.equal(rec.diffCount, 0);
+      assert.equal(rec.sync.outboxPending, 0);
+      assert.equal(rec.sync.reconcileDiffCount, 0);
+      assert.equal(rec.sync.localThreadCount, 1);
+      assert.equal(rec.sync.localMessageCount, 2, "deleted-thread orphan must NOT be imported");
+      assert.equal(rec.sync.writerLocked, true);
+
+      // bridge_versions also exposes boardSync for steward check
+      const verRes = await mcp.callTool("bridge_versions", {});
+      assert.equal(verRes.ok, true);
+      const verData = verRes.data as { boardSync: { reconcileDiffCount: number; outboxPending: number; xorLastCursor: number } };
+      assert.equal(verData.boardSync.reconcileDiffCount, 0);
+      assert.equal(verData.boardSync.outboxPending, 0);
+      assert.equal(typeof verData.boardSync.xorLastCursor, "number");
+    } finally {
+      mcp.stop();
+      store.stop();
     }
   });
 });
