@@ -23,6 +23,14 @@ export const BOARD_SLASH_COMMANDS: SlashCommandSpec[] = [
     insertText: "/done ",
   },
   {
+    id: "verify",
+    cmd: "/verify",
+    usage: "/verify [proof summary]",
+    description: "Submit this task for independent verification (requires :::result proof)",
+    kind: "action",
+    insertText: "/verify ",
+  },
+  {
     id: "hold",
     cmd: "/hold",
     usage: "/hold [reason]",
@@ -129,7 +137,7 @@ export const BOARD_SLASH_COMMANDS: SlashCommandSpec[] = [
 ];
 
 export type ParsedSlashCommand =
-  | { kind: "settle"; action: "complete" | "hold" | "reopen" | "release"; summary: string }
+  | { kind: "settle"; action: "complete" | "hold" | "reopen" | "release" | "request_verification"; summary: string }
   | { kind: "claim" }
   | { kind: "assign"; assignee: string }
   | { kind: "schedule"; inSec: number; prompt: string }
@@ -158,6 +166,9 @@ export function parseBoardSlashCommand(raw: string): ParsedSlashCommand | null {
 
   if (cmd === "/done" || cmd === "/complete") {
     return { kind: "settle", action: "complete", summary: rest };
+  }
+  if (cmd === "/verify") {
+    return { kind: "settle", action: "request_verification", summary: rest };
   }
   if (cmd === "/hold") {
     return { kind: "settle", action: "hold", summary: rest };

@@ -545,7 +545,7 @@ export function BoardView({
   };
 
   const settleThread = async (
-    action: "complete" | "hold" | "reopen" | "release" | "cancel",
+    action: "complete" | "hold" | "reopen" | "release" | "cancel" | "request_verification",
     tid = effectiveId,
     summary?: string,
   ) => {
@@ -1264,14 +1264,41 @@ export function BoardView({
                     Release
                   </button>
                 )}
+                {!readOnly && Boolean(detailThread.labels["verify_url"]) && detailThread.status !== "completed" && (
+                  <button
+                    type="button"
+                    className="tb-btn tb-btn-sm"
+                    title={`Run live verification probe against ${detailThread.labels["verify_url"]}`}
+                    onClick={async () => {
+                      onActivity("busy", "Running live probe…");
+                      try {
+                        const res = await runBoardAction("verify_probe", {
+                          threadId: detailThread.id,
+                          actor: humanActor,
+                        });
+                        if (!res.ok) throw new Error(res.message);
+                        onActivity("done", res.message);
+                        await reloadDetail(detailThread.id);
+                      } catch (err) {
+                        onActivity("error", err instanceof Error ? err.message : "Probe failed");
+                      }
+                    }}
+                  >
+                    Run probe
+                  </button>
+                )}
                 {!readOnly && detailThread.status !== "completed" && detailThread.status !== "held" && (
                   <button type="button" className="tb-btn tb-btn-sm" onClick={() => void settleThread("hold")}>
                     Hold
                   </button>
                 )}
                 {!readOnly && detailThread.status !== "completed" && (
-                  <button type="button" className="tb-btn tb-btn-sm" onClick={() => void settleThread("complete")}>
-                    Complete
+                  <button
+                    type="button"
+                    className={`tb-btn tb-btn-sm ${detailThread.status === "verifying" ? "tb-btn-primary" : ""}`}
+                    onClick={() => void settleThread("complete")}
+                  >
+                    {detailThread.status === "verifying" ? "Approve & complete" : "Complete"}
                   </button>
                 )}
                 {!readOnly && (detailThread.status === "completed" || detailThread.status === "held") && (
@@ -1313,6 +1340,9 @@ export function BoardView({
                     <span className="tb-badge tb-badge-accent">
                       {detailThread.labels["project"] || `#${detailThread.channel}`}
                     </span>
+                    {detailThread.status === "verifying" && (
+                      <span className="tb-badge tb-badge-warn">Verifying proof</span>
+                    )}
                     {detailThread.status === "claimed" && detailThread.claimedBy && (
                       <span className="tb-badge mono">
                         claimed by {detailThread.claimedBy}

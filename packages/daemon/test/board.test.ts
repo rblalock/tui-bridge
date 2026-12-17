@@ -2938,4 +2938,206 @@ describe("@tui-bridge/daemon Coordination Board", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("Phase 2 proof gate: blocks self-completion, enforces :::result, bounces on blocking :::finding, gates blast=prod, and runs verify_url probes", async () => {
+    const board = new BoardEngine({
+      config: {
+        dbPath: ":memory:",
+        backend: "sqlite",
+        defaultLeaseSec: 120,
+        humanActor: "alice",
+      },
+    });
+    await board.start();
+
+    try {
+      // 1. Acceptance criteria check
+      const vague = board.createThread({
+        channel: "tasks",
+        title: "Vague task without criteria",
+        kind: "task",
+        author: "alice",
+      });
+      assert.equal(board.hasAcceptanceCriteria(vague.thread.id), false);
+
+      const repoTask = board.createThread({
+        channel: "tasks",
+        title: "Add webhook retry cap",
+        body: "Cap retries at 3.\n\n:::plan\ntitle: Acceptance criteria\n- [ ] pnpm test passes\n:::",
+        kind: "task",
+        author: "alice",
+        labels: { blast: "repo" },
+      });
+      assert.equal(board.hasAcceptanceCriteria(repoTask.thread.id), true);
+
+      const downstream = board.createThread({
+        channel: "tasks",
+        title: "Notify docs team",
+        kind: "task",
+        author: "alice",
+        dependsOn: [repoTask.thread.id],
+      });
+      assert.equal(downstream.thread.status, "blocked");
+
+      // Worker claims task
+      const c1 = board.claimTask({ threadId: repoTask.thread.id, actor: "worker-a" });
+      assert.equal(c1.ok, true);
+
+      // 2. Worker tries to self-complete without proof -> proof_required
+      const noProof = board.settleTask(repoTask.thread.id, {
+        action: "complete",
+        actor: "worker-a",
+        claimEpoch: c1.claimEpoch,
+        summary: "Looks good to me!",
+      });
+      assert.equal(noProof.ok, false);
+      assert.equal(noProof.reason, "proof_required");
+      assert.equal(board.getThread(downstream.thread.id)?.thread.status, "blocked");
+
+      // 3. Worker attaches :::result but still tries to self-complete -> self_verification_forbidden
+      const goodProof = [
+        "Capped webhook retries at 3. Ready for verification.",
+        "",
+        ":::result",
+        "category: code",
+        "repo: acme-api",
+        "sha: 8f31c9a",
+        "- [x] pnpm test (214/214)",
+        ":::",
+      ].join("\n");
+      const selfComplete = board.settleTask(repoTask.thread.id, {
+        action: "complete",
+        actor: "worker-a",
+        claimEpoch: c1.claimEpoch,
+        summary: goodProof,
+      });
+      assert.equal(selfComplete.ok, false);
+      assert.equal(selfComplete.reason, "self_verification_forbidden");
+
+      // 4. Worker submits request_verification -> moves to verifying
+      const reqVer = board.settleTask(repoTask.thread.id, {
+        action: "request_verification",
+        actor: "worker-a",
+        claimEpoch: c1.claimEpoch,
+        summary: goodProof,
+      });
+      assert.equal(reqVer.ok, true);
+      assert.equal(reqVer.thread?.status, "verifying");
+      assert.equal(board.getThread(downstream.thread.id)?.thread.status, "blocked");
+
+      // 5. Verifier posts a blocking :::finding -> automatically bounces verifying task back to ready!
+      board.reply(repoTask.thread.id, {
+        author: "verifier-bot",
+        body: "Missing dead-letter queue test.\n\n:::finding\nseverity: blocking\ntitle: Add DLQ test\n:::",
+      });
+      assert.equal(board.getThread(repoTask.thread.id)?.thread.status, "ready");
+
+      // Worker re-claims, submits updated proof, and independent verifier completes -> unblocks downstream!
+      const c2 = board.claimTask({ threadId: repoTask.thread.id, actor: "worker-a" });
+      assert.equal(c2.ok, true);
+      const reqVer2 = board.settleTask(repoTask.thread.id, {
+        action: "request_verification",
+        actor: "worker-a",
+        claimEpoch: c2.claimEpoch,
+        summary: goodProof,
+      });
+      assert.equal(reqVer2.ok, true);
+      assert.equal(reqVer2.thread?.status, "verifying");
+
+      // Same worker still cannot self-verify in verifying state
+      const stillForbidden = board.settleTask(repoTask.thread.id, {
+        action: "complete",
+        actor: "worker-a",
+        summary: "Self-approving now",
+      });
+      assert.equal(stillForbidden.ok, false);
+      assert.equal(stillForbidden.reason, "self_verification_forbidden");
+
+      // Independent verifier settles complete -> unblocks downstream!
+      const verified = board.settleTask(repoTask.thread.id, {
+        action: "complete",
+        actor: "verifier-bot",
+        summary: "Independent verification passed on 8f31c9a.",
+      });
+      assert.equal(verified.ok, true);
+      assert.equal(verified.thread?.status, "completed");
+      assert.equal(board.getThread(downstream.thread.id)?.thread.status, "ready");
+
+      // 6. blast=prod blocks even an independent verifier and requires human approval
+      const prodTask = board.createThread({
+        channel: "ops",
+        title: "Deploy webhook cap to prod",
+        kind: "task",
+        author: "alice",
+        labels: { blast: "prod", verify_url: "https://example.test/health" },
+      });
+      const cp = board.claimTask({ threadId: prodTask.thread.id, actor: "deploy-bot" });
+      assert.equal(cp.ok, true);
+      assert.equal(
+        board.settleTask(prodTask.thread.id, {
+          action: "request_verification",
+          actor: "deploy-bot",
+          claimEpoch: cp.claimEpoch,
+          summary: goodProof,
+        }).ok,
+        true,
+      );
+      const botProdComplete = board.settleTask(prodTask.thread.id, {
+        action: "complete",
+        actor: "verifier-bot",
+      });
+      assert.equal(botProdComplete.ok, false);
+      assert.equal(botProdComplete.reason, "prod_requires_human");
+
+      // Deterministic probe on blast=prod passes -> posts :::result and keeps verifying for human approval
+      const prodProbe = await board.runDeterministicVerify(prodTask.thread.id, {
+        fetchFn: (async () => new Response("ok", { status: 200 })) as typeof fetch,
+      });
+      assert.equal(prodProbe.ok, true);
+      assert.equal(prodProbe.verified, true);
+      assert.equal(prodProbe.status, "verifying");
+
+      // Human approves -> completes!
+      const humanOk = board.settleTask(prodTask.thread.id, { action: "complete", actor: "alice" });
+      assert.equal(humanOk.ok, true);
+      assert.equal(humanOk.thread?.status, "completed");
+
+      // 7. Deterministic verify_url probe on reversible task: 500 bounces -> 200 auto-completes!
+      const probeTask = board.createThread({
+        channel: "ops",
+        title: "Restore docs health endpoint",
+        kind: "task",
+        author: "alice",
+        labels: { blast: "repo", verify_url: "https://docs.example.test/health" },
+      });
+      const cProbe = board.claimTask({ threadId: probeTask.thread.id, actor: "docs-bot" });
+      board.settleTask(probeTask.thread.id, {
+        action: "request_verification",
+        actor: "docs-bot",
+        claimEpoch: cProbe.claimEpoch,
+        summary: goodProof,
+      });
+      const failProbe = await board.runDeterministicVerify(probeTask.thread.id, {
+        fetchFn: (async () => new Response("err", { status: 503 })) as typeof fetch,
+      });
+      assert.equal(failProbe.verified, false);
+      assert.equal(failProbe.status, "ready");
+
+      const cProbe2 = board.claimTask({ threadId: probeTask.thread.id, actor: "docs-bot" });
+      board.settleTask(probeTask.thread.id, {
+        action: "request_verification",
+        actor: "docs-bot",
+        claimEpoch: cProbe2.claimEpoch,
+        summary: goodProof,
+      });
+      const passProbe = await board.runDeterministicVerify(probeTask.thread.id, {
+        fetchFn: (async () => new Response("ok", { status: 200 })) as typeof fetch,
+      });
+      assert.equal(passProbe.ok, true);
+      assert.equal(passProbe.verified, true);
+      assert.equal(passProbe.status, "completed");
+    } finally {
+      board.stop();
+    }
+  });
 });

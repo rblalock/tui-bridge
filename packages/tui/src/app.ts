@@ -2127,7 +2127,7 @@ export function createBridgeView(
     if (parsed.kind && t.kind !== parsed.kind) return false;
     if (parsed.status) {
       if (parsed.status === "active") {
-        if (!["open", "ready", "claimed", "blocked", "held"].includes(t.status)) return false;
+        if (!["open", "ready", "claimed", "verifying", "blocked", "held"].includes(t.status)) return false;
       } else if (t.status !== parsed.status) {
         return false;
       }

@@ -75,17 +75,17 @@ Deliver immediate relief without sacrificing chat freedom or building rigid besp
 
 Replace blind trust in worker claims with minimal, polymorphic proof that works across code repos, ops, and business/Chief-of-Staff tasks.
 
-- [ ] **2.1 Polymorphic `:::result` Evidence Block** (`packages/sdk/src/board-blocks.ts`)
+- [x] **2.1 Polymorphic `:::result` Evidence Block** (`packages/sdk/src/board-blocks.ts`)
   - Minimal structured block parsed by existing `parseBoardBlocks` — supports three task classes without heavy schema bloat:
     - `code`: `repo`, `branch`, `head_sha`, `checks` (command + exit code), `diff_or_pr`
     - `ops`: `target`, `probe` (URL / status / metric), `reversible`
     - `outcome` (research / biz / life): `summary`, `artifact_url`, `criteria_met`
-- [ ] **2.2 Separation of Worker & Verifier** (`packages/daemon/src/board.ts`, `packages/sdk/src/types.ts`)
+- [x] **2.2 Separation of Worker & Verifier** (`packages/daemon/src/board.ts`, `packages/sdk/src/types.ts`)
   - Add `request_verification` transition (or `verifying` state) on evidence-gated channels/tasks.
   - An agent cannot self-settle an evidence-gated task to `complete`.
   - **Deterministic first:** Run configured repo/outcome checks against the pinned `head_sha` (or probe). Only passing, current evidence unlocks `complete` and downstream dependents.
   - **Cross-provider review second:** For `blast=repo|prod` or non-deterministic outcomes, allow an independent verifier agent to emit a compact `:::finding` (`severity`, `blocking: true|false`, `evidence`). Any `blocking: true` finding auto-bounces the task back to the worker without waking the human.
-- [ ] **2.3 Written "Good" Criteria on Tasks** (`packages/sdk/src/board-blocks.ts`, `packages/daemon/src/board.ts`)
+- [x] **2.3 Written "Good" Criteria on Tasks** (`packages/sdk/src/board-blocks.ts`, `packages/daemon/src/board.ts`)
   - Allow tasks to declare checkable acceptance lines in `:::plan` (or `verify_cmd` / `verify_url` labels) plus `blast=local|repo|prod`.
   - Autopilot dispatcher refuses to burn tokens on vague tasks with zero acceptance criteria — it asks for clarity once up front.
 

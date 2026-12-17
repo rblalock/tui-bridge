@@ -102,6 +102,10 @@ export function getThreadNeedsYouReason(thread: BoardThread, humanActor: string)
     }
   }
 
+  if (thread.status === "verifying" && (thread.labels["blast"] || "").toLowerCase() === "prod") {
+    return "Verified proof ready for production approval.";
+  }
+
   if (thread.status === "held") {
     return thread.resultSummary?.trim() || "Held — waiting on your input before resuming.";
   }

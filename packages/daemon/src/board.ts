@@ -3,6 +3,7 @@ import { closeSync, existsSync, mkdirSync, openSync, readFileSync, unlinkSync, w
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import {
+  parseBoardBlocks,
   stateDir,
   type AttentionItem,
   type BoardBackendKind,
@@ -15,6 +16,7 @@ import {
   type BoardInboxItem,
   type BoardInboxResult,
   type BoardMessage,
+  type BoardResultBlock,
   type BoardSchedule,
   type BoardSnapshot,
   type BoardThread,
@@ -499,9 +501,17 @@ export interface ClaimTaskResult {
   thread?: BoardThread;
 }
 
-export type SettleAction = "complete" | "fail" | "release" | "hold" | "cancel" | "reopen";
+export type SettleAction = "complete" | "fail" | "release" | "hold" | "cancel" | "reopen" | "request_verification";
 
-export type SettleRejectReason = "not_found" | "board_halted" | "stale_epoch" | "not_lease_holder" | "lease_expired";
+export type SettleRejectReason =
+  | "not_found"
+  | "board_halted"
+  | "stale_epoch"
+  | "not_lease_holder"
+  | "lease_expired"
+  | "proof_required"
+  | "self_verification_forbidden"
+  | "prod_requires_human";
 
 export interface BoardHaltState {
   halted: boolean;
@@ -2872,6 +2882,29 @@ export class BoardEngine {
     );
     this.onChange?.(ev.event);
 
+    // Phase 2: A blocking :::finding posted on a verifying thread automatically bounces it back to ready
+    if (String(row["status"]) === "verifying" && author.toLowerCase() !== "system") {
+      const parsedBlocks = parseBoardBlocks(body);
+      const blockingFinding = parsedBlocks.blocks.find((b) => b.kind === "finding" && b.blocking);
+      if (blockingFinding && blockingFinding.kind === "finding") {
+        this.db
+          .prepare(
+            `UPDATE board_threads SET status = 'ready', claimed_by = '', claim_epoch = claim_epoch + 1, lease_until_ms = NULL, updated_at = ? WHERE id = ? AND status = 'verifying'`,
+          )
+          .run(now, threadId);
+        const bounceEv = this.appendEvent(
+          "task.verification_bounced",
+          channel,
+          threadId,
+          msgId,
+          author,
+          { finding: blockingFinding.title },
+          now,
+        );
+        this.onChange?.(bounceEv.event);
+      }
+    }
+
     return {
       ok: true,
       message: {
@@ -3133,6 +3166,153 @@ export class BoardEngine {
     }
   }
 
+  private isProofRequiredForRow(row: Record<string, unknown>): boolean {
+    const labels = safeJsonParse<Record<string, string>>(row["labels_json"], {});
+    const blast = (labels["blast"] || "").toLowerCase();
+    if (
+      /^(true|yes|1)$/i.test(labels["require_proof"] || "") ||
+      /^(true|yes|1)$/i.test(labels["verify"] || "") ||
+      Boolean(labels["verify_cmd"]?.trim()) ||
+      Boolean(labels["verify_url"]?.trim()) ||
+      blast === "repo" ||
+      blast === "prod"
+    ) {
+      return true;
+    }
+    const chName = String(row["channel"] ?? "").toLowerCase();
+    return Boolean(this.config.channels?.some((c) => c.name.toLowerCase() === chName && c.requireProof));
+  }
+
+  private findLatestResultBlock(
+    threadId: string,
+    inlineSummary?: string,
+    inlineAuthor?: string,
+  ): { block: BoardResultBlock; author: string } | null {
+    if (inlineSummary) {
+      const parsed = parseBoardBlocks(inlineSummary);
+      const found = [...parsed.blocks].reverse().find((b) => b.kind === "result");
+      if (found && found.kind === "result") {
+        return { block: found, author: inlineAuthor || "" };
+      }
+    }
+    const msgs = this.db
+      .prepare(`SELECT author, body FROM board_messages WHERE thread_id = ? ORDER BY created_at DESC LIMIT 30`)
+      .all(threadId) as Array<{ author?: string; body?: string }>;
+    for (const m of msgs) {
+      const parsed = parseBoardBlocks(String(m.body ?? ""));
+      const found = [...parsed.blocks].reverse().find((b) => b.kind === "result");
+      if (found && found.kind === "result") {
+        return { block: found, author: String(m.author ?? "") };
+      }
+    }
+    return null;
+  }
+
+  private getLastVerificationSubmitter(threadId: string): string {
+    const row = this.db
+      .prepare(
+        `SELECT actor FROM board_events WHERE thread_id = ? AND type = 'task.verification_requested' ORDER BY cursor DESC LIMIT 1`,
+      )
+      .get(threadId) as { actor?: string } | undefined;
+    return String(row?.actor ?? "");
+  }
+
+  /** Checks whether a task declares machine-checkable acceptance criteria (:::plan items or verify_* labels). */
+  hasAcceptanceCriteria(rawThreadId: string): boolean {
+    const threadId = this.resolveThreadId(rawThreadId);
+    const row = this.db.prepare(`SELECT labels_json FROM board_threads WHERE id = ?`).get(threadId) as
+      | { labels_json?: string }
+      | undefined;
+    if (!row) return false;
+    const labels = safeJsonParse<Record<string, string>>(row.labels_json, {});
+    if (labels["verify_cmd"]?.trim() || labels["verify_url"]?.trim() || labels["criteria"]?.trim()) {
+      return true;
+    }
+    const msgs = this.db
+      .prepare(`SELECT body FROM board_messages WHERE thread_id = ? ORDER BY created_at ASC LIMIT 20`)
+      .all(threadId) as Array<{ body?: string }>;
+    for (const m of msgs) {
+      const parsed = parseBoardBlocks(String(m.body ?? ""));
+      if (parsed.blocks.some((b) => b.kind === "plan" && b.items.length > 0)) return true;
+    }
+    return false;
+  }
+
+  /**
+   * Runs a deterministic verification probe (`verify_url` HTTP 2xx check) for a thread.
+   * On pass: posts a `:::result` proof block and settles `complete` (unless `blast=prod`, which stays `verifying` for human approval).
+   * On fail: posts a blocking `:::finding`, automatically bouncing a `verifying` task back to `ready`.
+   */
+  async runDeterministicVerify(
+    rawThreadId: string,
+    opts: { actor?: string; fetchFn?: typeof fetch } = {},
+  ): Promise<{ ok: boolean; verified: boolean; status?: BoardThreadStatus; error?: string }> {
+    const threadId = this.resolveThreadId(rawThreadId);
+    const full = this.getThread(threadId);
+    if (!full) return { ok: false, verified: false, error: `Thread ${rawThreadId} not found` };
+    const verifyUrl = (full.thread.labels["verify_url"] || "").trim();
+    if (!verifyUrl) {
+      return { ok: false, verified: false, error: "Task has no verify_url label configured for deterministic probe" };
+    }
+    const verifierActor = (opts.actor || "verifier").trim();
+    const doFetch = opts.fetchFn ?? fetch;
+    try {
+      const resp = await doFetch(verifyUrl, { method: "GET", signal: AbortSignal.timeout(10_000) });
+      if (resp.ok) {
+        const resultBody = [
+          `Verified ${verifyUrl} returned HTTP ${resp.status}.`,
+          (full.thread.labels["blast"] || "").toLowerCase() === "prod"
+            ? "Holding in verifying for human prod approval."
+            : "No action needed.",
+          "",
+          ":::result",
+          "category: ops",
+          "status: verified",
+          `title: Live probe passed (${resp.status})`,
+          `url: ${verifyUrl}`,
+          `- [x] GET ${verifyUrl} -> HTTP ${resp.status}`,
+          ":::",
+        ].join("\n");
+        if ((full.thread.labels["blast"] || "").toLowerCase() === "prod") {
+          this.reply(threadId, { author: verifierActor, body: resultBody });
+          return { ok: true, verified: true, status: this.getThread(threadId)?.thread.status };
+        }
+        const settled = this.settleTask(threadId, {
+          action: "complete",
+          actor: verifierActor,
+          summary: resultBody,
+        });
+        return { ok: settled.ok, verified: settled.ok, status: settled.thread?.status, error: settled.error };
+      }
+      const findingBody = [
+        `Probe failed for ${verifyUrl} (HTTP ${resp.status}). Returned task to ready for retry.`,
+        "",
+        ":::finding",
+        "severity: blocking",
+        `title: Live probe failed (HTTP ${resp.status})`,
+        `evidence: ${verifyUrl}`,
+        `Expected 2xx response but received HTTP ${resp.status}.`,
+        ":::",
+      ].join("\n");
+      this.reply(threadId, { author: verifierActor, body: findingBody });
+      return { ok: true, verified: false, status: this.getThread(threadId)?.thread.status };
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : String(err);
+      const findingBody = [
+        `Probe failed for ${verifyUrl} (${errMsg}). Returned task to ready for retry.`,
+        "",
+        ":::finding",
+        "severity: blocking",
+        `title: Live probe unreachable`,
+        `evidence: ${verifyUrl}`,
+        errMsg,
+        ":::",
+      ].join("\n");
+      this.reply(threadId, { author: verifierActor, body: findingBody });
+      return { ok: true, verified: false, status: this.getThread(threadId)?.thread.status, error: errMsg };
+    }
+  }
+
   settleTask(
     rawThreadId: string,
     input: { action: SettleAction; actor: string; summary?: string; claimEpoch?: number; force?: boolean },
@@ -3164,6 +3344,9 @@ export class BoardEngine {
     const currentHolder = String(row["claimed_by"] ?? "");
     const currentEpoch = Number(row["claim_epoch"] ?? 0);
     const threadKind = String(row["kind"] ?? "discussion");
+    const labels = safeJsonParse<Record<string, string>>(row["labels_json"], {});
+    const isBlastProd = (labels["blast"] || "").toLowerCase() === "prod";
+    const proofRequired = this.isProofRequiredForRow(row);
 
     if (!bypassFencing) {
       if (input.claimEpoch !== undefined && input.claimEpoch !== currentEpoch) {
@@ -3173,7 +3356,13 @@ export class BoardEngine {
           error: `Stale claim epoch ${input.claimEpoch} (current epoch is ${currentEpoch})`,
         };
       }
-      if (threadKind === "task" && (input.action === "complete" || input.action === "fail" || input.action === "release")) {
+      if (
+        threadKind === "task" &&
+        (input.action === "complete" ||
+          input.action === "fail" ||
+          input.action === "release" ||
+          input.action === "request_verification")
+      ) {
         if (currentStatus === "claimed" && currentHolder && currentHolder.toLowerCase() !== actor.toLowerCase()) {
           return {
             ok: false,
@@ -3189,6 +3378,48 @@ export class BoardEngine {
           };
         }
       }
+
+      if (input.action === "request_verification") {
+        const res = this.findLatestResultBlock(threadId, summary, actor);
+        if (!res || res.block.status === "failed") {
+          return {
+            ok: false,
+            reason: "proof_required",
+            error: "Attach a passing :::result proof block before requesting verification.",
+          };
+        }
+      }
+
+      if (input.action === "complete") {
+        if (isBlastProd) {
+          return {
+            ok: false,
+            reason: "prod_requires_human",
+            error:
+              "Tasks labeled blast=prod require human approval to complete. Submit request_verification or hold for human decision.",
+          };
+        }
+        if (proofRequired) {
+          const res = this.findLatestResultBlock(threadId, summary, actor);
+          if (!res || res.block.status === "failed") {
+            return {
+              ok: false,
+              reason: "proof_required",
+              error: "Proof required: attach a passing :::result block before completing.",
+            };
+          }
+          const workerOwner =
+            currentHolder || this.getLastVerificationSubmitter(threadId) || res.author;
+          if (workerOwner && workerOwner.toLowerCase() === actor.toLowerCase()) {
+            return {
+              ok: false,
+              reason: "self_verification_forbidden",
+              error:
+                "An agent cannot self-verify a proof-gated task. Call action='request_verification' so an independent check or verifier can settle it.",
+            };
+          }
+        }
+      }
     }
 
     const statusMap: Record<SettleAction, BoardThreadStatus> = {
@@ -3198,11 +3429,16 @@ export class BoardEngine {
       hold: "held",
       cancel: "canceled",
       reopen: "ready",
+      request_verification: "verifying",
     };
     const nextStatus = statusMap[input.action];
     const xorStmts: Array<{ sql: string; params: unknown[] }> = [];
 
-    const bumpEpoch = input.action === "release" || input.action === "reopen" || input.action === "hold";
+    const bumpEpoch =
+      input.action === "release" ||
+      input.action === "reopen" ||
+      input.action === "hold" ||
+      input.action === "request_verification";
     const localUpdSql = `UPDATE board_threads
       SET status = ?, claimed_by = '',
           claim_epoch = ${bumpEpoch ? "claim_epoch + 1" : "claim_epoch"},
@@ -3236,7 +3472,9 @@ export class BoardEngine {
               ? "task.held"
               : input.action === "cancel"
                 ? "task.canceled"
-                : "task.reopened";
+                : input.action === "request_verification"
+                  ? "task.verification_requested"
+                  : "task.reopened";
     const ev = this.appendEvent(evType, channel, threadId, msgId, actor, { summary }, now);
     xorStmts.push(ev.sqlStmt);
 
@@ -3244,18 +3482,36 @@ export class BoardEngine {
       this.unblockDependents(threadId, now, xorStmts);
     }
 
-    this.mirrorBoardOpToXor(
-      "board_settle",
-      () => ({
-        thread_id: this.resolveThreadId(threadId),
-        action: input.action,
-        actor,
-        ...(summary ? { summary: summary.slice(0, 2000), body: summary } : {}),
-      }),
-      () => xorStmts,
-      undefined,
-      { localThreadId: threadId, localMsgId: msgId || undefined },
-    );
+    if (input.action === "request_verification") {
+      if (summary) {
+        this.mirrorBoardOpToXor(
+          "board_reply",
+          () => ({
+            thread_id: this.resolveThreadId(threadId),
+            actor,
+            body: summary,
+          }),
+          () => xorStmts,
+          undefined,
+          { localThreadId: threadId, localMsgId: msgId || undefined },
+        );
+      } else {
+        this.mirrorToXor(xorStmts);
+      }
+    } else {
+      this.mirrorBoardOpToXor(
+        "board_settle",
+        () => ({
+          thread_id: this.resolveThreadId(threadId),
+          action: input.action,
+          actor,
+          ...(summary ? { summary: summary.slice(0, 2000), body: summary } : {}),
+        }),
+        () => xorStmts,
+        undefined,
+        { localThreadId: threadId, localMsgId: msgId || undefined },
+      );
+    }
     this.onChange?.(ev.event);
 
     const updated = this.db.prepare(`SELECT * FROM board_threads WHERE id = ?`).get(threadId) as Record<string, unknown>;

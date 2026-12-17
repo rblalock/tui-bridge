@@ -654,12 +654,15 @@ export class BridgeMcpServer {
         {
           name: "board_task_settle",
           description:
-            "Settles a task (`complete` when verified—include a :::result proof block and lead with What changed / Why it matters / 'No action needed', `fail`, `release`, `hold` ONLY for genuine human decisions or future-dated waits, `cancel`, `reopen`). Pass `claimEpoch` from board_task_claim so stale leases are fenced safely.",
+            "Settles a task (`complete` when verified, `request_verification` to submit a :::result proof block on proof-gated or blast=repo/prod tasks so an independent check or human completes it, `fail`, `release`, `hold` ONLY for genuine human decisions or future-dated waits, `cancel`, `reopen`). Pass `claimEpoch` from board_task_claim so stale leases are fenced safely.",
           inputSchema: {
             type: "object",
             properties: {
               threadId: { type: "string" },
-              action: { type: "string", enum: ["complete", "fail", "release", "hold", "cancel", "reopen"] },
+              action: {
+                type: "string",
+                enum: ["complete", "request_verification", "fail", "release", "hold", "cancel", "reopen"],
+              },
               actor: { type: "string" },
               summary: { type: "string", description: "Concise result summary, :::result proof block, PR link, or decision ask" },
               claimEpoch: { type: "number", description: "Optional claim epoch returned by board_task_claim for fencing" },

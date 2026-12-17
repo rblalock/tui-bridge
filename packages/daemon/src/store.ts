@@ -1069,7 +1069,8 @@ export class BridgeStore {
         case "release":
         case "hold":
         case "cancel":
-        case "reopen": {
+        case "reopen":
+        case "request_verification": {
           const res = this.board.settleTask(str("threadId"), {
             action: actionId as SettleAction,
             actor,
@@ -1080,6 +1081,18 @@ export class BridgeStore {
           return res.ok
             ? { ok: true, message: `Task ${res.thread!.id} → ${res.thread!.status}`, data: { thread: res.thread } }
             : { ok: false, message: res.error || "Settle failed", data: { reason: res.reason } };
+        }
+        case "verify_probe": {
+          const res = await this.board.runDeterministicVerify(str("threadId"), { actor });
+          return res.ok
+            ? {
+                ok: true,
+                message: res.verified
+                  ? `Probe verified (${res.status || "done"})`
+                  : `Probe failed — bounced to ${res.status || "ready"}`,
+                data: res,
+              }
+            : { ok: false, message: res.error || "Probe failed", data: res };
         }
         case "halt": {
           const haltState = this.board.halt(actor, str("reason") || str("summary"));

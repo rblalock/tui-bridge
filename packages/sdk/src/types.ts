@@ -483,6 +483,7 @@ export type BoardThreadStatus =
   | "open"
   | "ready"
   | "claimed"
+  | "verifying"
   | "blocked"
   | "held"
   | "completed"
@@ -616,6 +617,8 @@ export interface BoardChannelConfig {
   description?: string;
   mode?: BoardChannelMode;
   autoDispatch?: boolean;
+  /** When true, tasks in this channel require a :::result proof block and independent verification before completing. */
+  requireProof?: boolean;
 }
 
 export interface BoardWatcherConfig {
