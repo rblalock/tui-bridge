@@ -12,6 +12,7 @@ import {
   type BoardReviewNote,
   type BoardRunBlock,
   type BoardSecretBlock,
+  type BoardSteerBlock,
 } from "@tui-bridge/sdk/browser";
 import { buildMediaUrl } from "../lib/api.ts";
 import { diffLines } from "../lib/format.ts";
@@ -644,6 +645,23 @@ function FindingBlockView({ block }: { block: BoardFindingBlock }) {
   );
 }
 
+function SteerBlockView({ block }: { block: BoardSteerBlock }) {
+  return (
+    <div className="tb-card my-2.5 px-3.5 py-2.5">
+      <div className="flex flex-wrap items-center gap-2">
+        <span className="tb-badge tb-badge-accent">Steer</span>
+        {block.checkpoint !== undefined && (
+          <span className="tb-badge mono">checkpoint #{block.checkpoint}</span>
+        )}
+        {block.budgetMin !== undefined && (
+          <span className="tb-badge mono">budget {block.budgetMin}m</span>
+        )}
+      </div>
+      <p className="mt-1.5 text-[12.5px] text-[var(--fg)]">{block.directive}</p>
+    </div>
+  );
+}
+
 export function InteractiveBlockRenderer(
   props: { block: BoardInteractiveBlock } & BlockCallbacks,
 ) {
@@ -654,5 +672,6 @@ export function InteractiveBlockRenderer(
   if (block.kind === "run") return <RunBlockView block={block} {...rest} />;
   if (block.kind === "result") return <ResultBlockView block={block} />;
   if (block.kind === "finding") return <FindingBlockView block={block} />;
+  if (block.kind === "steer") return <SteerBlockView block={block} />;
   return <SecretBlockView block={block} />;
 }

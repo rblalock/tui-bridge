@@ -348,6 +348,7 @@ export function loadConfig(explicitPath?: string): BridgeConfig {
       description: asString(rec["description"]).trim() || undefined,
       mode,
       autoDispatch: rec["auto_dispatch"] === true || rec["autoDispatch"] === true,
+      requireProof: rec["require_proof"] === true || rec["requireProof"] === true ? true : undefined,
     });
   }
 
@@ -358,7 +359,12 @@ export function loadConfig(explicitPath?: string): BridgeConfig {
     const rec = entry as Record<string, unknown>;
     const rawKind = asString(rec["target_kind"] ?? rec["targetKind"]).toLowerCase();
     const targetKind: BoardWatcherConfig["targetKind"] | null =
-      rawKind === "rex" || rawKind === "herdr" || rawKind === "xor_agent" || rawKind === "webhook" || rawKind === "attention"
+      rawKind === "rex" ||
+      rawKind === "herdr" ||
+      rawKind === "xor_agent" ||
+      rawKind === "webhook" ||
+      rawKind === "attention" ||
+      rawKind === "spawn"
         ? rawKind
         : null;
     const target = asString(rec["target"]).trim();
@@ -408,13 +414,40 @@ export function loadConfig(explicitPath?: string): BridgeConfig {
       ignoreActors: ignoreActors.length > 0 ? ignoreActors : undefined,
       targetKind,
       target,
+      spawnHost: asString(rec["spawn_host"] ?? rec["spawnHost"]).trim() || undefined,
+      spawnProject: asString(rec["spawn_project"] ?? rec["spawnProject"]).trim() || undefined,
       authToken: authToken || undefined,
       authHeader: asString(rec["auth_header"] ?? rec["authHeader"]).trim() || undefined,
       signing,
       promptTemplate: asString(rec["prompt_template"] ?? rec["promptTemplate"]).trim() || undefined,
       cooldownSec: Math.max(5, asNumber(rec["cooldown_sec"] ?? rec["cooldownSec"], 30)),
+      maxHops:
+        typeof rec["max_hops"] === "number" || typeof rec["maxHops"] === "number"
+          ? Math.max(2, asNumber(rec["max_hops"] ?? rec["maxHops"], 8))
+          : undefined,
+      hopWindowSec:
+        typeof rec["hop_window_sec"] === "number" || typeof rec["hopWindowSec"] === "number"
+          ? Math.max(60, asNumber(rec["hop_window_sec"] ?? rec["hopWindowSec"], 1800))
+          : undefined,
     });
   }
+
+  const autopilotSection = asRecord(primary["autopilot"] ?? boardSection["autopilot"]);
+  const rawApMode = asString(autopilotSection["mode"], "propose").toLowerCase();
+  const autopilotMode: "propose" | "supervised" | "auto" =
+    rawApMode === "supervised" || rawApMode === "auto" ? rawApMode : "propose";
+  const boardAutopilot = {
+    enabled: autopilotSection["enabled"] === true,
+    mode: autopilotMode,
+    maxReworkRate:
+      typeof autopilotSection["max_rework_rate"] === "number" || typeof autopilotSection["maxReworkRate"] === "number"
+        ? Math.min(1, Math.max(0.05, asNumber(autopilotSection["max_rework_rate"] ?? autopilotSection["maxReworkRate"], 0.3)))
+        : 0.3,
+    defaultBudgetMin: Math.max(
+      1,
+      asNumber(autopilotSection["default_budget_min"] ?? autopilotSection["defaultBudgetMin"], 30),
+    ),
+  };
 
   const mirrorSection = asRecord(boardSection["mirror"]);
   const boardMirror: BoardMirrorConfig = {
@@ -525,6 +558,7 @@ export function loadConfig(explicitPath?: string): BridgeConfig {
       channels: boardChannels.length > 0 ? boardChannels : undefined,
       watchers: boardWatchers.length > 0 ? boardWatchers : undefined,
       mirror: boardMirror,
+      autopilot: boardAutopilot,
     },
   };
 }

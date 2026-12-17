@@ -87,6 +87,13 @@ export interface BoardFindingBlock {
   detail?: string;
 }
 
+export interface BoardSteerBlock {
+  kind: "steer";
+  directive: string;
+  checkpoint?: number;
+  budgetMin?: number;
+}
+
 export type BoardInteractiveBlock =
   | BoardPlanBlock
   | BoardChoiceBlock
@@ -94,7 +101,8 @@ export type BoardInteractiveBlock =
   | BoardRunBlock
   | BoardSecretBlock
   | BoardResultBlock
-  | BoardFindingBlock;
+  | BoardFindingBlock
+  | BoardSteerBlock;
 
 export interface ParsedBoardMessage {
   /** Plain prose segments outside structured blocks, trimmed. */
@@ -103,7 +111,7 @@ export interface ParsedBoardMessage {
   blocks: BoardInteractiveBlock[];
 }
 
-const BLOCK_START_RE = /^:::(plan|choice|review|run|secret|result|finding)\s*$/i;
+const BLOCK_START_RE = /^:::(plan|choice|review|run|secret|result|finding|steer)\s*$/i;
 const BLOCK_END_RE = /^:::\s*$/;
 
 function parseKvHeader(lines: string[]): { headers: Record<string, string>; rest: string[] } {
@@ -368,6 +376,20 @@ function parseFindingBlock(lines: string[]): BoardFindingBlock {
   };
 }
 
+function parseSteerBlock(lines: string[]): BoardSteerBlock {
+  const { headers, rest } = parseKvHeader(lines);
+  const bodyDirective = rest.map((l) => l.trim()).filter(Boolean).join(" ");
+  const directive = headers["directive"] || headers["message"] || bodyDirective || "Adjust execution scope";
+  const cpRaw = Number(headers["checkpoint"]);
+  const budgetRaw = Number(headers["budget_min"] ?? headers["budget"]);
+  return {
+    kind: "steer",
+    directive,
+    ...(Number.isFinite(cpRaw) && cpRaw >= 0 ? { checkpoint: Math.floor(cpRaw) } : {}),
+    ...(Number.isFinite(budgetRaw) && budgetRaw > 0 ? { budgetMin: Math.floor(budgetRaw) } : {}),
+  };
+}
+
 /**
  * Parses `:::plan`, `:::choice`, `:::review`, `:::run`, and `:::secret` blocks out of a Board message body.
  * Unclosed blocks fall back cleanly to plain prose.
@@ -423,6 +445,7 @@ export function parseBoardBlocks(body: string): ParsedBoardMessage {
           else if (kind === "secret") blocks.push(parseSecretBlock(innerLines));
           else if (kind === "result") blocks.push(parseResultBlock(innerLines));
           else if (kind === "finding") blocks.push(parseFindingBlock(innerLines));
+          else if (kind === "steer") blocks.push(parseSteerBlock(innerLines));
           i = j;
           continue;
         }

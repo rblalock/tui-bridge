@@ -6,13 +6,16 @@ import {
   parseBoardBlocks,
   stateDir,
   type AttentionItem,
+  type BoardAutopilotScorecard,
   type BoardBackendKind,
   type BoardChannel,
   type BoardChannelMode,
   type BoardConfig,
   type BoardDeliveryReceipt,
   type BoardDeliveryReceiptStatus,
+  type BoardDispatchDecision,
   type BoardEvent,
+  type BoardFileOverlap,
   type BoardInboxItem,
   type BoardInboxResult,
   type BoardMessage,
@@ -587,6 +590,7 @@ export class BoardEngine {
   private readonly pendingMsgReconcile = new Map<string, { threadId: string; author: string; body: string }>();
   private readonly watcherCooldowns = new Map<string, number>();
   private readonly watcherTargetCooldowns = new Map<string, number>();
+  private readonly dispatchDecisions: BoardDispatchDecision[] = [];
   private sweepTimer?: NodeJS.Timeout;
   private xorSyncTimer?: NodeJS.Timeout;
   private reconcileTimer?: NodeJS.Timeout;
@@ -608,6 +612,7 @@ export class BoardEngine {
       humanActor: c.humanActor || process.env["USER"] || "human",
       channels: c.channels,
       watchers: c.watchers,
+      autopilot: c.autopilot ?? { enabled: false, mode: "propose", maxReworkRate: 0.3, defaultBudgetMin: 30 },
     };
     this.onChange = opts.onChange;
     this.onScheduleFired = opts.onScheduleFired;
@@ -820,6 +825,13 @@ export class BoardEngine {
       if (!thCols.has("claim_epoch")) {
         this.db.exec(`ALTER TABLE board_threads ADD COLUMN claim_epoch INTEGER NOT NULL DEFAULT 0`);
       }
+      const schCols = new Set(
+        (this.db.prepare(`PRAGMA table_info(board_schedules)`).all() as Array<{ name?: string }>)
+          .map((c) => String(c.name ?? "")),
+      );
+      if (!schCols.has("interval_sec")) {
+        this.db.exec(`ALTER TABLE board_schedules ADD COLUMN interval_sec INTEGER NOT NULL DEFAULT 0`);
+      }
     } catch {
       // ignore if already migrated
     }
@@ -909,6 +921,109 @@ export class BoardEngine {
     return {
       hopCount: Number(row?.hop_count ?? 0),
       tripped: Boolean(row?.tripped),
+    };
+  }
+
+  recordDispatchDecision(decision: Omit<BoardDispatchDecision, "at">): void {
+    this.dispatchDecisions.unshift({ ...decision, at: this.now() });
+    if (this.dispatchDecisions.length > 12) this.dispatchDecisions.length = 12;
+  }
+
+  getDispatchDecisions(): BoardDispatchDecision[] {
+    return [...this.dispatchDecisions];
+  }
+
+  /**
+   * Active-only file collision detector: inspects currently claimed/verifying threads that declare
+   * touched files in `labels.files` (comma/semicolon separated) and returns ONLY paths touched by >= 2 active runs.
+   */
+  detectActiveOverlaps(): BoardFileOverlap[] {
+    const rows = this.db
+      .prepare(
+        `SELECT id, claimed_by, assignee, labels_json FROM board_threads WHERE status IN ('claimed', 'verifying')`,
+      )
+      .all() as Array<{ id?: string; claimed_by?: string; assignee?: string; labels_json?: string }>;
+    const byFile = new Map<string, { threadIds: Set<string>; actors: Set<string> }>();
+    for (const r of rows) {
+      const id = String(r.id ?? "");
+      const labels = safeJsonParse<Record<string, string>>(r.labels_json, {});
+      const rawFiles = (labels["files"] || "").trim();
+      if (!rawFiles) continue;
+      const actor = String(r.claimed_by || r.assignee || "agent");
+      for (const raw of rawFiles.split(/[,;\n]+/)) {
+        const file = raw.trim().replace(/^\.\//, "");
+        if (!file) continue;
+        const entry = byFile.get(file) ?? { threadIds: new Set<string>(), actors: new Set<string>() };
+        entry.threadIds.add(id);
+        entry.actors.add(actor);
+        byFile.set(file, entry);
+      }
+    }
+    const overlaps: BoardFileOverlap[] = [];
+    for (const [file, entry] of byFile) {
+      if (entry.threadIds.size >= 2) {
+        overlaps.push({
+          file,
+          threadIds: [...entry.threadIds],
+          actors: [...entry.actors],
+        });
+      }
+    }
+    return overlaps;
+  }
+
+  /**
+   * Four-number Autopilot Pilot Scorecard computed directly from board_events & board_threads.
+   * Automatically flags `downgradedToPropose` if rework rate exceeds configured threshold (default 30% with >=5 samples).
+   */
+  getAutopilotScorecard(): BoardAutopilotScorecard {
+    const completedRow = this.db
+      .prepare(`SELECT COUNT(*) AS cnt FROM board_threads WHERE status = 'completed'`)
+      .get() as { cnt?: number } | undefined;
+    const verifiedOutcomes = Number(completedRow?.cnt ?? 0);
+
+    const humanLower = this.config.humanActor.toLowerCase();
+    const humanDecRow = this.db
+      .prepare(
+        `SELECT COUNT(*) AS cnt FROM board_events
+         WHERE lower(actor) = ? AND type IN ('proposal.approved', 'task.completed', 'task.held', 'task.canceled', 'message.posted')`,
+      )
+      .get(humanLower) as { cnt?: number } | undefined;
+    const humanDecisions = Number(humanDecRow?.cnt ?? 0);
+
+    const bounceRow = this.db
+      .prepare(
+        `SELECT COUNT(*) AS cnt FROM board_events WHERE type IN ('task.verification_bounced', 'task.failed', 'watcher.loop_broken')`,
+      )
+      .get() as { cnt?: number } | undefined;
+    const reworkEvents = Number(bounceRow?.cnt ?? 0);
+
+    const recoveredRow = this.db
+      .prepare(
+        `SELECT COUNT(DISTINCT e.thread_id) AS cnt FROM board_events e
+         JOIN board_threads t ON t.id = e.thread_id
+         WHERE t.status = 'completed' AND e.type IN ('task.expired', 'task.verification_bounced')`,
+      )
+      .get() as { cnt?: number } | undefined;
+    const autoRecovered = Number(recoveredRow?.cnt ?? 0);
+
+    const denom = verifiedOutcomes + reworkEvents;
+    const reworkRate = denom > 0 ? Number((reworkEvents / denom).toFixed(3)) : 0;
+    const maxReworkRate = this.config.autopilot?.maxReworkRate ?? 0.3;
+    const downgradedToPropose = denom >= 5 && reworkRate > maxReworkRate;
+
+    return {
+      verifiedOutcomes,
+      humanDecisions,
+      outcomesPerDecision: humanDecisions > 0 ? Number((verifiedOutcomes / humanDecisions).toFixed(2)) : null,
+      autoRecovered,
+      reworkRate,
+      downgradedToPropose,
+      ...(downgradedToPropose
+        ? {
+            downgradeReason: `Rework rate ${Math.round(reworkRate * 100)}% exceeded ${Math.round(maxReworkRate * 100)}% cap — autopilot downgraded to propose mode`,
+          }
+        : {}),
     };
   }
 
@@ -4021,6 +4136,7 @@ export class BoardEngine {
     wakeTarget?: string;
     inSec?: number;
     runAtMs?: number;
+    intervalSec?: number;
   }): { ok: boolean; error?: string; schedule?: BoardSchedule } {
     const threadId = this.resolveThreadId(input.threadId);
     const row = this.db.prepare(`SELECT channel FROM board_threads WHERE id = ?`).get(threadId) as
@@ -4031,16 +4147,29 @@ export class BoardEngine {
     const now = this.now();
     const id = makeShortId("sch");
     const channel = String(row["channel"]);
-    const runAtMs = input.runAtMs ?? now + Math.max(1, input.inSec ?? 300) * 1000;
+    const intervalSec =
+      typeof input.intervalSec === "number" && Number.isFinite(input.intervalSec) && input.intervalSec > 0
+        ? Math.max(30, Math.floor(input.intervalSec))
+        : 0;
+    const runAtMs = input.runAtMs ?? now + Math.max(1, input.inSec ?? (intervalSec || 300)) * 1000;
     const wakeTarget = (input.wakeTarget ?? "").trim();
 
-    const insSql = `INSERT INTO board_schedules (id, thread_id, channel, actor, prompt, wake_target, run_at_ms, status, created_at)
+    const localInsSql = `INSERT INTO board_schedules (id, thread_id, channel, actor, prompt, wake_target, run_at_ms, interval_sec, status, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)`;
+    const xorInsSql = `INSERT INTO board_schedules (id, thread_id, channel, actor, prompt, wake_target, run_at_ms, status, created_at)
       VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?)`;
     const actor = input.actor.trim() || "agent";
     const prompt = input.prompt.trim();
-    const params = [id, threadId, channel, actor, prompt, wakeTarget, runAtMs, now];
-    this.db.prepare(insSql).run(...(params as (string | number)[]));
-    const ev = this.appendEvent("schedule.created", channel, threadId, "", actor, { scheduleId: id, runAtMs, wakeTarget }, now);
+    this.db.prepare(localInsSql).run(id, threadId, channel, actor, prompt, wakeTarget, runAtMs, intervalSec, now);
+    const ev = this.appendEvent(
+      "schedule.created",
+      channel,
+      threadId,
+      "",
+      actor,
+      { scheduleId: id, runAtMs, wakeTarget, ...(intervalSec > 0 ? { intervalSec } : {}) },
+      now,
+    );
     this.mirrorBoardOpToXor(
       "board_schedule",
       () => ({
@@ -4050,7 +4179,7 @@ export class BoardEngine {
         run_at_ms: runAtMs,
         wake_target: wakeTarget,
       }),
-      () => [{ sql: insSql, params: [id, this.resolveThreadId(threadId), channel, actor, prompt, wakeTarget, runAtMs, now] }, ev.sqlStmt],
+      () => [{ sql: xorInsSql, params: [id, this.resolveThreadId(threadId), channel, actor, prompt, wakeTarget, runAtMs, now] }, ev.sqlStmt],
     );
     this.onChange?.(ev.event);
 
@@ -4064,6 +4193,7 @@ export class BoardEngine {
         prompt,
         wakeTarget,
         runAtMs,
+        ...(intervalSec > 0 ? { intervalSec } : {}),
         status: "pending",
         createdAt: now,
       },
@@ -4080,10 +4210,13 @@ export class BoardEngine {
     const fired: BoardSchedule[] = [];
     const firedEvents: BoardEvent[] = [];
     const xorStmts: Array<{ sql: string; params: unknown[] }> = [];
-    const updSql = `UPDATE board_schedules SET status = 'fired' WHERE id = ? AND status = 'pending'`;
-    const upd = this.db.prepare(updSql);
+    const updFiredSql = `UPDATE board_schedules SET status = 'fired' WHERE id = ? AND status = 'pending'`;
+    const updRearmSql = `UPDATE board_schedules SET run_at_ms = ? WHERE id = ? AND status = 'pending'`;
+    const updFired = this.db.prepare(updFiredSql);
+    const updRearm = this.db.prepare(updRearmSql);
 
     for (const r of due) {
+      const intervalSec = Number(r["interval_sec"] ?? 0);
       const sch: BoardSchedule = {
         id: String(r["id"]),
         threadId: String(r["thread_id"]),
@@ -4092,12 +4225,20 @@ export class BoardEngine {
         prompt: String(r["prompt"]),
         wakeTarget: String(r["wake_target"] ?? ""),
         runAtMs: Number(r["run_at_ms"]),
-        status: "fired",
+        ...(intervalSec > 0 ? { intervalSec } : {}),
+        status: intervalSec > 0 ? "pending" : "fired",
         createdAt: Number(r["created_at"]),
       };
-      const info = upd.run(sch.id);
-      if (Number(info.changes) === 0) continue;
-      xorStmts.push({ sql: updSql, params: [sch.id] });
+      if (intervalSec > 0) {
+        const nextRunAt = now + intervalSec * 1000;
+        const info = updRearm.run(nextRunAt, sch.id);
+        if (Number(info.changes) === 0) continue;
+        sch.runAtMs = nextRunAt;
+      } else {
+        const info = updFired.run(sch.id);
+        if (Number(info.changes) === 0) continue;
+        xorStmts.push({ sql: updFiredSql, params: [sch.id] });
+      }
 
       // Post internal follow-up note onto the thread
       const msgId = makeShortId("msg");
@@ -4594,6 +4735,11 @@ export class BoardEngine {
       haltedAt: halt.haltedAt,
       haltedBy: halt.haltedBy,
       haltReason: halt.reason,
+      autopilotEnabled: Boolean(this.config.autopilot?.enabled),
+      autopilotMode: this.config.autopilot?.mode ?? "propose",
+      scorecard: this.getAutopilotScorecard(),
+      dispatchDecisions: this.getDispatchDecisions(),
+      activeOverlaps: this.detectActiveOverlaps(),
       channels: this.listChannels(),
       threads: this.listThreads({ limit: 80 }),
       recentEvents,

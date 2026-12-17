@@ -658,6 +658,8 @@ export function App() {
             boardHalted={Boolean(snapshot?.board?.halted)}
             boardHaltedBy={snapshot?.board?.haltedBy}
             boardHaltReason={snapshot?.board?.haltReason}
+            scorecard={snapshot?.board?.scorecard}
+            activeOverlaps={snapshot?.board?.activeOverlaps}
             humanActor={humanActor}
             readOnly={Boolean(me?.readOnly)}
             selectedThreadId={selectedThreadId}

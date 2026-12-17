@@ -3,8 +3,10 @@ import {
   parseBoardBlocks,
   parseBoardFilterQuery,
   type AgentItem,
+  type BoardAutopilotScorecard,
   type BoardChannel,
   type BoardDeliveryReceipt,
+  type BoardFileOverlap,
   type BoardMessage,
   type BoardPlanBlock,
   type BoardThread,
@@ -70,6 +72,8 @@ interface Props {
   boardHalted?: boolean;
   boardHaltedBy?: string;
   boardHaltReason?: string;
+  scorecard?: BoardAutopilotScorecard;
+  activeOverlaps?: BoardFileOverlap[];
   humanActor: string;
   readOnly: boolean;
   selectedThreadId: string | null;
@@ -97,6 +101,8 @@ export function BoardView({
   boardHalted = false,
   boardHaltedBy,
   boardHaltReason,
+  scorecard,
+  activeOverlaps = [],
   humanActor,
   readOnly,
   selectedThreadId,
@@ -630,6 +636,22 @@ export function BoardView({
       }
       return;
     }
+    if (cmd.kind === "steer") {
+      onActivity("busy", "Queueing steer directive…");
+      try {
+        const res = await runBoardAction("steer", {
+          threadId: effectiveId,
+          actor: humanActor,
+          directive: cmd.directive,
+        });
+        if (!res.ok) throw new Error(res.message);
+        onActivity("done", res.message);
+        await reloadDetail(effectiveId);
+      } catch (err) {
+        onActivity("error", err instanceof Error ? err.message : "Steer failed");
+      }
+      return;
+    }
     if (cmd.kind === "label") {
       onActivity("busy", "Updating labels…");
       try {
@@ -948,6 +970,32 @@ export function BoardView({
         </div>
       )}
 
+      {activeOverlaps.length > 0 && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--warn-border)] bg-[var(--warn-soft)] px-3.5 py-2 text-[12px]">
+          <div className="flex flex-wrap items-center gap-2 text-[var(--fg)]">
+            <AlertIcon size={14} className="shrink-0 text-[var(--warn)]" />
+            <span className="font-semibold">
+              Active file overlap ({activeOverlaps.length})
+            </span>
+            <span className="mono text-[11.5px] text-[var(--fg-muted)]">
+              {activeOverlaps
+                .slice(0, 2)
+                .map((o) => `${o.file} (${o.actors.join(" vs ")})`)
+                .join(" · ")}
+            </span>
+          </div>
+          {activeOverlaps[0]?.threadIds[0] && (
+            <button
+              type="button"
+              className="tb-btn tb-btn-sm"
+              onClick={() => onSelectThread(activeOverlaps[0]!.threadIds[0]!)}
+            >
+              Inspect collision
+            </button>
+          )}
+        </div>
+      )}
+
     <div className="grid min-h-0 flex-1 grid-cols-1 gap-2 lg:grid-cols-[360px_minmax(0,1fr)]">
       {/* Center Inbox Panel */}
       <section
@@ -1151,6 +1199,24 @@ export function BoardView({
                   >
                     View all →
                   </button>
+                </div>
+              )}
+
+              {scorecard && (scorecard.verifiedOutcomes > 0 || scorecard.downgradedToPropose) && (
+                <div className="border-t border-[var(--border)] px-4 py-2.5 text-[11.5px] text-[var(--fg-subtle)]">
+                  <div className="mono flex flex-wrap items-center justify-between gap-2">
+                    <span>
+                      {scorecard.verifiedOutcomes} verified
+                      {scorecard.outcomesPerDecision !== null
+                        ? ` · ${scorecard.outcomesPerDecision}× / decision`
+                        : ""}
+                      {scorecard.autoRecovered > 0 ? ` · ${scorecard.autoRecovered} auto-recovered` : ""}
+                      {scorecard.reworkRate > 0 ? ` · ${Math.round(scorecard.reworkRate * 100)}% rework` : ""}
+                    </span>
+                    {scorecard.downgradedToPropose && (
+                      <span className="tb-badge tb-badge-warn">propose-only</span>
+                    )}
+                  </div>
                 </div>
               )}
             </>

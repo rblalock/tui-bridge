@@ -659,6 +659,7 @@ export const t3Plugin = definePlugin({
             ordinal: number;
             status: string;
             capturedAt: number;
+            gitRef?: string;
             files: string[];
           }> = [];
           try {
@@ -668,14 +669,17 @@ export const t3Plugin = definePlugin({
                  FROM orchestration_v2_projection_checkpoints
                  WHERE thread_id = ?
                  ORDER BY ordinal_within_scope DESC
-                 LIMIT 14`,
+                 LIMIT 24`,
               )
               .all(tid) as Array<Record<string, unknown>>;
             for (const c of cpRows) {
               let files: string[] = [];
+              let gitRef: string | undefined;
               if (typeof c["payload_json"] === "string" && c["payload_json"]) {
                 try {
                   const cp = JSON.parse(c["payload_json"]) as Record<string, unknown>;
+                  if (typeof cp["gitRef"] === "string" && cp["gitRef"]) gitRef = cp["gitRef"];
+                  else if (typeof cp["commitSha"] === "string" && cp["commitSha"]) gitRef = cp["commitSha"];
                   if (Array.isArray(cp["files"])) {
                     files = cp["files"]
                       .map((f) =>
@@ -686,7 +690,7 @@ export const t3Plugin = definePlugin({
                             : "",
                       )
                       .filter(Boolean)
-                      .slice(0, 8);
+                      .slice(0, 64);
                   }
                 } catch {
                   files = [];
@@ -697,6 +701,7 @@ export const t3Plugin = definePlugin({
                 ordinal: Number(c["ordinal_within_scope"] || 0),
                 status: String(c["status"] || "ready"),
                 capturedAt: parseIsoMs(c["captured_at"]),
+                ...(gitRef ? { gitRef } : {}),
                 files,
               });
             }

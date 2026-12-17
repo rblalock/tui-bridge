@@ -419,5 +419,16 @@ target = "cmd"
       assert.equal(failedRes.blocks[0].status, "failed");
       assert.equal(failedRes.blocks[0].checks[1]?.ok, false);
     }
+
+    // :::steer block parses directive, checkpoint, and budget_min
+    const steerParsed = parseBoardBlocks(
+      ":::steer\ndirective: Narrow scope to webhook retries only\ncheckpoint: 3\nbudget_min: 15\n:::",
+    );
+    assert.equal(steerParsed.blocks[0]?.kind, "steer");
+    if (steerParsed.blocks[0]?.kind === "steer") {
+      assert.equal(steerParsed.blocks[0].directive, "Narrow scope to webhook retries only");
+      assert.equal(steerParsed.blocks[0].checkpoint, 3);
+      assert.equal(steerParsed.blocks[0].budgetMin, 15);
+    }
   });
 });

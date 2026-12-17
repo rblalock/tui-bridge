@@ -3140,4 +3140,189 @@ describe("@tui-bridge/daemon Coordination Board", () => {
       board.stop();
     }
   });
+
+  it("Phase 3 & 4: opt-in spawn dispatcher, active file overlaps, :::steer, perpetual outcome schedules, and 4-number scorecard auto-downgrade", async () => {
+    let fakeNow = 1_750_100_000_000;
+    const spawnedCalls: Array<{ pluginId: string; actionId: string; args: Record<string, unknown> }> = [];
+
+    const mockT3 = {
+      source: "builtin" as const,
+      manifest: {
+        id: "agents-t3",
+        name: "T3",
+        version: "0.1.0",
+        description: "Mock T3",
+        pollIntervalMs: 60_000,
+        kind: "agent-source" as const,
+        scope: "machine" as const,
+        detect: async () => true,
+        collect: async () => ({ agents: [] }),
+        actions: {
+          start: {
+            id: "start",
+            description: "Start T3 session",
+            run: async (_ctx: unknown, args: Record<string, unknown>) => {
+              spawnedCalls.push({ pluginId: "agents-t3", actionId: "start", args });
+              return { ok: true, message: "Started T3", data: { threadId: "t3-spawn-1", host: "dev-box" } };
+            },
+          },
+        },
+      },
+    };
+
+    const cfg: BridgeConfig = {
+      machineName: "dev-box",
+      role: "standalone",
+      port: 0,
+      bindHost: "127.0.0.1",
+      hubUrl: "",
+      socketPath: "",
+      authToken: "",
+      mcp: { enabled: true, allowActions: ["*"] },
+      plugins: { disabled: [], userDirs: [], config: {} },
+      ui: { tabs: [], placement: {}, themes: {} },
+      board: {
+        enabled: true,
+        backend: "sqlite",
+        dbPath: ":memory:",
+        xorProject: "board",
+        xorDb: "default",
+        syncIntervalMs: 60_000,
+        defaultLeaseSec: 900,
+        humanActor: "alice",
+        autopilot: { enabled: true, mode: "supervised", maxReworkRate: 0.3, defaultBudgetMin: 20 },
+        watchers: [
+          {
+            name: "auto-t3-dispatcher",
+            events: ["task.created", "task.ready"],
+            channels: ["tasks"],
+            targetKind: "spawn",
+            target: "t3:acme-api",
+            cooldownSec: 5,
+          },
+        ],
+      },
+    };
+
+    const store = new BridgeStore(cfg, [mockT3]);
+    await store.start();
+    try {
+      // 1. Vague task without acceptance criteria is held cleanly (zero spawns!)
+      const vague = store.board!.createThread({
+        channel: "tasks",
+        title: "Make API faster somehow",
+        kind: "task",
+        author: "alice",
+      });
+      assert.equal(spawnedCalls.length, 0);
+      assert.equal(store.board!.getThread(vague.thread.id)?.thread.status, "held");
+      assert.equal(store.board!.getDispatchDecisions()[0]?.action, "held_no_criteria");
+
+      // 2. blast=prod task with criteria is held for human decision before auto-dispatch
+      const prod = store.board!.createThread({
+        channel: "tasks",
+        title: "Rotate prod DB password",
+        body: ":::plan\ntitle: Steps\n- [ ] Rotate secret\n:::",
+        kind: "task",
+        author: "alice",
+        labels: { blast: "prod" },
+      });
+      assert.equal(spawnedCalls.length, 0);
+      assert.equal(store.board!.getThread(prod.thread.id)?.thread.status, "held");
+      assert.equal(store.board!.getDispatchDecisions()[0]?.action, "held_blast_prod");
+
+      // 3. Reversible task with acceptance criteria auto-claims and spawns T3!
+      const good = store.board!.createThread({
+        channel: "tasks",
+        title: "Fix pagination off-by-one",
+        body: ":::plan\ntitle: Criteria\n- [ ] pnpm test passes\n:::",
+        kind: "task",
+        author: "alice",
+        labels: { blast: "repo", files: "src/pagination.ts, src/api.ts" },
+      });
+      await new Promise((r) => setTimeout(r, 25));
+      assert.equal(spawnedCalls.length, 1);
+      const afterSpawn = store.board!.getThread(good.thread.id)!.thread;
+      assert.equal(afterSpawn.status, "claimed");
+      assert.equal(afterSpawn.claimedBy, "auto-t3-dispatcher");
+      assert.equal(afterSpawn.labels["t3_thread"], "t3-spawn-1");
+
+      // 4. Durable :::steer action posts structured block on thread
+      const steerRes = await store.runAction("board", "steer", {
+        threadId: good.thread.id,
+        actor: "alice",
+        checkpoint: 2,
+        directive: "Keep page size capped at 100",
+      });
+      assert.equal(steerRes.ok, true);
+      const steerMsgs = store.board!.getThread(good.thread.id)!.messages;
+      assert.ok(steerMsgs.some((m) => m.body.includes(":::steer") && m.body.includes("checkpoint: 2")));
+
+      // 5. Active-only file overlap detector fires ONLY when >= 2 active runs touch same file
+      assert.equal(store.board!.detectActiveOverlaps().length, 0);
+      const second = store.board!.createThread({
+        channel: "ops",
+        title: "Refactor API error codes",
+        kind: "task",
+        author: "alice",
+        labels: { files: "src/api.ts, src/errors.ts" },
+      });
+      store.board!.claimTask({ threadId: second.thread.id, actor: "worker-b" });
+      const overlaps = store.board!.detectActiveOverlaps();
+      assert.equal(overlaps.length, 1);
+      assert.equal(overlaps[0]?.file, "src/api.ts");
+      assert.equal(overlaps[0]?.threadIds.length, 2);
+
+      // 6. Perpetual recurring outcome schedule re-arms automatically on fire
+      const recurring = new BoardEngine({
+        config: { dbPath: ":memory:", backend: "sqlite", humanActor: "alice" },
+        nowFn: () => fakeNow,
+      });
+      await recurring.start();
+      try {
+        const outcome = recurring.createThread({
+          channel: "ops",
+          title: "Docs stay 100% live",
+          kind: "task",
+          author: "alice",
+          labels: { verify_url: "https://docs.example.test" },
+        });
+        const sch = recurring.scheduleFollowUp({
+          threadId: outcome.thread.id,
+          actor: "alice",
+          prompt: "Verify docs health",
+          intervalSec: 300,
+        });
+        assert.equal(sch.ok, true);
+        assert.equal(sch.schedule?.intervalSec, 300);
+
+        fakeNow += 305_000;
+        const firstFire = recurring.fireDueSchedules(fakeNow);
+        assert.equal(firstFire.length, 1);
+        assert.equal(firstFire[0]?.status, "pending", "Recurring outcome schedule must re-arm");
+
+        fakeNow += 305_000;
+        const secondFire = recurring.fireDueSchedules(fakeNow);
+        assert.equal(secondFire.length, 1, "Recurring outcome schedule fires again after intervalSec");
+
+        // 7. Four-number scorecard auto-downgrades to propose when rework rate > 30% (>=5 samples)
+        for (let i = 0; i < 3; i++) {
+          const t = recurring.createThread({ channel: "tasks", title: `Pass ${i}`, kind: "task", author: "alice" });
+          recurring.settleTask(t.thread.id, { action: "complete", actor: "worker-1", force: true });
+        }
+        for (let i = 0; i < 3; i++) {
+          const t = recurring.createThread({ channel: "tasks", title: `Fail ${i}`, kind: "task", author: "alice" });
+          recurring.settleTask(t.thread.id, { action: "fail", actor: "worker-1", force: true });
+        }
+        const card = recurring.getAutopilotScorecard();
+        assert.equal(card.verifiedOutcomes, 3);
+        assert.equal(card.reworkRate, 0.5);
+        assert.equal(card.downgradedToPropose, true);
+      } finally {
+        recurring.stop();
+      }
+    } finally {
+      store.stop();
+    }
+  });
 });

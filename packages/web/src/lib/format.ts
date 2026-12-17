@@ -71,6 +71,7 @@ export function cleanPreviewSnippet(raw?: string | null): string {
   if (firstBlock.kind === "run") return firstBlock.title;
   if (firstBlock.kind === "result") return firstBlock.title || firstBlock.summary || `Result (${firstBlock.status})`;
   if (firstBlock.kind === "finding") return `[${firstBlock.severity}] ${firstBlock.title}`;
+  if (firstBlock.kind === "steer") return `Steer: ${firstBlock.directive}`;
   return `Secret required: ${firstBlock.name}`;
 }
 

@@ -119,6 +119,14 @@ export const BOARD_SLASH_COMMANDS: SlashCommandSpec[] = [
     insertText: `:::result\ncategory: code\ntitle: Verified outcome\n- [x] pnpm typecheck (exit 0)\n- [x] pnpm test (exit 0)\n:::\n`,
   },
   {
+    id: "steer",
+    cmd: "/steer",
+    usage: "/steer <directive>",
+    description: "Queue a durable :::steer directive for the active agent",
+    kind: "action",
+    insertText: "/steer ",
+  },
+  {
     id: "halt",
     cmd: "/halt",
     usage: "/halt [reason]",
@@ -142,6 +150,7 @@ export type ParsedSlashCommand =
   | { kind: "assign"; assignee: string }
   | { kind: "schedule"; inSec: number; prompt: string }
   | { kind: "label"; set: Record<string, string> }
+  | { kind: "steer"; directive: string }
   | { kind: "halt"; reason: string }
   | { kind: "resume" };
 
@@ -193,6 +202,9 @@ export function parseBoardSlashCommand(raw: string): ParsedSlashCommand | null {
       return { kind: "schedule", inSec, prompt: parts.slice(1).join(" ") };
     }
     return { kind: "schedule", inSec: 3600, prompt: rest || "Follow up on this thread" };
+  }
+  if (cmd === "/steer" && rest) {
+    return { kind: "steer", directive: rest };
   }
   if (cmd === "/halt") {
     return { kind: "halt", reason: rest };

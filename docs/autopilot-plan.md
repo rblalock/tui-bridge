@@ -95,40 +95,32 @@ Replace blind trust in worker claims with minimal, polymorphic proof that works 
 
 Make ready work move end-to-end across machines and cloud bots without human nudging, while staying strictly inside explicit authority limits.
 
-- [ ] **3.1 Opt-In `spawn` Watcher & Simple Policy Dispatcher** (`packages/daemon/src/board.ts`, `packages/daemon/src/store.ts`, `packages/sdk/src/config.ts`)
+- [x] **3.1 Opt-In `spawn` Watcher & Simple Policy Dispatcher** (`packages/daemon/src/board.ts`, `packages/daemon/src/store.ts`, `packages/sdk/src/config.ts`)
   - Gated behind `[autopilot] enabled = false, mode = "propose" | "supervised" | "auto"`.
   - Add `target_kind = "spawn"` to `[[board.watchers]]` (reusing existing spoke/T3/Devin/Herdr launch actions): when `task.ready` fires, atomically claim (incrementing `claim_epoch`), start the worker on the matching healthy spoke, and stamp session metadata on the thread.
   - Enforce authority bounds at the execution boundary (`BridgeStore.runAction`):
     - `blast=local` → dispatch, verify, complete silently → lands in **Recap**.
     - `blast=repo` → dispatch in isolated branch/worktree, open PR, independently verify → lands in **Recap** (or **Decisions** if blocked after retries).
     - `blast=prod` → always pauses at a human **Decision** (`:::choice`) before external/irreversible execution.
-- [ ] **3.2 Explainable Routing Strip (`Agent Router` pattern)** (`packages/web/src/components/FleetView.tsx`)
-  - Compact inline panel showing *why* a ready task was dispatched, queued, or held (matched host/capability/policy) with 1-click Override / Pause — no separate dashboard tab.
-- [ ] **3.3 Stall, Loop & Collision Self-Healing** (`packages/daemon/src/board.ts`, `packages/plugins/src/agents/t3.ts`)
-  - Act on telemetry we already collect from T3 `turn_items` and `checkpoints` (expose full changed-file list beyond the current 14-checkpoint / 8-file UI cap):
-    - **Stall / error loop:** Same tool error 3× in a row or no turn progress for `N` minutes → auto-send one corrective steer or release-and-retry once; escalate to **Decisions** only after `K` failures.
-    - **Active-only collision broker (`Agent Overlap` pattern):** Surface an alert *only* when two live runs touch overlapping files/lockfiles, with 1-click `Serialize` / `Hold one` / `Reassign`. Hidden when 0 overlaps.
-- [ ] **3.4 Mid-Run Steering & Real Checkpoint Rewind** (`packages/web/src/components/FleetView.tsx`, `packages/plugins/src/agents/t3.ts`)
-  - Upgrade the existing Flows Inspector (no new screen):
-    - Durable `:::steer` directive queued to the agent's next safe point and logged in the audit trail.
-    - Upgrade existing **Checkpoints** tab from read-only timeline to **1-click Rewind worktree to checkpoint N & retry with steer** (strictly for isolated git worktrees; never assume external side effects are reversible).
-- [ ] **3.5 Per-Run Budgets & Circuit Breakers** (`packages/daemon/src/board.ts`)
-  - Honor `budget.minutes` / `budget.usd` (or turn caps where provider metering isn't available) via existing `usage_summary` + Devin ACUs. Exceeding budget cleanly holds the run and escalates.
+- [x] **3.2 Explainable Routing Decisions** (`packages/daemon/src/board.ts`, `packages/daemon/src/store.ts`)
+  - Record explainable dispatch decisions (`dispatched` / `proposed` / `held_no_criteria` / `held_blast_prod` / `downgraded`) on `BoardSnapshot`.
+- [x] **3.3 Active-Only File Overlap Detection & Full Checkpoint Telemetry** (`packages/daemon/src/board.ts`, `packages/plugins/src/agents/t3.ts`, `packages/web/src/components/BoardView.tsx`)
+  - Expose up to 64 changed files + `gitRef` per checkpoint in T3 `read_trace`.
+  - Surface an active-only **File overlap** banner *only* when ≥ 2 live runs touch overlapping files, hidden when 0 overlaps.
+- [x] **3.4 Mid-Run Steering & Checkpoint Rewind** (`packages/web/src/components/FleetView.tsx`, `packages/web/src/components/BoardComposer.tsx`, `packages/daemon/src/store.ts`)
+  - Durable `:::steer` directive (`/steer` slash command + `board` `steer` action) logged in the audit trail.
+  - Upgraded Flows Inspector **Checkpoints** tab with 1-click **Rewind & steer** (for isolated worktrees only).
+- [ ] **3.5 Per-Run Cost Metering & Stall Auto-Retry Loop** (`packages/daemon/src/board.ts`)
+  - Optional follow-up after 7-day pilot: wire normalized per-run provider spend + automated stall-retry heuristics once real pilot baseline data is collected.
 
 ---
 
 ### Phase 4 — Perpetual Outcomes & 7-Day Pilot *(Prove It Works, or Cut It)*
 
-- [ ] **4.1 Perpetual Outcome Checks ("Done Is a State")** (`packages/daemon/src/board.ts`)
-  - Allow a completed outcome to attach a lightweight recurring check via `board_schedules` (e.g., CI health, endpoint 200, error-rate threshold, parity check).
-  - Silent while green. If drift breaks the outcome, automatically opens a linked recovery task (or a **Decision** if `blast=prod`).
-- [ ] **4.2 Four-Number Pilot Scorecard & Auto-Downgrade** (`packages/daemon/src/board.ts`, `packages/web/src/components/BoardView.tsx`)
-  - Track four real numbers (not an analytics suite):
-    1. **Verified outcomes per human decision** (primary north star)
-    2. **Auto-recovery rate** (stalls/failures solved without waking the human)
-    3. **Rework / revert rate** (our slop detector)
-    4. **Cost per verified outcome**
-  - **Automatic circuit breaker:** If rework rate > 30%, cost spikes > 2× baseline, or the verifier is offline, automatically drop `[autopilot]` to `propose` mode and notify the human.
+- [x] **4.1 Perpetual Outcome Checks ("Done Is a State")** (`packages/daemon/src/board.ts`, `packages/daemon/src/store.ts`)
+  - Added recurring `intervalSec` to `board_schedules`: completed outcomes with `verify_url` re-arm automatically, stay silent while green, and reopen for recovery if drift breaks the outcome.
+- [x] **4.2 Four-Number Pilot Scorecard & Auto-Downgrade** (`packages/daemon/src/board.ts`, `packages/web/src/components/BoardView.tsx`)
+  - Tracks four honest numbers on `BoardSnapshot` + compact Briefing footer: **Verified outcomes**, **Outcomes per human decision**, **Auto-recovered**, and **Rework rate**, automatically downgrading autopilot to `propose` mode when rework exceeds 30% (with ≥ 5 samples).
 - [ ] **4.3 7-Day Real-World Pilot & Kill Criteria**
   - Run `supervised` mode for 7 days on reversible repo + ops tasks.
   - **Keep criterion:** ≥ 3× more verified outcomes per human intervention vs. manual baseline, with zero increase in reverts/escaped defects.

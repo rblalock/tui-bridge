@@ -163,6 +163,24 @@ export class BridgeStore {
             "board.schedule.fired",
             `[#${sch.channel}] Follow-up due: ${sch.prompt.slice(0, 80)}`,
           );
+          // Phase 4: Perpetual outcome health check when thread declares verify_url
+          if (sch.intervalSec && sch.intervalSec > 0 && this.board) {
+            const full = this.board.getThread(sch.threadId);
+            if (full?.thread.labels["verify_url"]) {
+              void this.board.runDeterministicVerify(sch.threadId, { actor: "outcome-monitor" }).then((r) => {
+                if (r.ok && !r.verified && full.thread.status === "completed") {
+                  // Drift broke a previously verified outcome — reopen for recovery!
+                  this.board?.settleTask(sch.threadId, {
+                    action: "reopen",
+                    actor: "outcome-monitor",
+                    force: true,
+                    summary: `Perpetual outcome check detected drift on ${full.thread.labels["verify_url"]} — reopened for recovery.`,
+                  });
+                }
+                this.emitChange();
+              });
+            }
+          }
           if (ch?.autoDispatch && sch.wakeTarget) {
             void this.runAction("agents-rex", "send", {
               target: sch.wakeTarget,
@@ -1165,10 +1183,38 @@ export class BridgeStore {
             wakeTarget: str("wakeTarget"),
             inSec: typeof args["inSec"] === "number" ? args["inSec"] : undefined,
             runAtMs: typeof args["runAtMs"] === "number" ? args["runAtMs"] : undefined,
+            intervalSec: typeof args["intervalSec"] === "number" ? args["intervalSec"] : undefined,
           });
           return res.ok
             ? { ok: true, message: `Scheduled follow-up ${res.schedule!.id}`, data: { schedule: res.schedule } }
             : { ok: false, message: res.error || "Schedule failed" };
+        }
+        case "steer": {
+          const tid = str("threadId");
+          const directive = (str("directive") || str("body") || str("message")).trim();
+          if (!directive) return { ok: false, message: "Missing steering directive" };
+          const checkpoint = typeof args["checkpoint"] === "number" ? args["checkpoint"] : undefined;
+          const budgetMin = typeof args["budgetMin"] === "number" ? args["budgetMin"] : undefined;
+          const blockLines = [
+            `Steering update:`,
+            "",
+            ":::steer",
+            `directive: ${directive}`,
+            ...(checkpoint !== undefined ? [`checkpoint: ${checkpoint}`] : []),
+            ...(budgetMin !== undefined ? [`budget_min: ${budgetMin}`] : []),
+            ":::",
+          ];
+          const rep = this.board.reply(tid, {
+            author: actor,
+            body: blockLines.join("\n"),
+            data: { steer: { directive, checkpoint, budgetMin } },
+          });
+          if (!rep.ok) return { ok: false, message: rep.error || "Steer failed" };
+          return {
+            ok: true,
+            message: checkpoint !== undefined ? `Steered from checkpoint #${checkpoint}` : "Steer directive queued",
+            data: { threadId: this.board.resolveThreadId(tid), message: rep.message },
+          };
         }
         case "sync": {
           const res = await this.board.syncFromXor();
@@ -1258,7 +1304,122 @@ export class BridgeStore {
             })
           : null;
 
-      if (watcher.targetKind === "rex") {
+      if (watcher.targetKind === "spawn") {
+        if (!thread || thread.kind !== "task" || thread.status !== "ready") continue;
+        const ap = this.board.config.autopilot ?? { enabled: false, mode: "propose" as const };
+        const scorecard = this.board.getAutopilotScorecard();
+        if (!ap.enabled || ap.mode === "propose") {
+          this.board.recordDispatchDecision({
+            threadId: thread.id,
+            title: thread.title,
+            action: "proposed",
+            reason: `Autopilot in ${ap.enabled ? ap.mode : "disabled"} mode — ready for ${watcher.target}`,
+            target: watcher.target,
+          });
+          this.board.updateDeliveryReceipt(receiptId, "deferred", "Autopilot in propose/disabled mode");
+          continue;
+        }
+        if (scorecard.downgradedToPropose) {
+          this.board.recordDispatchDecision({
+            threadId: thread.id,
+            title: thread.title,
+            action: "downgraded",
+            reason: scorecard.downgradeReason || "Auto-downgraded due to rework rate",
+            target: watcher.target,
+          });
+          this.board.updateDeliveryReceipt(receiptId, "deferred", scorecard.downgradeReason || "Downgraded");
+          continue;
+        }
+        if (!this.board.hasAcceptanceCriteria(thread.id)) {
+          this.board.recordDispatchDecision({
+            threadId: thread.id,
+            title: thread.title,
+            action: "held_no_criteria",
+            reason: "Missing checkable acceptance criteria (add :::plan items or verify_url/verify_cmd)",
+            target: watcher.target,
+          });
+          this.board.settleTask(thread.id, {
+            action: "hold",
+            actor: "system",
+            force: true,
+            summary:
+              "Held before auto-dispatch: add checkable acceptance criteria (:::plan items, verify_cmd, or verify_url) so autopilot can verify the outcome.",
+          });
+          this.board.updateDeliveryReceipt(receiptId, "deferred", "Missing acceptance criteria");
+          continue;
+        }
+        if ((thread.labels["blast"] || "").toLowerCase() === "prod") {
+          this.board.recordDispatchDecision({
+            threadId: thread.id,
+            title: thread.title,
+            action: "held_blast_prod",
+            reason: "blast=prod requires human approval before autonomous execution",
+            target: watcher.target,
+          });
+          this.board.settleTask(thread.id, {
+            action: "hold",
+            actor: "system",
+            force: true,
+            summary: "Held before auto-dispatch: blast=prod requires your approval before execution.",
+          });
+          this.board.updateDeliveryReceipt(receiptId, "deferred", "blast=prod requires human decision");
+          continue;
+        }
+
+        const claimed = this.board.claimTask({ threadId: thread.id, actor: watcher.name });
+        if (!claimed.ok) {
+          this.board.updateDeliveryReceipt(receiptId, "deferred", `Not claimed (${claimed.reason})`);
+          continue;
+        }
+        this.board.recordDispatchDecision({
+          threadId: thread.id,
+          title: thread.title,
+          action: "dispatched",
+          reason: `Claimed (epoch ${claimed.claimEpoch}) & spawned via ${watcher.target}`,
+          target: watcher.target,
+        });
+
+        const spawnTarget = watcher.target.trim();
+        const launchPromise = spawnTarget.toLowerCase().startsWith("t3:")
+          ? this.runAction(
+              "agents-t3",
+              "start",
+              {
+                project: watcher.spawnProject || spawnTarget.slice(3).trim() || thread.labels["repo"] || "",
+                title: thread.title,
+                message: `${text}\n\n(Board thread ${thread.id}, claimEpoch=${claimed.claimEpoch}. Submit :::result proof with board_task_settle.)`,
+              },
+              watcher.spawnHost,
+            )
+          : this.runAction("agents-herdr", "spawn", {
+              command: spawnTarget.replace(/^herdr:/i, "").trim() || "claude",
+              machine: watcher.spawnHost,
+              task: text,
+              keep: true,
+              labels: { "board.thread": thread.id },
+            });
+        void launchPromise
+          .then((r) => {
+            this.board?.updateDeliveryReceipt(receiptId, r.ok ? "delivered" : "failed", r.message);
+            const data = (r.data ?? {}) as { threadId?: string; host?: string };
+            if (r.ok && data.threadId) {
+              this.board?.updateLabels(thread.id, {
+                actor: watcher.name,
+                set: {
+                  t3_thread: data.threadId,
+                  session_id: data.threadId,
+                  session_kind: "t3",
+                  ...(data.host ? { session_host: data.host } : {}),
+                },
+              });
+            }
+            this.emitChange();
+          })
+          .catch((err) => {
+            this.board?.updateDeliveryReceipt(receiptId, "failed", err instanceof Error ? err.message : String(err));
+            this.emitChange();
+          });
+      } else if (watcher.targetKind === "rex") {
         void this.runAction("agents-rex", "send", { target: watcher.target, text })
           .then((r) => {
             this.board?.updateDeliveryReceipt(receiptId, r.ok ? "delivered" : "failed", r.message);

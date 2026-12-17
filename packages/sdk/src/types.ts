@@ -568,8 +568,44 @@ export interface BoardSchedule {
   prompt: string;
   wakeTarget: string;
   runAtMs: number;
+  /** Optional recurring interval in seconds (>0 re-arms automatically for perpetual outcome health checks). */
+  intervalSec?: number;
   status: "pending" | "fired" | "canceled";
   createdAt: number;
+}
+
+export type AutopilotMode = "propose" | "supervised" | "auto";
+
+export interface BoardAutopilotConfig {
+  enabled: boolean;
+  mode: AutopilotMode;
+  maxReworkRate?: number;
+  defaultBudgetMin?: number;
+}
+
+export interface BoardDispatchDecision {
+  at: number;
+  threadId: string;
+  title: string;
+  action: "dispatched" | "proposed" | "held_no_criteria" | "held_blast_prod" | "downgraded";
+  reason: string;
+  target?: string;
+}
+
+export interface BoardAutopilotScorecard {
+  verifiedOutcomes: number;
+  humanDecisions: number;
+  outcomesPerDecision: number | null;
+  autoRecovered: number;
+  reworkRate: number;
+  downgradedToPropose: boolean;
+  downgradeReason?: string;
+}
+
+export interface BoardFileOverlap {
+  file: string;
+  threadIds: string[];
+  actors: string[];
 }
 
 export interface BoardSnapshot {
@@ -606,6 +642,11 @@ export interface BoardSnapshot {
   haltedAt?: number;
   haltedBy?: string;
   haltReason?: string;
+  autopilotMode?: AutopilotMode;
+  autopilotEnabled?: boolean;
+  scorecard?: BoardAutopilotScorecard;
+  dispatchDecisions?: BoardDispatchDecision[];
+  activeOverlaps?: BoardFileOverlap[];
   channels: BoardChannel[];
   threads: BoardThread[];
   recentEvents: BoardEvent[];
@@ -641,8 +682,12 @@ export interface BoardWatcherConfig {
   /** Optional allowlist of event authors (case-insensitive) that trigger this watcher (e.g. human actor). */
   actors?: string[];
   ignoreActors?: string[];
-  targetKind: "rex" | "herdr" | "xor_agent" | "webhook" | "attention";
+  targetKind: "rex" | "herdr" | "xor_agent" | "webhook" | "attention" | "spawn";
   target: string;
+  /** Optional spoke host override for targetKind="spawn" (e.g. "t3:project" or "herdr:claude"). */
+  spawnHost?: string;
+  /** Optional project path/slug for targetKind="spawn". */
+  spawnProject?: string;
   authToken?: string;
   authHeader?: string;
   /** Optional webhook payload signing scheme. Auto-enabled when authToken starts with `whsec_`. */
@@ -707,6 +752,7 @@ export interface BoardConfig {
   channels?: BoardChannelConfig[];
   watchers?: BoardWatcherConfig[];
   mirror?: BoardMirrorConfig;
+  autopilot?: BoardAutopilotConfig;
 }
 
 export type TabLayoutMode = "auto" | "columns" | "grid" | "rows";

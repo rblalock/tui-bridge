@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { AgentItem, BoardThread, MachineInfo } from "@tui-bridge/sdk/browser";
-import { runPluginAction, type T3TraceData } from "../lib/api.ts";
+import { runBoardAction, runPluginAction, type T3TraceData } from "../lib/api.ts";
 import { formatRelativeAge, isThreadNeedsYou, modKeyParts } from "../lib/format.ts";
 import {
   AlertIcon,
@@ -154,6 +154,8 @@ export function FleetView({
   const [inspectorTab, setInspectorTab] = useState<"reply" | "activity" | "checkpoints">("reply");
   const [traceData, setTraceData] = useState<T3TraceData | null>(null);
   const [loadingTrace, setLoadingTrace] = useState(false);
+  const [rewindOrdinal, setRewindOrdinal] = useState<number | null>(null);
+  const [rewindSteerText, setRewindSteerText] = useState("");
   const [prompt, setPrompt] = useState("");
   const [sending, setSending] = useState(false);
 
@@ -641,7 +643,7 @@ export function FleetView({
                     ) : (
                       <div className="divide-y divide-[var(--border)] rounded-xl border border-[var(--border)] bg-[var(--surface-2)]">
                         {traceData.checkpoints.map((cp) => (
-                          <div key={cp.id} className="flex flex-col gap-1 px-3 py-2.5 text-[12px]">
+                          <div key={cp.id} className="flex flex-col gap-1.5 px-3 py-2.5 text-[12px]">
                             <div className="flex items-center justify-between gap-2">
                               <span className="inline-flex items-center gap-2">
                                 <span
@@ -650,13 +652,27 @@ export function FleetView({
                                 <span className="mono font-medium text-[var(--fg)]">#{cp.ordinal}</span>
                                 <span className="text-[11px] text-[var(--fg-muted)]">{cp.status}</span>
                               </span>
-                              <span className="mono text-[10.5px] text-[var(--fg-subtle)]">
-                                {formatRelativeAge(cp.capturedAt)}
-                              </span>
+                              <div className="flex items-center gap-2">
+                                {!readOnly && (
+                                  <button
+                                    type="button"
+                                    className="tb-btn tb-btn-sm"
+                                    onClick={() => {
+                                      setRewindOrdinal(rewindOrdinal === cp.ordinal ? null : cp.ordinal);
+                                      setRewindSteerText("");
+                                    }}
+                                  >
+                                    {rewindOrdinal === cp.ordinal ? "Cancel" : "Rewind & steer"}
+                                  </button>
+                                )}
+                                <span className="mono text-[10.5px] text-[var(--fg-subtle)]">
+                                  {formatRelativeAge(cp.capturedAt)}
+                                </span>
+                              </div>
                             </div>
                             {cp.files.length > 0 && (
                               <div className="mono flex flex-wrap gap-1 pt-0.5 pl-4 text-[10.5px] text-[var(--fg-muted)]">
-                                {cp.files.map((f) => (
+                                {cp.files.slice(0, 8).map((f) => (
                                   <span
                                     key={f}
                                     className="rounded border border-[var(--border)] bg-[var(--surface)] px-1.5 py-0.5"
@@ -664,6 +680,77 @@ export function FleetView({
                                     {f.split("/").pop()}
                                   </span>
                                 ))}
+                                {cp.files.length > 8 && (
+                                  <span className="rounded border border-[var(--border)] bg-[var(--surface)] px-1.5 py-0.5 text-[var(--fg-subtle)]">
+                                    +{cp.files.length - 8} more
+                                  </span>
+                                )}
+                              </div>
+                            )}
+                            {rewindOrdinal === cp.ordinal && (
+                              <div className="mt-1 flex items-center gap-1.5 pl-4">
+                                <input
+                                  type="text"
+                                  className="tb-input h-7 flex-1 text-[12px]"
+                                  placeholder={`Steer from checkpoint #${cp.ordinal} (isolated worktree only)…`}
+                                  value={rewindSteerText}
+                                  onChange={(e) => setRewindSteerText(e.target.value)}
+                                  onKeyDown={(e) => {
+                                    if (e.key === "Enter" && rewindSteerText.trim()) {
+                                      const directive = `Restore isolated worktree to checkpoint #${cp.ordinal} and continue: ${rewindSteerText.trim()}`;
+                                      setRewindOrdinal(null);
+                                      setRewindSteerText("");
+                                      if (linkedThread) {
+                                        void runBoardAction("steer", {
+                                          threadId: linkedThread.id,
+                                          actor: humanActor,
+                                          checkpoint: cp.ordinal,
+                                          directive,
+                                        }).then((r) => onActivity(r.ok ? "done" : "error", r.message));
+                                      } else {
+                                        const sendAction = selected.actions?.find((a) => a.id === "send");
+                                        if (sendAction) {
+                                          void runPluginAction(
+                                            sendAction.pluginId,
+                                            sendAction.id,
+                                            { ...(sendAction.args ?? {}), text: directive },
+                                            selected.host === "cloud" ? undefined : selected.host,
+                                          ).then((r) => onActivity(r.ok ? "done" : "error", r.message));
+                                        }
+                                      }
+                                    }
+                                  }}
+                                />
+                                <button
+                                  type="button"
+                                  className="tb-btn tb-btn-sm tb-btn-primary"
+                                  disabled={!rewindSteerText.trim()}
+                                  onClick={() => {
+                                    const directive = `Restore isolated worktree to checkpoint #${cp.ordinal} and continue: ${rewindSteerText.trim()}`;
+                                    setRewindOrdinal(null);
+                                    setRewindSteerText("");
+                                    if (linkedThread) {
+                                      void runBoardAction("steer", {
+                                        threadId: linkedThread.id,
+                                        actor: humanActor,
+                                        checkpoint: cp.ordinal,
+                                        directive,
+                                      }).then((r) => onActivity(r.ok ? "done" : "error", r.message));
+                                    } else {
+                                      const sendAction = selected.actions?.find((a) => a.id === "send");
+                                      if (sendAction) {
+                                        void runPluginAction(
+                                          sendAction.pluginId,
+                                          sendAction.id,
+                                          { ...(sendAction.args ?? {}), text: directive },
+                                          selected.host === "cloud" ? undefined : selected.host,
+                                        ).then((r) => onActivity(r.ok ? "done" : "error", r.message));
+                                      }
+                                    }
+                                  }}
+                                >
+                                  Send
+                                </button>
                               </div>
                             )}
                           </div>
