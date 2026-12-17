@@ -156,6 +156,9 @@ export function FleetView({
   const [loadingTrace, setLoadingTrace] = useState(false);
   const [rewindOrdinal, setRewindOrdinal] = useState<number | null>(null);
   const [rewindSteerText, setRewindSteerText] = useState("");
+  const [sendingRewind, setSendingRewind] = useState(false);
+  const [expandedCpFiles, setExpandedCpFiles] = useState<Record<string, boolean>>({});
+  const rewindInputRef = useRef<HTMLInputElement>(null);
   const [prompt, setPrompt] = useState("");
   const [sending, setSending] = useState(false);
 
@@ -381,15 +384,17 @@ export function FleetView({
   }, []);
 
   useEffect(() => {
+    setRewindOrdinal(null);
+    setRewindSteerText("");
+    setExpandedCpFiles({});
+    setTraceData(null);
     if (!selected) {
       setPeekText("");
-      setTraceData(null);
       return;
     }
     setPeekText(selected.lastTurnSummary || selected.latest || selected.activity || "");
     if (selected.kind !== "t3") {
       setInspectorTab("reply");
-      setTraceData(null);
     } else if (inspectorTab !== "reply") {
       void fetchTrace(selected);
     }
@@ -642,7 +647,42 @@ export function FleetView({
                       </div>
                     ) : (
                       <div className="divide-y divide-[var(--border)] rounded-xl border border-[var(--border)] bg-[var(--surface-2)]">
-                        {traceData.checkpoints.map((cp) => (
+                        {traceData.checkpoints.map((cp) => {
+                          const showAllFiles = Boolean(expandedCpFiles[cp.id]);
+                          const visibleFiles = showAllFiles ? cp.files : cp.files.slice(0, 8);
+                          const submitRestore = async () => {
+                            const note = rewindSteerText.trim();
+                            if (!note || sendingRewind) return;
+                            const directive = `Restore isolated worktree to checkpoint #${cp.ordinal} and continue: ${note}`;
+                            setSendingRewind(true);
+                            onActivity("busy", `Requesting restore to #${cp.ordinal}…`);
+                            try {
+                              const res = linkedThread
+                                ? await runBoardAction("steer", {
+                                    threadId: linkedThread.id,
+                                    actor: humanActor,
+                                    checkpoint: cp.ordinal,
+                                    directive,
+                                  })
+                                : selected.jump?.sessionId
+                                  ? await runPluginAction(
+                                      "agents-t3",
+                                      "send",
+                                      { sessionId: selected.jump.sessionId, text: directive },
+                                      selected.host === "cloud" ? undefined : selected.host,
+                                    )
+                                  : { ok: false, message: "No T3 sessionId available for direct restore" };
+                              if (!res.ok) throw new Error(res.message);
+                              setRewindOrdinal(null);
+                              setRewindSteerText("");
+                              onActivity("done", res.message);
+                            } catch (err) {
+                              onActivity("error", err instanceof Error ? err.message : "Restore request failed");
+                            } finally {
+                              setSendingRewind(false);
+                            }
+                          };
+                          return (
                           <div key={cp.id} className="flex flex-col gap-1.5 px-3 py-2.5 text-[12px]">
                             <div className="flex items-center justify-between gap-2">
                               <span className="inline-flex items-center gap-2">
@@ -657,12 +697,15 @@ export function FleetView({
                                   <button
                                     type="button"
                                     className="tb-btn tb-btn-sm"
+                                    aria-expanded={rewindOrdinal === cp.ordinal}
                                     onClick={() => {
-                                      setRewindOrdinal(rewindOrdinal === cp.ordinal ? null : cp.ordinal);
-                                      setRewindSteerText("");
+                                      const opening = rewindOrdinal !== cp.ordinal;
+                                      setRewindOrdinal(opening ? cp.ordinal : null);
+                                      if (!opening) setRewindSteerText("");
+                                      else window.requestAnimationFrame(() => rewindInputRef.current?.focus());
                                     }}
                                   >
-                                    {rewindOrdinal === cp.ordinal ? "Cancel" : "Rewind & steer"}
+                                    {rewindOrdinal === cp.ordinal ? "Cancel" : "Request restore"}
                                   </button>
                                 )}
                                 <span className="mono text-[10.5px] text-[var(--fg-subtle)]">
@@ -672,89 +715,60 @@ export function FleetView({
                             </div>
                             {cp.files.length > 0 && (
                               <div className="mono flex flex-wrap gap-1 pt-0.5 pl-4 text-[10.5px] text-[var(--fg-muted)]">
-                                {cp.files.slice(0, 8).map((f) => (
+                                {visibleFiles.map((f) => (
                                   <span
                                     key={f}
+                                    title={f}
                                     className="rounded border border-[var(--border)] bg-[var(--surface)] px-1.5 py-0.5"
                                   >
                                     {f.split("/").pop()}
                                   </span>
                                 ))}
                                 {cp.files.length > 8 && (
-                                  <span className="rounded border border-[var(--border)] bg-[var(--surface)] px-1.5 py-0.5 text-[var(--fg-subtle)]">
-                                    +{cp.files.length - 8} more
-                                  </span>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setExpandedCpFiles((prev) => ({ ...prev, [cp.id]: !prev[cp.id] }))
+                                    }
+                                    className="rounded border border-[var(--border)] bg-[var(--surface)] px-1.5 py-0.5 text-[var(--accent)] hover:underline"
+                                  >
+                                    {showAllFiles ? "Show fewer" : `+${cp.files.length - 8} more`}
+                                  </button>
                                 )}
                               </div>
                             )}
                             {rewindOrdinal === cp.ordinal && (
                               <div className="mt-1 flex items-center gap-1.5 pl-4">
                                 <input
+                                  ref={rewindInputRef}
                                   type="text"
                                   className="tb-input h-7 flex-1 text-[12px]"
-                                  placeholder={`Steer from checkpoint #${cp.ordinal} (isolated worktree only)…`}
+                                  placeholder={`Ask agent to restore checkpoint #${cp.ordinal} (isolated worktree)…`}
                                   value={rewindSteerText}
+                                  disabled={sendingRewind}
                                   onChange={(e) => setRewindSteerText(e.target.value)}
                                   onKeyDown={(e) => {
-                                    if (e.key === "Enter" && rewindSteerText.trim()) {
-                                      const directive = `Restore isolated worktree to checkpoint #${cp.ordinal} and continue: ${rewindSteerText.trim()}`;
+                                    if (e.key === "Escape") {
                                       setRewindOrdinal(null);
                                       setRewindSteerText("");
-                                      if (linkedThread) {
-                                        void runBoardAction("steer", {
-                                          threadId: linkedThread.id,
-                                          actor: humanActor,
-                                          checkpoint: cp.ordinal,
-                                          directive,
-                                        }).then((r) => onActivity(r.ok ? "done" : "error", r.message));
-                                      } else {
-                                        const sendAction = selected.actions?.find((a) => a.id === "send");
-                                        if (sendAction) {
-                                          void runPluginAction(
-                                            sendAction.pluginId,
-                                            sendAction.id,
-                                            { ...(sendAction.args ?? {}), text: directive },
-                                            selected.host === "cloud" ? undefined : selected.host,
-                                          ).then((r) => onActivity(r.ok ? "done" : "error", r.message));
-                                        }
-                                      }
+                                    } else if (e.key === "Enter") {
+                                      void submitRestore();
                                     }
                                   }}
                                 />
                                 <button
                                   type="button"
                                   className="tb-btn tb-btn-sm tb-btn-primary"
-                                  disabled={!rewindSteerText.trim()}
-                                  onClick={() => {
-                                    const directive = `Restore isolated worktree to checkpoint #${cp.ordinal} and continue: ${rewindSteerText.trim()}`;
-                                    setRewindOrdinal(null);
-                                    setRewindSteerText("");
-                                    if (linkedThread) {
-                                      void runBoardAction("steer", {
-                                        threadId: linkedThread.id,
-                                        actor: humanActor,
-                                        checkpoint: cp.ordinal,
-                                        directive,
-                                      }).then((r) => onActivity(r.ok ? "done" : "error", r.message));
-                                    } else {
-                                      const sendAction = selected.actions?.find((a) => a.id === "send");
-                                      if (sendAction) {
-                                        void runPluginAction(
-                                          sendAction.pluginId,
-                                          sendAction.id,
-                                          { ...(sendAction.args ?? {}), text: directive },
-                                          selected.host === "cloud" ? undefined : selected.host,
-                                        ).then((r) => onActivity(r.ok ? "done" : "error", r.message));
-                                      }
-                                    }
-                                  }}
+                                  disabled={!rewindSteerText.trim() || sendingRewind}
+                                  onClick={() => void submitRestore()}
                                 >
-                                  Send
+                                  {sendingRewind ? "Sending…" : "Send"}
                                 </button>
                               </div>
                             )}
                           </div>
-                        ))}
+                          );
+                        })}
                       </div>
                     )}
                   </div>

@@ -56,7 +56,7 @@ export function formatLeaseRemaining(leaseUntilMs?: number | null): string | nul
 export function cleanPreviewSnippet(raw?: string | null): string {
   if (!raw) return "";
   const parsed = parseBoardBlocks(raw);
-  const text = (parsed.prose || parsed.blocks[0]?.kind || "")
+  const text = parsed.prose
     .replace(/```[\s\S]*?```/g, " ")
     .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
     .replace(/[*_`>#]/g, "")
@@ -98,13 +98,22 @@ export function getThreadNeedsYouReason(thread: BoardThread, humanActor: string)
       return `Review requested: ${review.title}`;
     }
     const blockingFinding = parsed.blocks.find((b) => b.kind === "finding" && b.blocking);
-    if (blockingFinding && blockingFinding.kind === "finding") {
+    if (
+      blockingFinding &&
+      blockingFinding.kind === "finding" &&
+      (thread.status === "held" || thread.status === "verifying")
+    ) {
       return `Blocking finding: ${blockingFinding.title}`;
     }
   }
 
   if (thread.status === "verifying" && (thread.labels["blast"] || "").toLowerCase() === "prod") {
-    return "Verified proof ready for production approval.";
+    const hasPassingProof = latest
+      ? parseBoardBlocks(latest.body).blocks.some((b) => b.kind === "result" && b.status !== "failed")
+      : false;
+    return hasPassingProof
+      ? "Proof ready for production approval."
+      : "Awaiting production verification before approval.";
   }
 
   if (thread.status === "held") {

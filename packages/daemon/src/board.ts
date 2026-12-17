@@ -260,12 +260,14 @@ const SCHEMA_STATEMENTS: string[] = [
     prompt TEXT NOT NULL,
     wake_target TEXT NOT NULL DEFAULT '',
     run_at_ms INTEGER NOT NULL,
+    interval_sec INTEGER NOT NULL DEFAULT 0,
     status TEXT NOT NULL DEFAULT 'pending',
     created_at INTEGER NOT NULL
   )`,
   `CREATE INDEX IF NOT EXISTS idx_board_threads_channel_status ON board_threads (channel, status, priority ASC, updated_at DESC)`,
   `CREATE INDEX IF NOT EXISTS idx_board_messages_thread ON board_messages (thread_id, created_at ASC)`,
   `CREATE INDEX IF NOT EXISTS idx_board_events_channel_cursor ON board_events (channel, cursor ASC)`,
+  `CREATE INDEX IF NOT EXISTS idx_board_events_type_created ON board_events (type, created_at DESC)`,
   `CREATE INDEX IF NOT EXISTS idx_board_schedules_due ON board_schedules (status, run_at_ms ASC)`,
 ];
 
@@ -512,9 +514,46 @@ export type SettleRejectReason =
   | "stale_epoch"
   | "not_lease_holder"
   | "lease_expired"
+  | "invalid_status"
   | "proof_required"
   | "self_verification_forbidden"
   | "prod_requires_human";
+
+const PROTECTED_POLICY_LABELS = new Set(["verify_url", "verify_cmd", "blast", "require_proof", "verify"]);
+
+export function isSafeVerifyUrl(rawUrl: string): { ok: boolean; reason?: string } {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return { ok: false, reason: "Invalid verify_url" };
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return { ok: false, reason: `Disallowed verify_url scheme (${parsed.protocol})` };
+  }
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  if (
+    !host ||
+    host === "localhost" ||
+    host === "::1" ||
+    host === "0.0.0.0" ||
+    host.endsWith(".localhost") ||
+    host.endsWith(".local") ||
+    host.endsWith(".internal") ||
+    host.endsWith(".ts.net") ||
+    host.startsWith("127.") ||
+    host.startsWith("10.") ||
+    host.startsWith("192.168.") ||
+    host.startsWith("169.254.") ||
+    /^172\.(1[6-9]|2\d|3[01])\./.test(host) ||
+    host.startsWith("fe80:") ||
+    host.startsWith("fc") ||
+    host.startsWith("fd")
+  ) {
+    return { ok: false, reason: `verify_url host "${host}" is blocked (loopback/private/internal)` };
+  }
+  return { ok: true };
+}
 
 export interface BoardHaltState {
   halted: boolean;
@@ -591,6 +630,7 @@ export class BoardEngine {
   private readonly watcherCooldowns = new Map<string, number>();
   private readonly watcherTargetCooldowns = new Map<string, number>();
   private readonly dispatchDecisions: BoardDispatchDecision[] = [];
+  private scorecardCache: { at: number; value: BoardAutopilotScorecard } | null = null;
   private sweepTimer?: NodeJS.Timeout;
   private xorSyncTimer?: NodeJS.Timeout;
   private reconcileTimer?: NodeJS.Timeout;
@@ -816,24 +856,20 @@ export class BoardEngine {
       updated_at INTEGER NOT NULL,
       PRIMARY KEY (thread_id, watcher_name)
     )`);
-    // Idempotent schema upgrade for claim_epoch on existing board.db files
-    try {
-      const thCols = new Set(
-        (this.db.prepare(`PRAGMA table_info(board_threads)`).all() as Array<{ name?: string }>)
-          .map((c) => String(c.name ?? "")),
-      );
-      if (!thCols.has("claim_epoch")) {
-        this.db.exec(`ALTER TABLE board_threads ADD COLUMN claim_epoch INTEGER NOT NULL DEFAULT 0`);
-      }
-      const schCols = new Set(
-        (this.db.prepare(`PRAGMA table_info(board_schedules)`).all() as Array<{ name?: string }>)
-          .map((c) => String(c.name ?? "")),
-      );
-      if (!schCols.has("interval_sec")) {
-        this.db.exec(`ALTER TABLE board_schedules ADD COLUMN interval_sec INTEGER NOT NULL DEFAULT 0`);
-      }
-    } catch {
-      // ignore if already migrated
+    // Idempotent schema upgrades on existing board.db files (do not swallow real SQL errors)
+    const thCols = new Set(
+      (this.db.prepare(`PRAGMA table_info(board_threads)`).all() as Array<{ name?: string }>)
+        .map((c) => String(c.name ?? "")),
+    );
+    if (!thCols.has("claim_epoch")) {
+      this.db.exec(`ALTER TABLE board_threads ADD COLUMN claim_epoch INTEGER NOT NULL DEFAULT 0`);
+    }
+    const schCols = new Set(
+      (this.db.prepare(`PRAGMA table_info(board_schedules)`).all() as Array<{ name?: string }>)
+        .map((c) => String(c.name ?? "")),
+    );
+    if (!schCols.has("interval_sec")) {
+      this.db.exec(`ALTER TABLE board_schedules ADD COLUMN interval_sec INTEGER NOT NULL DEFAULT 0`);
     }
     try {
       const curRow = this.db.prepare(`SELECT value FROM board_sync_meta WHERE key = 'xor_last_cursor'`).get() as
@@ -896,9 +932,24 @@ export class BoardEngine {
   resume(actor: string): BoardHaltState {
     const now = this.now();
     const cleanActor = actor.trim() || this.config.humanActor;
+    const prevHaltedAt = Number(this.getSyncMeta("board_halted_at") ?? 0);
+    const haltDurationMs =
+      this.isHalted() && Number.isFinite(prevHaltedAt) && prevHaltedAt > 0
+        ? Math.max(0, now - prevHaltedAt)
+        : 0;
+    if (haltDurationMs > 0) {
+      // Extend active leases by the halt duration so in-flight work is not expired by an emergency pause
+      this.db
+        .prepare(
+          `UPDATE board_threads SET lease_until_ms = lease_until_ms + ? WHERE status = 'claimed' AND lease_until_ms IS NOT NULL`,
+        )
+        .run(haltDurationMs);
+    }
     this.setSyncMeta("board_halted", "0");
+    this.setSyncMeta("board_halted_at", "");
+    this.setSyncMeta("board_halted_by", "");
     this.setSyncMeta("board_halt_reason", "");
-    const ev = this.appendEvent("board.resumed", "ops", "", "", cleanActor, {}, now);
+    const ev = this.appendEvent("board.resumed", "ops", "", "", cleanActor, { extendedLeaseMs: haltDurationMs }, now);
     this.onChange?.(ev.event);
     return { halted: false };
   }
@@ -973,38 +1024,44 @@ export class BoardEngine {
   }
 
   /**
-   * Four-number Autopilot Pilot Scorecard computed directly from board_events & board_threads.
+   * Four-number Autopilot Pilot Scorecard over a rolling 7-day window (cached 10s, invalidated on events).
    * Automatically flags `downgradedToPropose` if rework rate exceeds configured threshold (default 30% with >=5 samples).
    */
   getAutopilotScorecard(): BoardAutopilotScorecard {
+    const now = this.now();
+    if (this.scorecardCache && now - this.scorecardCache.at < 10_000) {
+      return this.scorecardCache.value;
+    }
+    const sinceMs = now - 7 * 86_400_000;
     const completedRow = this.db
-      .prepare(`SELECT COUNT(*) AS cnt FROM board_threads WHERE status = 'completed'`)
-      .get() as { cnt?: number } | undefined;
+      .prepare(`SELECT COUNT(*) AS cnt FROM board_threads WHERE status = 'completed' AND updated_at >= ?`)
+      .get(sinceMs) as { cnt?: number } | undefined;
     const verifiedOutcomes = Number(completedRow?.cnt ?? 0);
 
     const humanLower = this.config.humanActor.toLowerCase();
     const humanDecRow = this.db
       .prepare(
         `SELECT COUNT(*) AS cnt FROM board_events
-         WHERE lower(actor) = ? AND type IN ('proposal.approved', 'task.completed', 'task.held', 'task.canceled', 'message.posted')`,
+         WHERE created_at >= ? AND lower(actor) = ? AND type IN ('proposal.approved', 'task.completed', 'task.held', 'task.canceled')`,
       )
-      .get(humanLower) as { cnt?: number } | undefined;
+      .get(sinceMs, humanLower) as { cnt?: number } | undefined;
     const humanDecisions = Number(humanDecRow?.cnt ?? 0);
 
     const bounceRow = this.db
       .prepare(
-        `SELECT COUNT(*) AS cnt FROM board_events WHERE type IN ('task.verification_bounced', 'task.failed', 'watcher.loop_broken')`,
+        `SELECT COUNT(*) AS cnt FROM board_events
+         WHERE type IN ('task.verification_bounced', 'task.failed', 'watcher.loop_broken') AND created_at >= ?`,
       )
-      .get() as { cnt?: number } | undefined;
+      .get(sinceMs) as { cnt?: number } | undefined;
     const reworkEvents = Number(bounceRow?.cnt ?? 0);
 
     const recoveredRow = this.db
       .prepare(
         `SELECT COUNT(DISTINCT e.thread_id) AS cnt FROM board_events e
          JOIN board_threads t ON t.id = e.thread_id
-         WHERE t.status = 'completed' AND e.type IN ('task.expired', 'task.verification_bounced')`,
+         WHERE t.status = 'completed' AND e.created_at >= ? AND e.type IN ('task.expired', 'task.verification_bounced')`,
       )
-      .get() as { cnt?: number } | undefined;
+      .get(sinceMs) as { cnt?: number } | undefined;
     const autoRecovered = Number(recoveredRow?.cnt ?? 0);
 
     const denom = verifiedOutcomes + reworkEvents;
@@ -1012,7 +1069,7 @@ export class BoardEngine {
     const maxReworkRate = this.config.autopilot?.maxReworkRate ?? 0.3;
     const downgradedToPropose = denom >= 5 && reworkRate > maxReworkRate;
 
-    return {
+    const value: BoardAutopilotScorecard = {
       verifiedOutcomes,
       humanDecisions,
       outcomesPerDecision: humanDecisions > 0 ? Number((verifiedOutcomes / humanDecisions).toFixed(2)) : null,
@@ -1021,10 +1078,12 @@ export class BoardEngine {
       downgradedToPropose,
       ...(downgradedToPropose
         ? {
-            downgradeReason: `Rework rate ${Math.round(reworkRate * 100)}% exceeded ${Math.round(maxReworkRate * 100)}% cap — autopilot downgraded to propose mode`,
+            downgradeReason: `7d rework rate ${Math.round(reworkRate * 100)}% exceeded ${Math.round(maxReworkRate * 100)}% cap — autopilot downgraded to propose mode`,
           }
         : {}),
     };
+    this.scorecardCache = { at: now, value };
+    return value;
   }
 
   getSyncMeta(key: string): string | null {
@@ -2160,8 +2219,12 @@ export class BoardEngine {
              (id, channel, title, kind, status, author, assignee, claimed_by, lease_until_ms, priority, labels_json, depends_on_json, external_ref, result_summary, created_at, updated_at)
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
              ON CONFLICT(id) DO UPDATE SET
-               channel=excluded.channel, title=excluded.title, kind=excluded.kind, status=excluded.status,
-               assignee=excluded.assignee, claimed_by=excluded.claimed_by, lease_until_ms=excluded.lease_until_ms,
+               channel=excluded.channel, title=excluded.title, kind=excluded.kind,
+               status=CASE WHEN board_threads.status = 'verifying' AND excluded.status = 'claimed' THEN 'verifying' ELSE excluded.status END,
+               assignee=excluded.assignee,
+               claimed_by=CASE WHEN board_threads.status = 'verifying' AND excluded.status = 'claimed' THEN '' ELSE excluded.claimed_by END,
+               claim_epoch=CASE WHEN board_threads.claimed_by != excluded.claimed_by OR board_threads.status != excluded.status THEN board_threads.claim_epoch + 1 ELSE board_threads.claim_epoch END,
+               lease_until_ms=CASE WHEN board_threads.status = 'verifying' AND excluded.status = 'claimed' THEN NULL ELSE excluded.lease_until_ms END,
                priority=excluded.priority, labels_json=excluded.labels_json, depends_on_json=excluded.depends_on_json,
                external_ref=excluded.external_ref, result_summary=excluded.result_summary, updated_at=excluded.updated_at
              WHERE excluded.updated_at >= board_threads.updated_at`,
@@ -2997,11 +3060,13 @@ export class BoardEngine {
     );
     this.onChange?.(ev.event);
 
-    // Phase 2: A blocking :::finding posted on a verifying thread automatically bounces it back to ready
+    // Phase 2: A blocking :::finding posted by an independent reviewer on a verifying thread bounces it back to ready
     if (String(row["status"]) === "verifying" && author.toLowerCase() !== "system") {
       const parsedBlocks = parseBoardBlocks(body);
       const blockingFinding = parsedBlocks.blocks.find((b) => b.kind === "finding" && b.blocking);
-      if (blockingFinding && blockingFinding.kind === "finding") {
+      const submitter = this.getLastVerificationSubmitter(threadId);
+      const isSelfBounce = Boolean(submitter && submitter.toLowerCase() === author.toLowerCase());
+      if (blockingFinding && blockingFinding.kind === "finding" && !isSelfBounce) {
         this.db
           .prepare(
             `UPDATE board_threads SET status = 'ready', claimed_by = '', claim_epoch = claim_epoch + 1, lease_until_ms = NULL, updated_at = ? WHERE id = ? AND status = 'verifying'`,
@@ -3015,6 +3080,22 @@ export class BoardEngine {
           author,
           { finding: blockingFinding.title },
           now,
+        );
+        this.scorecardCache = null;
+        this.mirrorBoardOpToXor(
+          "board_settle",
+          () => ({
+            thread_id: this.resolveThreadId(threadId),
+            action: "release",
+            actor: author,
+          }),
+          () => [
+            {
+              sql: `UPDATE board_threads SET status = 'ready', claimed_by = '', lease_until_ms = NULL, updated_at = ? WHERE id = ?`,
+              params: [now, this.resolveThreadId(threadId)],
+            },
+            bounceEv.sqlStmt,
+          ],
         );
         this.onChange?.(bounceEv.event);
       }
@@ -3036,6 +3117,8 @@ export class BoardEngine {
   }
 
   expireStaleLeases(now = this.now()): number {
+    // Pause lease expiry while halted so emergency halts never wipe out in-flight work
+    if (this.isHalted()) return 0;
     const stale = this.db
       .prepare(
         `SELECT id, channel, claimed_by, claim_epoch FROM board_threads WHERE status = 'claimed' AND lease_until_ms IS NOT NULL AND lease_until_ms <= ?`,
@@ -3224,12 +3307,12 @@ export class BoardEngine {
         error: `Stale claim epoch ${claimEpoch} (current epoch is ${currentEpoch})`,
       };
     }
-    if (String(row["status"]) !== "claimed" || String(row["claimed_by"]) !== actor) {
+    if (String(row["status"]) !== "claimed" || String(row["claimed_by"]).toLowerCase() !== actor.toLowerCase()) {
       return { ok: false, reason: "not_lease_holder", error: `Task is not currently claimed by ${actor}` };
     }
     const sec = Math.max(30, leaseSec ?? this.config.defaultLeaseSec);
     const leaseUntil = now + sec * 1000;
-    const updSql = `UPDATE board_threads SET lease_until_ms = ?, updated_at = ? WHERE id = ? AND claimed_by = ?`;
+    const updSql = `UPDATE board_threads SET lease_until_ms = ?, updated_at = ? WHERE id = ? AND lower(claimed_by) = lower(?)`;
     this.db.prepare(updSql).run(leaseUntil, now, threadId, actor);
     const ev = this.appendEvent(
       "task.renewed",
@@ -3355,82 +3438,134 @@ export class BoardEngine {
 
   /**
    * Runs a deterministic verification probe (`verify_url` HTTP 2xx check) for a thread.
-   * On pass: posts a `:::result` proof block and settles `complete` (unless `blast=prod`, which stays `verifying` for human approval).
-   * On fail: posts a blocking `:::finding`, automatically bouncing a `verifying` task back to `ready`.
+   * - Validates URL against SSRF (http/https only, blocks loopback/private/metadata, no redirects).
+   * - Re-reads thread status AFTER the fetch to avoid TOCTOU races.
+   * - On `verifying`: pass posts `:::result` and completes (or stays `verifying` for `blast=prod`); fail bounces to `ready`.
+   * - On `completed` (perpetual check): pass is a silent no-op; fail reopens ONCE for drift recovery.
+   * - On any other status (`held`/`claimed`/`ready`/`canceled`): returns diagnostic result without mutating status.
    */
   async runDeterministicVerify(
     rawThreadId: string,
     opts: { actor?: string; fetchFn?: typeof fetch } = {},
   ): Promise<{ ok: boolean; verified: boolean; status?: BoardThreadStatus; error?: string }> {
     const threadId = this.resolveThreadId(rawThreadId);
-    const full = this.getThread(threadId);
-    if (!full) return { ok: false, verified: false, error: `Thread ${rawThreadId} not found` };
-    const verifyUrl = (full.thread.labels["verify_url"] || "").trim();
+    const initial = this.getThread(threadId);
+    if (!initial) return { ok: false, verified: false, error: `Thread ${rawThreadId} not found` };
+    const verifyUrl = (initial.thread.labels["verify_url"] || "").trim();
     if (!verifyUrl) {
       return { ok: false, verified: false, error: "Task has no verify_url label configured for deterministic probe" };
     }
+    // Always enforce SSRF guard unless an explicit test double fetchFn was injected
+    if (!opts.fetchFn) {
+      const check = isSafeVerifyUrl(verifyUrl);
+      if (!check.ok) {
+        return { ok: false, verified: false, error: check.reason || "Unsafe verify_url" };
+      }
+    }
     const verifierActor = (opts.actor || "verifier").trim();
     const doFetch = opts.fetchFn ?? fetch;
+
+    let passed = false;
+    let statusCode: number | null = null;
+    let errMsg = "";
     try {
-      const resp = await doFetch(verifyUrl, { method: "GET", signal: AbortSignal.timeout(10_000) });
-      if (resp.ok) {
-        const resultBody = [
-          `Verified ${verifyUrl} returned HTTP ${resp.status}.`,
-          (full.thread.labels["blast"] || "").toLowerCase() === "prod"
-            ? "Holding in verifying for human prod approval."
-            : "No action needed.",
-          "",
-          ":::result",
-          "category: ops",
-          "status: verified",
-          `title: Live probe passed (${resp.status})`,
-          `url: ${verifyUrl}`,
-          `- [x] GET ${verifyUrl} -> HTTP ${resp.status}`,
-          ":::",
-        ].join("\n");
-        if ((full.thread.labels["blast"] || "").toLowerCase() === "prod") {
-          this.reply(threadId, { author: verifierActor, body: resultBody });
-          return { ok: true, verified: true, status: this.getThread(threadId)?.thread.status };
-        }
-        const settled = this.settleTask(threadId, {
-          action: "complete",
-          actor: verifierActor,
-          summary: resultBody,
-        });
-        return { ok: settled.ok, verified: settled.ok, status: settled.thread?.status, error: settled.error };
-      }
-      const findingBody = [
-        `Probe failed for ${verifyUrl} (HTTP ${resp.status}). Returned task to ready for retry.`,
-        "",
-        ":::finding",
-        "severity: blocking",
-        `title: Live probe failed (HTTP ${resp.status})`,
-        `evidence: ${verifyUrl}`,
-        `Expected 2xx response but received HTTP ${resp.status}.`,
-        ":::",
-      ].join("\n");
-      this.reply(threadId, { author: verifierActor, body: findingBody });
-      return { ok: true, verified: false, status: this.getThread(threadId)?.thread.status };
+      const resp = await doFetch(verifyUrl, {
+        method: "GET",
+        redirect: "error",
+        signal: AbortSignal.timeout(10_000),
+      });
+      statusCode = resp.status;
+      passed = resp.ok;
     } catch (err) {
-      const errMsg = err instanceof Error ? err.message : String(err);
-      const findingBody = [
-        `Probe failed for ${verifyUrl} (${errMsg}). Returned task to ready for retry.`,
+      errMsg = err instanceof Error ? err.message : String(err);
+      passed = false;
+    }
+
+    // Re-read current status after network I/O to avoid TOCTOU state clobbering
+    if (this.stopped) return { ok: false, verified: passed, error: "Board stopped during probe" };
+    const fresh = this.getThread(threadId);
+    if (!fresh) return { ok: false, verified: passed, error: `Thread ${rawThreadId} no longer exists` };
+    const curStatus = fresh.thread.status;
+    const isProd = (fresh.thread.labels["blast"] || "").toLowerCase() === "prod";
+
+    if (curStatus === "completed") {
+      // Perpetual outcome check: stay completely silent while green; reopen once on drift!
+      if (passed) {
+        return { ok: true, verified: true, status: "completed" };
+      }
+      const driftSummary = [
+        `Perpetual outcome check detected drift on ${verifyUrl} (${statusCode ? `HTTP ${statusCode}` : errMsg}). Reopened for recovery.`,
         "",
         ":::finding",
         "severity: blocking",
-        `title: Live probe unreachable`,
+        `title: Outcome drift detected (${statusCode ? `HTTP ${statusCode}` : "unreachable"})`,
         `evidence: ${verifyUrl}`,
-        errMsg,
+        statusCode ? `Expected 2xx response but received HTTP ${statusCode}.` : errMsg,
         ":::",
       ].join("\n");
-      this.reply(threadId, { author: verifierActor, body: findingBody });
-      return { ok: true, verified: false, status: this.getThread(threadId)?.thread.status, error: errMsg };
+      const reopened = this.settleTask(threadId, {
+        action: "reopen",
+        actor: verifierActor,
+        force: true,
+        summary: driftSummary,
+      });
+      return { ok: reopened.ok, verified: false, status: reopened.thread?.status, error: errMsg || undefined };
     }
+
+    if (curStatus !== "verifying") {
+      // Never silently settle or bounce held/claimed/ready/canceled threads from a probe
+      return { ok: true, verified: passed, status: curStatus, error: errMsg || undefined };
+    }
+
+    if (passed) {
+      const resultBody = [
+        `Verified ${verifyUrl} returned HTTP ${statusCode}.`,
+        isProd ? "Holding in verifying for human prod approval." : "No action needed.",
+        "",
+        ":::result",
+        "category: ops",
+        "status: verified",
+        `title: Live probe passed (${statusCode})`,
+        `url: ${verifyUrl}`,
+        `- [x] GET ${verifyUrl} -> HTTP ${statusCode}`,
+        ":::",
+      ].join("\n");
+      if (isProd) {
+        this.reply(threadId, { author: verifierActor, body: resultBody });
+        return { ok: true, verified: true, status: this.getThread(threadId)?.thread.status };
+      }
+      const settled = this.settleTask(threadId, {
+        action: "complete",
+        actor: verifierActor,
+        summary: resultBody,
+      });
+      return { ok: settled.ok, verified: settled.ok, status: settled.thread?.status, error: settled.error };
+    }
+
+    const findingBody = [
+      `Probe failed for ${verifyUrl} (${statusCode ? `HTTP ${statusCode}` : errMsg}). Returned task to ready for retry.`,
+      "",
+      ":::finding",
+      "severity: blocking",
+      `title: Live probe failed (${statusCode ? `HTTP ${statusCode}` : "unreachable"})`,
+      `evidence: ${verifyUrl}`,
+      statusCode ? `Expected 2xx response but received HTTP ${statusCode}.` : errMsg,
+      ":::",
+    ].join("\n");
+    this.reply(threadId, { author: verifierActor, body: findingBody });
+    return { ok: true, verified: false, status: this.getThread(threadId)?.thread.status, error: errMsg || undefined };
   }
 
   settleTask(
     rawThreadId: string,
-    input: { action: SettleAction; actor: string; summary?: string; claimEpoch?: number; force?: boolean },
+    input: {
+      action: SettleAction;
+      actor: string;
+      summary?: string;
+      claimEpoch?: number;
+      force?: boolean;
+      trustedHuman?: boolean;
+    },
   ): { ok: boolean; error?: string; reason?: SettleRejectReason; thread?: BoardThread } {
     const now = this.now();
     this.expireStaleLeases(now);
@@ -3444,8 +3579,14 @@ export class BoardEngine {
     const channel = String(row["channel"]);
     const actor = input.actor.trim() || "agent";
     const summary = (input.summary ?? "").trim();
-    const isHuman = actor.toLowerCase() === this.config.humanActor.toLowerCase();
+    const isHuman =
+      input.trustedHuman === true ||
+      (input.trustedHuman !== false && actor.toLowerCase() === this.config.humanActor.toLowerCase());
     const bypassFencing = Boolean(input.force) || isHuman;
+
+    if (isHuman) {
+      this.resetWatcherHops(threadId);
+    }
 
     if (this.isHalted() && !bypassFencing) {
       return {
@@ -3470,6 +3611,15 @@ export class BoardEngine {
           reason: "stale_epoch",
           error: `Stale claim epoch ${input.claimEpoch} (current epoch is ${currentEpoch})`,
         };
+      }
+      if (input.action === "request_verification") {
+        if (threadKind !== "task" || currentStatus !== "claimed") {
+          return {
+            ok: false,
+            reason: "invalid_status",
+            error: `request_verification requires an actively claimed task (current: ${threadKind}/${currentStatus})`,
+          };
+        }
       }
       if (
         threadKind === "task" &&
@@ -3566,6 +3716,7 @@ export class BoardEngine {
       WHERE id = ?`;
     this.db.prepare(localUpdSql).run(nextStatus, summary, summary, now, threadId);
     xorStmts.push({ sql: xorUpdSql, params: [nextStatus, summary, summary, now, threadId] });
+    this.scorecardCache = null;
 
     let msgId = "";
     if (summary) {
@@ -3701,13 +3852,32 @@ export class BoardEngine {
 
   updateLabels(
     rawThreadId: string,
-    input: { set?: Record<string, string>; unset?: string[]; ifMatch?: Record<string, string>; actor: string },
-  ): { ok: boolean; reason?: "not_found" | "label_mismatch"; error?: string; threadId?: string; labels?: Record<string, string> } {
+    input: { set?: Record<string, string>; unset?: string[]; ifMatch?: Record<string, string>; actor: string; trustedHuman?: boolean },
+  ): { ok: boolean; reason?: "not_found" | "label_mismatch" | "protected_label"; error?: string; threadId?: string; labels?: Record<string, string> } {
     const threadId = this.resolveThreadId(rawThreadId);
     const row = this.db.prepare(`SELECT channel, labels_json FROM board_threads WHERE id = ?`).get(threadId) as
       | Record<string, unknown>
       | undefined;
     if (!row) return { ok: false, reason: "not_found", error: `Thread ${rawThreadId} not found` };
+
+    const isHuman =
+      input.trustedHuman === true ||
+      (input.trustedHuman !== false && input.actor.trim().toLowerCase() === this.config.humanActor.toLowerCase());
+    if (!isHuman) {
+      const touched = [
+        ...Object.keys(input.set ?? {}),
+        ...(input.unset ?? []),
+      ].map((k) => k.toLowerCase());
+      const forbidden = touched.find((k) => PROTECTED_POLICY_LABELS.has(k));
+      if (forbidden) {
+        return {
+          ok: false,
+          reason: "protected_label",
+          error: `Label "${forbidden}" controls verification/authority policy and can only be modified by the human operator.`,
+          threadId,
+        };
+      }
+    }
 
     const labels = safeJsonParse<Record<string, string>>(row["labels_json"], {});
     if (input.ifMatch && !matchesLabelFilter(labels, input.ifMatch)) {
@@ -4067,18 +4237,26 @@ export class BoardEngine {
       const lastTargetFired = this.watcherTargetCooldowns.get(targetEventKey) ?? 0;
       if (now - lastTargetFired < cooldownMs) continue;
 
-      // Persistent watcher loop breaker: cap repeated automated hops per thread within rolling window
-      if (event.threadId) {
+      // Persistent watcher loop breaker: scoped to agent-waking kinds (or explicit maxHops), counting only agent-authored events.
+      // Once tripped, stays tripped until a human replies or settles the thread.
+      const isAgentWakingKind =
+        w.targetKind === "spawn" ||
+        w.targetKind === "rex" ||
+        w.targetKind === "herdr" ||
+        w.targetKind === "xor_agent";
+      const breakerEnabled = isAgentWakingKind || w.maxHops !== undefined;
+      const isHumanEvent = event.actor.toLowerCase() === this.config.humanActor.toLowerCase();
+      if (event.threadId && breakerEnabled && !isHumanEvent) {
         const maxHops = Math.max(2, w.maxHops ?? 8);
         const hopWindowMs = Math.max(60, w.hopWindowSec ?? 1800) * 1000;
         const hopRow = this.db
           .prepare(`SELECT window_start_ms, hop_count, tripped FROM board_watcher_hops WHERE thread_id = ? AND watcher_name = ?`)
           .get(event.threadId, w.name) as { window_start_ms?: number; hop_count?: number; tripped?: number } | undefined;
+        // Once tripped, stay tripped until a human resets hops (never auto-clear on window expiry)
+        if (hopRow && Boolean(hopRow.tripped)) continue;
         const inWindow = hopRow ? now - Number(hopRow.window_start_ms ?? 0) < hopWindowMs : false;
         const prevCount = inWindow ? Number(hopRow?.hop_count ?? 0) : 0;
-        const alreadyTripped = inWindow && Boolean(hopRow?.tripped);
 
-        if (alreadyTripped) continue;
         if (prevCount >= maxHops) {
           this.db
             .prepare(
@@ -4096,10 +4274,14 @@ export class BoardEngine {
             { watcher: w.name, hopCount: prevCount, maxHops, lastActor: event.actor },
             now,
           );
+          this.scorecardCache = null;
           this.onChange?.(brEv.event);
           if (
             threadObj &&
-            (threadObj.status === "open" || threadObj.status === "ready" || threadObj.status === "claimed")
+            (threadObj.status === "open" ||
+              threadObj.status === "ready" ||
+              threadObj.status === "claimed" ||
+              threadObj.status === "verifying")
           ) {
             this.settleTask(event.threadId, {
               action: "hold",
@@ -4200,6 +4382,13 @@ export class BoardEngine {
     };
   }
 
+  cancelSchedule(scheduleId: string): { ok: boolean } {
+    const info = this.db
+      .prepare(`UPDATE board_schedules SET status = 'canceled' WHERE id = ? AND status = 'pending'`)
+      .run(scheduleId);
+    return { ok: Number(info.changes) > 0 };
+  }
+
   fireDueSchedules(now = this.now()): BoardSchedule[] {
     if (this.isHalted()) return [];
     const due = this.db
@@ -4211,26 +4400,41 @@ export class BoardEngine {
     const firedEvents: BoardEvent[] = [];
     const xorStmts: Array<{ sql: string; params: unknown[] }> = [];
     const updFiredSql = `UPDATE board_schedules SET status = 'fired' WHERE id = ? AND status = 'pending'`;
+    const updCancelSql = `UPDATE board_schedules SET status = 'canceled' WHERE id = ? AND status = 'pending'`;
     const updRearmSql = `UPDATE board_schedules SET run_at_ms = ? WHERE id = ? AND status = 'pending'`;
     const updFired = this.db.prepare(updFiredSql);
+    const updCancel = this.db.prepare(updCancelSql);
     const updRearm = this.db.prepare(updRearmSql);
 
     for (const r of due) {
       const intervalSec = Number(r["interval_sec"] ?? 0);
+      const tid = String(r["thread_id"]);
+      // Auto-cancel schedules whose thread was canceled or deleted
+      const thRow = this.db.prepare(`SELECT status FROM board_threads WHERE id = ?`).get(tid) as
+        | { status?: string }
+        | undefined;
+      if (!thRow || thRow.status === "canceled") {
+        updCancel.run(String(r["id"]));
+        continue;
+      }
+
+      const prevRunAt = Number(r["run_at_ms"]);
       const sch: BoardSchedule = {
         id: String(r["id"]),
-        threadId: String(r["thread_id"]),
+        threadId: tid,
         channel: String(r["channel"]),
         actor: String(r["actor"]),
         prompt: String(r["prompt"]),
         wakeTarget: String(r["wake_target"] ?? ""),
-        runAtMs: Number(r["run_at_ms"]),
+        runAtMs: prevRunAt,
         ...(intervalSec > 0 ? { intervalSec } : {}),
         status: intervalSec > 0 ? "pending" : "fired",
         createdAt: Number(r["created_at"]),
       };
       if (intervalSec > 0) {
-        const nextRunAt = now + intervalSec * 1000;
+        const stepMs = intervalSec * 1000;
+        const steps = Math.max(1, Math.floor((now - prevRunAt) / stepMs) + 1);
+        const nextRunAt = prevRunAt + steps * stepMs;
         const info = updRearm.run(nextRunAt, sch.id);
         if (Number(info.changes) === 0) continue;
         sch.runAtMs = nextRunAt;
@@ -4458,7 +4662,7 @@ export class BoardEngine {
       params.push(opts.kind);
     }
     if (opts.status === "active") {
-      where.push("status IN ('open','ready','claimed','blocked','held')");
+      where.push("status IN ('open','ready','claimed','verifying','blocked','held')");
     } else if (opts.status) {
       where.push("status = ?");
       params.push(opts.status);

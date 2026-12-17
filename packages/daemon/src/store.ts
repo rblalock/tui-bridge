@@ -110,6 +110,7 @@ export class BridgeStore {
   private cachedBridgeVersion?: { info: BridgeVersionInfo; fetchedAt: number };
   private omarchyTheme?: WebOmarchyTheme;
   private stopOmarchyWatch?: () => void;
+  private stopped = false;
 
   constructor(
     config: BridgeConfig,
@@ -167,18 +168,20 @@ export class BridgeStore {
           if (sch.intervalSec && sch.intervalSec > 0 && this.board) {
             const full = this.board.getThread(sch.threadId);
             if (full?.thread.labels["verify_url"]) {
-              void this.board.runDeterministicVerify(sch.threadId, { actor: "outcome-monitor" }).then((r) => {
-                if (r.ok && !r.verified && full.thread.status === "completed") {
-                  // Drift broke a previously verified outcome — reopen for recovery!
-                  this.board?.settleTask(sch.threadId, {
-                    action: "reopen",
-                    actor: "outcome-monitor",
-                    force: true,
-                    summary: `Perpetual outcome check detected drift on ${full.thread.labels["verify_url"]} — reopened for recovery.`,
-                  });
-                }
-                this.emitChange();
-              });
+              void this.board
+                .runDeterministicVerify(sch.threadId, { actor: "outcome-monitor" })
+                .then(() => {
+                  this.emitChange();
+                })
+                .catch((err) => {
+                  this.pushEvent(
+                    this.hostname,
+                    "high",
+                    "board.verify.error",
+                    `Outcome monitor probe error on ${sch.threadId}`,
+                    err instanceof Error ? err.message : String(err),
+                  );
+                });
             }
           }
           if (ch?.autoDispatch && sch.wakeTarget) {
@@ -215,6 +218,7 @@ export class BridgeStore {
   }
 
   private emitChange(): void {
+    if (this.stopped) return;
     const snap = this.getBridgeSnapshot();
     for (const fn of this.listeners) {
       try {
@@ -279,6 +283,7 @@ export class BridgeStore {
   }
 
   stop(): void {
+    this.stopped = true;
     this.stopOmarchyWatch?.();
     this.stopOmarchyWatch = undefined;
     this.boardMirror?.stop();
@@ -810,7 +815,9 @@ export class BridgeStore {
     if (!this.board) {
       return { ok: false, message: "Coordination Board is disabled on this node" };
     }
-    const actor = String(args["actor"] || this.board.config.humanActor || "human");
+    const trustedHuman = args["__trustedHuman"] === false ? false : undefined;
+    const rawActor = typeof args["actor"] === "string" ? args["actor"].trim() : "";
+    const actor = rawActor || (trustedHuman === false ? "agent" : this.board.config.humanActor || "human");
     const str = (k: string, fb = "") => (typeof args[k] === "string" ? String(args[k]) : fb);
     const rec = (k: string) =>
       args[k] && typeof args[k] === "object" && !Array.isArray(args[k])
@@ -1089,30 +1096,37 @@ export class BridgeStore {
         case "cancel":
         case "reopen":
         case "request_verification": {
+          // Never trust caller-supplied `force` over RPC; human privilege comes strictly from transport
           const res = this.board.settleTask(str("threadId"), {
             action: actionId as SettleAction,
             actor,
             summary: str("summary") || str("reason") || str("body"),
             claimEpoch: typeof args["claimEpoch"] === "number" ? args["claimEpoch"] : undefined,
-            force: typeof args["force"] === "boolean" ? args["force"] : undefined,
+            trustedHuman,
           });
           return res.ok
             ? { ok: true, message: `Task ${res.thread!.id} → ${res.thread!.status}`, data: { thread: res.thread } }
             : { ok: false, message: res.error || "Settle failed", data: { reason: res.reason } };
         }
         case "verify_probe": {
+          if (trustedHuman === false) {
+            return { ok: false, message: "verify_probe is restricted to trusted operator/daemon callers" };
+          }
           const res = await this.board.runDeterministicVerify(str("threadId"), { actor });
           return res.ok
             ? {
                 ok: true,
                 message: res.verified
                   ? `Probe verified (${res.status || "done"})`
-                  : `Probe failed — bounced to ${res.status || "ready"}`,
+                  : `Probe failed (${res.status || "ready"})`,
                 data: res,
               }
             : { ok: false, message: res.error || "Probe failed", data: res };
         }
         case "halt": {
+          if (trustedHuman === false) {
+            return { ok: false, message: "halt is restricted to trusted operator callers" };
+          }
           const haltState = this.board.halt(actor, str("reason") || str("summary"));
           return {
             ok: true,
@@ -1123,6 +1137,9 @@ export class BridgeStore {
           };
         }
         case "resume": {
+          if (trustedHuman === false) {
+            return { ok: false, message: "resume is restricted to trusted operator callers" };
+          }
           const haltState = this.board.resume(actor);
           return {
             ok: true,
@@ -1147,6 +1164,7 @@ export class BridgeStore {
             unset: Array.isArray(args["unset"]) ? args["unset"].map(String) : undefined,
             ifMatch: rec("ifMatch"),
             actor,
+            trustedHuman,
           });
           return res.ok
             ? {
@@ -1380,6 +1398,7 @@ export class BridgeStore {
         });
 
         const spawnTarget = watcher.target.trim();
+        const spawnPrompt = `${text}\n\n(Board thread ${thread.id}, actor=${watcher.name}, claimEpoch=${claimed.claimEpoch}. Use actor="${watcher.name}" and claimEpoch=${claimed.claimEpoch} for board_task_renew / board_task_settle, and submit :::result proof with action="request_verification".)`;
         const launchPromise = spawnTarget.toLowerCase().startsWith("t3:")
           ? this.runAction(
               "agents-t3",
@@ -1387,36 +1406,53 @@ export class BridgeStore {
               {
                 project: watcher.spawnProject || spawnTarget.slice(3).trim() || thread.labels["repo"] || "",
                 title: thread.title,
-                message: `${text}\n\n(Board thread ${thread.id}, claimEpoch=${claimed.claimEpoch}. Submit :::result proof with board_task_settle.)`,
+                message: spawnPrompt,
               },
               watcher.spawnHost,
             )
           : this.runAction("agents-herdr", "spawn", {
               command: spawnTarget.replace(/^herdr:/i, "").trim() || "claude",
               machine: watcher.spawnHost,
-              task: text,
+              task: spawnPrompt,
               keep: true,
               labels: { "board.thread": thread.id },
             });
         void launchPromise
           .then((r) => {
             this.board?.updateDeliveryReceipt(receiptId, r.ok ? "delivered" : "failed", r.message);
-            const data = (r.data ?? {}) as { threadId?: string; host?: string };
-            if (r.ok && data.threadId) {
-              this.board?.updateLabels(thread.id, {
-                actor: watcher.name,
-                set: {
-                  t3_thread: data.threadId,
-                  session_id: data.threadId,
-                  session_kind: "t3",
-                  ...(data.host ? { session_host: data.host } : {}),
-                },
+            if (!r.ok) {
+              // Release the claim immediately on launch failure so the task does not sit wedged for the full lease
+              this.board?.settleTask(thread.id, {
+                action: "release",
+                actor: "system",
+                force: true,
+                summary: `Auto-spawn failed (${r.message}); returned task to ready.`,
               });
+            } else {
+              const data = (r.data ?? {}) as { threadId?: string; host?: string };
+              if (data.threadId) {
+                this.board?.updateLabels(thread.id, {
+                  actor: watcher.name,
+                  set: {
+                    t3_thread: data.threadId,
+                    session_id: data.threadId,
+                    session_kind: "t3",
+                    ...(data.host ? { session_host: data.host } : {}),
+                  },
+                });
+              }
             }
             this.emitChange();
           })
           .catch((err) => {
-            this.board?.updateDeliveryReceipt(receiptId, "failed", err instanceof Error ? err.message : String(err));
+            const msg = err instanceof Error ? err.message : String(err);
+            this.board?.updateDeliveryReceipt(receiptId, "failed", msg);
+            this.board?.settleTask(thread.id, {
+              action: "release",
+              actor: "system",
+              force: true,
+              summary: `Auto-spawn error (${msg}); returned task to ready.`,
+            });
             this.emitChange();
           });
       } else if (watcher.targetKind === "rex") {

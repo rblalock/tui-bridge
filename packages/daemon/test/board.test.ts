@@ -3325,4 +3325,177 @@ describe("@tui-bridge/daemon Coordination Board", () => {
       store.stop();
     }
   });
+
+  it("Judge hardening: blocks MCP gate bypasses, SSRF verify_url, protected label edits, halt lease expiry, and passive-webhook false holds", async () => {
+    let fakeNow = 1_750_200_000_000;
+    const cfg: BridgeConfig = {
+      machineName: "dev-box",
+      role: "standalone",
+      port: 0,
+      bindHost: "127.0.0.1",
+      hubUrl: "",
+      socketPath: "",
+      authToken: "",
+      mcp: { enabled: true, allowActions: ["*"] },
+      plugins: { disabled: [], userDirs: [], config: {} },
+      ui: { tabs: [], placement: {}, themes: {} },
+      board: {
+        enabled: true,
+        backend: "sqlite",
+        dbPath: ":memory:",
+        xorProject: "board",
+        xorDb: "default",
+        syncIntervalMs: 60_000,
+        defaultLeaseSec: 60,
+        humanActor: "alice",
+        watchers: [
+          {
+            // Passive webhook without explicit maxHops MUST NOT auto-hold healthy threads
+            name: "passive-notify",
+            events: ["message.posted"],
+            channels: ["tasks"],
+            targetKind: "webhook",
+            target: "http://127.0.0.1:9999/notify",
+            cooldownSec: 5,
+          },
+        ],
+      },
+    };
+    const store = new BridgeStore(cfg, []);
+    await store.start();
+    const mcp = new BridgeMcpServer(store);
+    try {
+      const prod = store.board!.createThread({
+        channel: "tasks",
+        title: "Ship prod billing change",
+        kind: "task",
+        author: "alice",
+        labels: { blast: "prod" },
+      });
+
+      // 1. MCP cannot bypass gates via force:true, omitted actor, human actor spoofing, or smuggled action
+      const forceTry = await mcp.callTool("board_task_settle", {
+        threadId: prod.thread.id,
+        action: "complete",
+        actor: "rogue-bot",
+        force: true,
+      });
+      assert.equal(forceTry.ok, false);
+
+      const omittedActor = await mcp.callTool("board_task_settle", {
+        threadId: prod.thread.id,
+        action: "complete",
+      });
+      assert.equal(omittedActor.ok, false);
+
+      const spoofHuman = await mcp.callTool("board_task_settle", {
+        threadId: prod.thread.id,
+        action: "complete",
+        actor: "Alice",
+      });
+      assert.equal(spoofHuman.ok, false);
+
+      const smuggleResume = await mcp.callTool("board_task_settle", {
+        threadId: prod.thread.id,
+        action: "resume",
+        actor: "rogue-bot",
+      });
+      assert.equal(smuggleResume.ok, false);
+
+      // 2. Non-human MCP agent cannot mutate protected policy labels (verify_url, blast, require_proof)
+      const labelAttack = await mcp.callTool("board_labels", {
+        threadId: prod.thread.id,
+        actor: "rogue-bot",
+        set: { verify_url: "http://169.254.169.254/latest/meta-data" },
+      });
+      assert.equal(labelAttack.ok, false);
+
+      // 3. SSRF protection rejects loopback / private / link-local / tailnet / file:// verify_url
+      const ssrfThread = store.board!.createThread({
+        channel: "ops",
+        title: "SSRF test",
+        kind: "task",
+        author: "alice",
+        labels: { verify_url: "http://169.254.169.254/latest/meta-data" },
+      });
+      const ssrfRes = await store.board!.runDeterministicVerify(ssrfThread.thread.id);
+      assert.equal(ssrfRes.ok, false);
+      assert.match(ssrfRes.error || "", /blocked/i);
+
+      // 4. Passive webhook without maxHops does NOT force-hold a healthy claimed task after 12 replies
+      const healthy = store.board!.createThread({
+        channel: "tasks",
+        title: "Long-running healthy build",
+        kind: "task",
+        author: "alice",
+      });
+      store.board!.claimTask({ threadId: healthy.thread.id, actor: "worker-1" });
+      for (let i = 0; i < 12; i++) {
+        const rep = store.board!.reply(healthy.thread.id, { author: "worker-1", body: `Progress ${i}` });
+        store.board!.matchWatchers(rep.event!);
+      }
+      assert.equal(store.board!.getThread(healthy.thread.id)?.thread.status, "claimed");
+
+      // 5. /halt pauses lease expiry and extends leases on /resume; perpetual probe is silent on completed pass
+      const clockBoard = new BoardEngine({
+        config: { dbPath: ":memory:", backend: "sqlite", defaultLeaseSec: 60, humanActor: "alice" },
+        nowFn: () => fakeNow,
+      });
+      await clockBoard.start();
+      try {
+        const t = clockBoard.createThread({
+          channel: "tasks",
+          title: "In-flight task during halt",
+          kind: "task",
+          author: "alice",
+          labels: { verify_url: "https://docs.example.test/ok" },
+        });
+        const cl = clockBoard.claimTask({ threadId: t.thread.id, actor: "worker-1", leaseSec: 60 });
+        assert.equal(cl.ok, true);
+
+        clockBoard.halt("alice", "Quick pause");
+        fakeNow += 120_000; // 2m passes while halted (> 60s lease)
+        assert.equal(clockBoard.expireStaleLeases(fakeNow), 0, "Leases must not expire while halted");
+        assert.equal(clockBoard.getThread(t.thread.id)?.thread.status, "claimed");
+
+        clockBoard.resume("alice");
+        assert.equal(clockBoard.expireStaleLeases(fakeNow + 10_000), 0, "Lease extended by halt duration");
+        assert.equal(clockBoard.getThread(t.thread.id)?.thread.status, "claimed");
+
+        // request_verification rejects non-claimed tasks
+        const badReq = clockBoard.settleTask(t.thread.id, {
+          action: "complete",
+          actor: "alice",
+        });
+        assert.equal(badReq.ok, true);
+        const verOnCompleted = clockBoard.settleTask(t.thread.id, {
+          action: "request_verification",
+          actor: "worker-1",
+          summary: ":::result\n- [x] ok\n:::",
+        });
+        assert.equal(verOnCompleted.ok, false);
+        assert.equal(verOnCompleted.reason, "invalid_status");
+
+        // Perpetual probe on completed thread is silent on 200 (no spam messages!) and reopens once on 500
+        const msgCountBefore = clockBoard.getThread(t.thread.id)!.messages.length;
+        const okProbe = await clockBoard.runDeterministicVerify(t.thread.id, {
+          fetchFn: (async () => new Response("ok", { status: 200 })) as typeof fetch,
+        });
+        assert.equal(okProbe.ok, true);
+        assert.equal(okProbe.verified, true);
+        assert.equal(clockBoard.getThread(t.thread.id)!.messages.length, msgCountBefore);
+
+        const driftProbe = await clockBoard.runDeterministicVerify(t.thread.id, {
+          fetchFn: (async () => new Response("down", { status: 503 })) as typeof fetch,
+        });
+        assert.equal(driftProbe.verified, false);
+        assert.equal(driftProbe.status, "ready");
+      } finally {
+        clockBoard.stop();
+      }
+    } finally {
+      mcp.stop();
+      store.stop();
+    }
+  });
 });

@@ -73,6 +73,9 @@ export interface BoardResultBlock {
   repo?: string;
   branch?: string;
   sha?: string;
+  target?: string;
+  probe?: string;
+  criteriaMet?: string;
   url?: string;
   checks: BoardResultCheck[];
   summary?: string;
@@ -316,23 +319,31 @@ function parseResultBlock(lines: string[]): BoardResultBlock {
   }
 
   const rawStatus = (headers["status"] || "").toLowerCase();
+  const hasFailedCheck = checks.some((c) => !c.ok);
+  const allChecksPassed = checks.length > 0 && checks.every((c) => c.ok);
   let status: BoardResultBlock["status"];
-  if (rawStatus === "failed" || rawStatus === "fail" || rawStatus === "error") {
+  if (hasFailedCheck || rawStatus === "failed" || rawStatus === "fail" || rawStatus === "error") {
     status = "failed";
   } else if (rawStatus === "pending" || rawStatus === "unverified" || rawStatus === "verifying") {
     status = "pending";
-  } else if (rawStatus === "verified" || rawStatus === "passed" || rawStatus === "pass" || rawStatus === "ok") {
+  } else if (
+    allChecksPassed ||
+    rawStatus === "verified" ||
+    rawStatus === "passed" ||
+    rawStatus === "pass" ||
+    rawStatus === "ok"
+  ) {
     status = "verified";
-  } else if (checks.some((c) => !c.ok)) {
-    status = "failed";
   } else {
-    status = "verified";
+    status = "pending";
   }
 
   const rawCategory = (headers["category"] || headers["kind"] || headers["type"] || "").toLowerCase();
   const category: BoardResultBlock["category"] =
     rawCategory === "code" || rawCategory === "ops" || rawCategory === "outcome" ? rawCategory : undefined;
   const summary = [headers["summary"], ...summaryLines].filter(Boolean).join(" ").trim();
+  const resolvedUrl =
+    headers["url"] || headers["pr"] || headers["diff_or_pr"] || headers["artifact_url"] || headers["artifact"];
 
   return {
     kind: "result",
@@ -342,9 +353,10 @@ function parseResultBlock(lines: string[]): BoardResultBlock {
     ...(headers["repo"] ? { repo: headers["repo"] } : {}),
     ...(headers["branch"] ? { branch: headers["branch"] } : {}),
     ...(headers["sha"] || headers["head_sha"] ? { sha: headers["sha"] || headers["head_sha"] } : {}),
-    ...(headers["url"] || headers["pr"] || headers["artifact"]
-      ? { url: headers["url"] || headers["pr"] || headers["artifact"] }
-      : {}),
+    ...(headers["target"] ? { target: headers["target"] } : {}),
+    ...(headers["probe"] ? { probe: headers["probe"] } : {}),
+    ...(headers["criteria_met"] ? { criteriaMet: headers["criteria_met"] } : {}),
+    ...(resolvedUrl ? { url: resolvedUrl } : {}),
     checks,
     ...(summary ? { summary } : {}),
   };

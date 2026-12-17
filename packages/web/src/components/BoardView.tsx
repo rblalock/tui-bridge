@@ -176,6 +176,7 @@ export function BoardView({
     const effectiveKind = parsed.kind ?? (kindPreset === "all" ? undefined : kindPreset);
     const effectiveChan = parsed.channel ?? channelFilter ?? undefined;
 
+    let cancelled = false;
     const timer = window.setTimeout(() => {
       void searchBoardThreads({
         q: parsed.q,
@@ -188,12 +189,18 @@ export function BoardView({
         limit: 80,
       })
         .then((res) => {
+          if (cancelled) return;
           setSearchResults(res.threads);
           setSearchTotal(res.total);
         })
-        .catch(() => setSearchResults(null));
+        .catch(() => {
+          if (!cancelled) setSearchResults(null);
+        });
     }, 180);
-    return () => window.clearTimeout(timer);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
   }, [filterText, statusPreset, kindPreset, channelFilter]);
 
   const hasExplicitFilter = Boolean(
@@ -241,13 +248,17 @@ export function BoardView({
     if (effectiveLens === "briefing") {
       return [...groupedInbox.needs, ...(recapOpen ? recentVerified : [])];
     }
-    return [...groupedInbox.needs, ...groupedInbox.active, ...groupedInbox.completed];
-  }, [effectiveLens, groupedInbox, recapOpen, recentVerified]);
+    return [
+      ...(collapsedGroups["needs"] ? [] : groupedInbox.needs),
+      ...(collapsedGroups["active"] ? [] : groupedInbox.active),
+      ...(collapsedGroups["completed"] ? [] : groupedInbox.completed),
+    ];
+  }, [effectiveLens, groupedInbox, recapOpen, recentVerified, collapsedGroups]);
 
   const effectiveId =
     selectedThreadId && flatOrder.some((t) => t.id === selectedThreadId)
       ? selectedThreadId
-      : selectedThreadId || flatOrder[0]?.id || null;
+      : flatOrder[0]?.id || null;
 
   const snapshotThreadVersion = useMemo(() => {
     if (!effectiveId) return 0;
@@ -554,8 +565,8 @@ export function BoardView({
     action: "complete" | "hold" | "reopen" | "release" | "cancel" | "request_verification",
     tid = effectiveId,
     summary?: string,
-  ) => {
-    if (!tid) return;
+  ): Promise<boolean> => {
+    if (!tid) return false;
     onActivity("busy", `Updating thread (${action})…`);
     try {
       const res = await runBoardAction(action, {
@@ -566,12 +577,14 @@ export function BoardView({
       if (!res.ok) throw new Error(res.message);
       onActivity("done", res.message || `Thread ${action}d`);
       if (tid === effectiveId) await reloadDetail(tid);
+      return true;
     } catch (err) {
       onActivity("error", err instanceof Error ? err.message : "Action failed");
+      return false;
     }
   };
 
-  const toggleHalt = async (nextHalt: boolean, reason?: string) => {
+  const toggleHalt = async (nextHalt: boolean, reason?: string): Promise<boolean> => {
     onActivity("busy", nextHalt ? "Halting Board dispatch…" : "Resuming Board…");
     try {
       const res = await runBoardAction(nextHalt ? "halt" : "resume", {
@@ -580,28 +593,26 @@ export function BoardView({
       });
       if (!res.ok) throw new Error(res.message);
       onActivity("done", res.message);
+      return true;
     } catch (err) {
       onActivity("error", err instanceof Error ? err.message : "Halt toggle failed");
+      return false;
     }
   };
 
-  const handleSlashCommand = async (cmd: ParsedSlashCommand) => {
+  const handleSlashCommand = async (cmd: ParsedSlashCommand): Promise<boolean> => {
     if (cmd.kind === "halt") {
-      await toggleHalt(true, cmd.reason || undefined);
-      return;
+      return toggleHalt(true, cmd.reason || undefined);
     }
     if (cmd.kind === "resume") {
-      await toggleHalt(false);
-      return;
+      return toggleHalt(false);
     }
-    if (!effectiveId) return;
+    if (!effectiveId) return false;
     if (cmd.kind === "settle") {
-      await settleThread(cmd.action, effectiveId, cmd.summary || undefined);
-      return;
+      return settleThread(cmd.action, effectiveId, cmd.summary || undefined);
     }
     if (cmd.kind === "claim") {
-      await claimThread(effectiveId);
-      return;
+      return claimThread(effectiveId);
     }
     if (cmd.kind === "assign") {
       onActivity("busy", cmd.assignee ? `Assigning to @${cmd.assignee}…` : "Clearing assignee…");
@@ -614,10 +625,11 @@ export function BoardView({
         if (!res.ok) throw new Error(res.message);
         onActivity("done", res.message);
         await reloadDetail(effectiveId);
+        return true;
       } catch (err) {
         onActivity("error", err instanceof Error ? err.message : "Assign failed");
+        return false;
       }
-      return;
     }
     if (cmd.kind === "schedule") {
       onActivity("busy", "Scheduling follow-up…");
@@ -631,10 +643,11 @@ export function BoardView({
         if (!res.ok) throw new Error(res.message);
         onActivity("done", res.message);
         await reloadDetail(effectiveId);
+        return true;
       } catch (err) {
         onActivity("error", err instanceof Error ? err.message : "Schedule failed");
+        return false;
       }
-      return;
     }
     if (cmd.kind === "steer") {
       onActivity("busy", "Queueing steer directive…");
@@ -647,10 +660,11 @@ export function BoardView({
         if (!res.ok) throw new Error(res.message);
         onActivity("done", res.message);
         await reloadDetail(effectiveId);
+        return true;
       } catch (err) {
         onActivity("error", err instanceof Error ? err.message : "Steer failed");
+        return false;
       }
-      return;
     }
     if (cmd.kind === "label") {
       onActivity("busy", "Updating labels…");
@@ -663,21 +677,26 @@ export function BoardView({
         if (!res.ok) throw new Error(res.message);
         onActivity("done", res.message);
         await reloadDetail(effectiveId);
+        return true;
       } catch (err) {
         onActivity("error", err instanceof Error ? err.message : "Label update failed");
+        return false;
       }
     }
+    return false;
   };
 
-  const claimThread = async (tid: string) => {
+  const claimThread = async (tid: string): Promise<boolean> => {
     onActivity("busy", "Claiming task…");
     try {
       const res = await runBoardAction("claim", { threadId: tid, actor: humanActor });
       if (!res.ok) throw new Error(res.message);
       onActivity("done", "Task claimed");
       if (tid === effectiveId) await reloadDetail(tid);
+      return true;
     } catch (err) {
       onActivity("error", err instanceof Error ? err.message : "Claim failed");
+      return false;
     }
   };
 
@@ -795,10 +814,16 @@ export function BoardView({
       } else if (e.key === "y" && detailThread) {
         e.preventDefault();
         void copyThreadId(detailThread.id);
-      } else if (e.key === "e" && detailThread && !readOnly && detailThread.status !== "completed") {
+      } else if (
+        e.key === "e" &&
+        detailThread &&
+        detailThread.id === effectiveId &&
+        !readOnly &&
+        detailThread.status !== "completed"
+      ) {
         e.preventDefault();
         void settleThread("complete", detailThread.id);
-      } else if (e.key === "s" && detailThread && !readOnly) {
+      } else if (e.key === "s" && detailThread && detailThread.id === effectiveId && !readOnly) {
         e.preventDefault();
         const nextAction = detailThread.status === "held" || detailThread.status === "completed" ? "reopen" : "hold";
         void settleThread(nextAction, detailThread.id);
@@ -1021,14 +1046,14 @@ export function BoardView({
             </div>
 
             <div className="flex items-center gap-1.5">
-              {!readOnly && (
+              {!readOnly && !boardHalted && (
                 <button
                   type="button"
-                  className={`tb-btn tb-btn-sm ${boardHalted ? "border-[var(--danger)]/50 text-[var(--danger)]" : ""}`}
-                  title={boardHalted ? "Resume Board dispatch (/resume)" : "Emergency kill switch: freeze claims & watchers (/halt)"}
-                  onClick={() => void toggleHalt(!boardHalted)}
+                  className="tb-btn tb-btn-sm"
+                  title="Emergency kill switch: freeze claims & watchers (/halt)"
+                  onClick={() => void toggleHalt(true)}
                 >
-                  <span className="mono text-[11px]">{boardHalted ? "Resume" : "/halt"}</span>
+                  <span className="mono text-[11px]">/halt</span>
                 </button>
               )}
               <button
@@ -1049,12 +1074,14 @@ export function BoardView({
               <div className="inline-flex items-center rounded-lg border border-[var(--border)] bg-[var(--bg)] p-0.5 text-[11.5px]">
                 <button
                   type="button"
+                  aria-pressed={effectiveLens === "briefing"}
                   onClick={() => {
                     setLens("briefing");
                     if (channelFilter) onClearChannelFilter();
                     if (filterText) setFilterText("");
                     if (statusPreset !== "active") setStatusPreset("active");
                     if (kindPreset !== "all") setKindPreset("all");
+                    onSelectThread(null);
                   }}
                   className={`rounded-md px-2 py-0.5 font-medium transition ${
                     effectiveLens === "briefing"
@@ -1066,7 +1093,11 @@ export function BoardView({
                 </button>
                 <button
                   type="button"
-                  onClick={() => setLens("all")}
+                  aria-pressed={effectiveLens === "all"}
+                  onClick={() => {
+                    setLens("all");
+                    if (statusPreset === "active") setStatusPreset("all");
+                  }}
                   className={`rounded-md px-2 py-0.5 font-medium transition ${
                     effectiveLens === "all"
                       ? "bg-[var(--surface-hover)] text-[var(--fg)]"
@@ -1148,15 +1179,33 @@ export function BoardView({
         <div className="min-h-0 flex-1 overflow-y-auto">
           {effectiveLens === "briefing" ? (
             <>
+              {scorecard?.downgradedToPropose && (
+                <div className="border-b border-[var(--warn-border)] bg-[var(--warn-soft)] px-4 py-2.5 text-[12px] text-[var(--fg)]">
+                  <div className="font-semibold text-[var(--warn)]">Autopilot paused (propose-only)</div>
+                  <div className="mt-0.5 text-[11.5px] text-[var(--fg-muted)]">
+                    {scorecard.downgradeReason || "Rework rate exceeded threshold."}
+                  </div>
+                </div>
+              )}
+
               {groupedInbox.needs.length === 0 ? (
                 <div className="border-b border-[var(--border)] px-4 py-6 text-center">
                   <div className="inline-flex items-center gap-1.5 text-[13px] font-medium text-[var(--fg)]">
                     <span className="tb-dot tb-dot-ok" />
                     <span>No decisions waiting</span>
                   </div>
-                  <p className="mt-1 text-[12px] text-[var(--fg-muted)]">
-                    Everything active is running quietly. Open any thread below to chat or inspect proof.
-                  </p>
+                  <div className="mt-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setLens("all");
+                        setStatusPreset("all");
+                      }}
+                      className="text-[12px] font-medium text-[var(--accent)] hover:underline"
+                    >
+                      View all threads →
+                    </button>
+                  </div>
                 </div>
               ) : (
                 renderGroup("needs", "Needs decision", groupedInbox.needs, "warn")
@@ -1166,6 +1215,7 @@ export function BoardView({
                 <div>
                   <button
                     type="button"
+                    aria-expanded={recapOpen}
                     onClick={() => setRecapExpandedOverride(!recapOpen)}
                     className="flex w-full items-center justify-between border-b border-[var(--border)] bg-[var(--surface-2)]/70 px-3.5 py-2 text-left text-[12px] font-medium text-[var(--fg-muted)] hover:text-[var(--fg)]"
                   >
@@ -1175,7 +1225,7 @@ export function BoardView({
                         className={`transition-transform ${recapOpen ? "" : "-rotate-90"}`}
                       />
                       <span className="tb-dot tb-dot-ok" />
-                      <span>Verified recently</span>
+                      <span>Recently completed</span>
                       <span className="tb-badge mono h-[18px] px-1.5 text-[10.5px]">
                         {recentVerified.length}
                       </span>
@@ -1186,37 +1236,22 @@ export function BoardView({
                 </div>
               )}
 
-              {groupedInbox.active.length > 0 && (
+              {groupedInbox.needs.length > 0 && groupedInbox.active.length > 0 && (
                 <div className="flex items-center justify-between gap-2 px-4 py-3 text-[12px] text-[var(--fg-muted)]">
                   <span>
-                    {groupedInbox.active.length} active machine{" "}
-                    {groupedInbox.active.length === 1 ? "thread" : "threads"} running quietly
+                    {groupedInbox.active.length} other active{" "}
+                    {groupedInbox.active.length === 1 ? "thread" : "threads"}
                   </span>
                   <button
                     type="button"
-                    onClick={() => setLens("all")}
+                    onClick={() => {
+                      setLens("all");
+                      setStatusPreset("all");
+                    }}
                     className="font-medium text-[var(--accent)] hover:underline"
                   >
                     View all →
                   </button>
-                </div>
-              )}
-
-              {scorecard && (scorecard.verifiedOutcomes > 0 || scorecard.downgradedToPropose) && (
-                <div className="border-t border-[var(--border)] px-4 py-2.5 text-[11.5px] text-[var(--fg-subtle)]">
-                  <div className="mono flex flex-wrap items-center justify-between gap-2">
-                    <span>
-                      {scorecard.verifiedOutcomes} verified
-                      {scorecard.outcomesPerDecision !== null
-                        ? ` · ${scorecard.outcomesPerDecision}× / decision`
-                        : ""}
-                      {scorecard.autoRecovered > 0 ? ` · ${scorecard.autoRecovered} auto-recovered` : ""}
-                      {scorecard.reworkRate > 0 ? ` · ${Math.round(scorecard.reworkRate * 100)}% rework` : ""}
-                    </span>
-                    {scorecard.downgradedToPropose && (
-                      <span className="tb-badge tb-badge-warn">propose-only</span>
-                    )}
-                  </div>
                 </div>
               )}
             </>
@@ -1330,29 +1365,33 @@ export function BoardView({
                     Release
                   </button>
                 )}
-                {!readOnly && Boolean(detailThread.labels["verify_url"]) && detailThread.status !== "completed" && (
-                  <button
-                    type="button"
-                    className="tb-btn tb-btn-sm"
-                    title={`Run live verification probe against ${detailThread.labels["verify_url"]}`}
-                    onClick={async () => {
-                      onActivity("busy", "Running live probe…");
-                      try {
-                        const res = await runBoardAction("verify_probe", {
-                          threadId: detailThread.id,
-                          actor: humanActor,
-                        });
-                        if (!res.ok) throw new Error(res.message);
-                        onActivity("done", res.message);
-                        await reloadDetail(detailThread.id);
-                      } catch (err) {
-                        onActivity("error", err instanceof Error ? err.message : "Probe failed");
-                      }
-                    }}
-                  >
-                    Run probe
-                  </button>
-                )}
+                {!readOnly &&
+                  detailThread.status === "verifying" &&
+                  Boolean(detailThread.labels["verify_url"]) && (
+                    <button
+                      type="button"
+                      className="tb-btn tb-btn-sm"
+                      title={`Run live verification probe against ${detailThread.labels["verify_url"]}`}
+                      onClick={async () => {
+                        onActivity("busy", "Running verification probe…");
+                        try {
+                          const res = await runBoardAction("verify_probe", {
+                            threadId: detailThread.id,
+                            actor: humanActor,
+                          });
+                          if (!res.ok) throw new Error(res.message);
+                          onActivity("done", res.message);
+                          await reloadDetail(detailThread.id);
+                        } catch (err) {
+                          onActivity("error", err instanceof Error ? err.message : "Probe failed");
+                        }
+                      }}
+                    >
+                      {(detailThread.labels["blast"] || "").toLowerCase() === "prod"
+                        ? "Verify probe"
+                        : "Verify & complete"}
+                    </button>
+                  )}
                 {!readOnly && detailThread.status !== "completed" && detailThread.status !== "held" && (
                   <button type="button" className="tb-btn tb-btn-sm" onClick={() => void settleThread("hold")}>
                     Hold

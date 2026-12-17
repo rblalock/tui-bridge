@@ -412,12 +412,30 @@ target = "cmd"
       assert.match(finding.detail || "", /DROP INDEX/);
     }
 
-    // Failing check automatically infers failed status when status header omitted
-    const failedRes = parseBoardBlocks(":::result\n- PASS: lint\n- FAIL: unit tests (exit 1)\n:::");
-    assert.equal(failedRes.blocks[0]?.kind, "result");
-    if (failedRes.blocks[0]?.kind === "result") {
-      assert.equal(failedRes.blocks[0].status, "failed");
-      assert.equal(failedRes.blocks[0].checks[1]?.ok, false);
+    // Failing check ALWAYS forces failed status even if header claims status: verified!
+    const dishonest = parseBoardBlocks(":::result\nstatus: verified\n- PASS: lint\n- FAIL: unit tests (exit 1)\n:::");
+    assert.equal(dishonest.blocks[0]?.kind, "result");
+    if (dishonest.blocks[0]?.kind === "result") {
+      assert.equal(dishonest.blocks[0].status, "failed");
+    }
+
+    // Empty :::result with no checks defaults to pending (never fake verified)
+    const emptyRes = parseBoardBlocks(":::result\ntitle: Draft\n:::");
+    assert.equal(emptyRes.blocks[0]?.kind, "result");
+    if (emptyRes.blocks[0]?.kind === "result") {
+      assert.equal(emptyRes.blocks[0].status, "pending");
+    }
+
+    // Preserves documented ops/outcome fields (target, probe, artifact_url, criteria_met)
+    const opsRes = parseBoardBlocks(
+      ":::result\ncategory: ops\ntarget: acme-api\nprobe: HTTP 200\nartifact_url: https://example.test/report\ncriteria_met: P99 < 200ms\n- [x] probe ok\n:::",
+    );
+    if (opsRes.blocks[0]?.kind === "result") {
+      assert.equal(opsRes.blocks[0].target, "acme-api");
+      assert.equal(opsRes.blocks[0].probe, "HTTP 200");
+      assert.equal(opsRes.blocks[0].url, "https://example.test/report");
+      assert.equal(opsRes.blocks[0].criteriaMet, "P99 < 200ms");
+      assert.equal(opsRes.blocks[0].status, "verified");
     }
 
     // :::steer block parses directive, checkpoint, and budget_min

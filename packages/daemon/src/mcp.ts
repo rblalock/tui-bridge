@@ -1234,8 +1234,38 @@ export class BridgeMcpServer {
           board_schedule: "schedule",
           board_labels: "labels",
         };
+        const ALLOWED_SETTLE_ACTIONS = new Set([
+          "complete",
+          "request_verification",
+          "fail",
+          "release",
+          "hold",
+          "cancel",
+          "reopen",
+        ]);
         const actionId = name === "board_task_settle" ? String(args["action"] || "complete") : actionMap[name]!;
-        const res = await this.store.runAction("board", actionId, args);
+        if (name === "board_task_settle" && !ALLOWED_SETTLE_ACTIONS.has(actionId)) {
+          return {
+            ok: false,
+            data: { error: `Invalid board_task_settle action "${actionId}".` },
+          };
+        }
+        // MCP callers are agent transports: never grant human-operator bypass, strip `force`, and block human-actor spoofing on fenced ops
+        const mcpActor = typeof args["actor"] === "string" ? args["actor"].trim() : "";
+        const humanActor = this.store.board?.config.humanActor?.trim().toLowerCase() || "";
+        if (
+          (name === "board_task_settle" || name === "board_task_claim" || name === "board_task_renew") &&
+          humanActor &&
+          mcpActor.toLowerCase() === humanActor
+        ) {
+          return {
+            ok: false,
+            data: { error: `MCP agents cannot impersonate human operator "${this.store.board?.config.humanActor}". Pass your own agent actor handle.` },
+          };
+        }
+        const safeArgs: Record<string, unknown> = { ...args, __trustedHuman: false };
+        delete safeArgs["force"];
+        const res = await this.store.runAction("board", actionId, safeArgs);
         return { ok: res.ok, data: res.ok ? res.data : { error: res.message, ...(res.data as object) } };
       }
 

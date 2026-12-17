@@ -116,7 +116,7 @@ export const BOARD_SLASH_COMMANDS: SlashCommandSpec[] = [
     usage: "/result",
     description: "Insert a collapsible :::result verifiable proof block",
     kind: "template",
-    insertText: `:::result\ncategory: code\ntitle: Verified outcome\n- [x] pnpm typecheck (exit 0)\n- [x] pnpm test (exit 0)\n:::\n`,
+    insertText: `:::result\ncategory: code\nstatus: pending\ntitle: Outcome proof\n- [ ] <command and observed exit code>\n:::\n`,
   },
   {
     id: "steer",
@@ -241,7 +241,7 @@ interface Props {
   sending: boolean;
   canSubmit?: boolean;
   onSubmit: (body: string, opts: { noSync: boolean }) => Promise<void>;
-  onRunSlashCommand?: (cmd: ParsedSlashCommand) => Promise<void>;
+  onRunSlashCommand?: (cmd: ParsedSlashCommand) => Promise<boolean | void>;
 }
 
 export function BoardComposer({
@@ -367,7 +367,8 @@ export function BoardComposer({
   const applySlashSpec = (spec: SlashCommandSpec) => {
     const next = spec.insertText;
     onChange(next);
-    setDismissedTrigger(null);
+    // Dismiss autocomplete after selection so Enter submits commands like /resume instead of re-selecting
+    setDismissedTrigger(`slash:0:${next.trim()}`);
     window.requestAnimationFrame(() => {
       inputRef.current?.focus();
       inputRef.current?.setSelectionRange(next.length, next.length);
@@ -399,8 +400,10 @@ export function BoardComposer({
     if (mode === "reply" && onRunSlashCommand) {
       const parsedCmd = parseBoardSlashCommand(value);
       if (parsedCmd) {
-        onChange("");
-        await onRunSlashCommand(parsedCmd);
+        const ok = await onRunSlashCommand(parsedCmd);
+        if (ok !== false) {
+          onChange("");
+        }
         return;
       }
     }
