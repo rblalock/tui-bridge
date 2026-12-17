@@ -804,6 +804,19 @@ export function BoardView({
         e.preventDefault();
         setFilterOpen(true);
         window.setTimeout(() => searchInputRef.current?.focus(), 40);
+      } else if (e.key === "b") {
+        e.preventDefault();
+        if (effectiveLens === "briefing") {
+          setLens("all");
+          if (statusPreset === "active") setStatusPreset("all");
+        } else {
+          setLens("briefing");
+          if (channelFilter) onClearChannelFilter();
+          if (filterText) setFilterText("");
+          if (statusPreset !== "active") setStatusPreset("active");
+          if (kindPreset !== "all") setKindPreset("all");
+          onSelectThread(null);
+        }
       } else if (e.key === "r" && effectiveId) {
         e.preventDefault();
         scrollMessagesToBottom("smooth");
@@ -861,11 +874,17 @@ export function BoardView({
   }, [
     flatOrder,
     effectiveId,
+    effectiveLens,
+    statusPreset,
+    kindPreset,
+    channelFilter,
+    filterText,
     selectedThreadId,
     detailThread,
     linkedAgent,
     readOnly,
     onSelectThread,
+    onClearChannelFilter,
     onJumpToAgent,
     onNewDialogOpenChange,
     copyThreadId,

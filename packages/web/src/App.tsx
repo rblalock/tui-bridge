@@ -775,6 +775,7 @@ export function App() {
                   ["Complete thread", ["E"]],
                   ["Hold / reopen", ["S"]],
                   ["Copy thread ID", ["Y"]],
+                  ["Toggle Briefing / All", ["B"]],
                   ["Open filter", ["/"]],
                   ["Flows pan / fit", ["H", "L", "or", "0"]],
                 ] as Array<[string, string[]]>
