@@ -89,6 +89,49 @@ type StatusPreset = "active" | "all" | "held" | "ready" | "completed";
 type KindPreset = "all" | "task" | "proposal" | "discussion";
 type InboxLens = "briefing" | "all";
 
+const STORAGE_LENS_KEY = "tui_bridge_board_lens";
+const STORAGE_COLLAPSED_KEY = "tui_bridge_board_collapsed";
+const STORAGE_RECAP_OPEN_KEY = "tui_bridge_board_recap_open";
+
+function readStoredLens(): InboxLens {
+  try {
+    const saved = localStorage.getItem(STORAGE_LENS_KEY);
+    if (saved === "briefing" || saved === "all") return saved;
+  } catch {
+    // ignore storage errors
+  }
+  return "briefing";
+}
+
+function readStoredCollapsedGroups(): Record<string, boolean> {
+  try {
+    const raw = localStorage.getItem(STORAGE_COLLAPSED_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      const out: Record<string, boolean> = {};
+      for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+        if (typeof v === "boolean") out[k] = v;
+      }
+      return out;
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return {};
+}
+
+function readStoredRecapOpen(): boolean | null {
+  try {
+    const saved = localStorage.getItem(STORAGE_RECAP_OPEN_KEY);
+    if (saved === "true") return true;
+    if (saved === "false") return false;
+  } catch {
+    // ignore storage errors
+  }
+  return null;
+}
+
 export function BoardView({
   channelFilter,
   onClearChannelFilter,
@@ -113,13 +156,40 @@ export function BoardView({
   newDialogOpen,
   onNewDialogOpenChange,
 }: Props) {
-  const [lens, setLens] = useState<InboxLens>("briefing");
+  const [lens, setLens] = useState<InboxLens>(readStoredLens);
   const [filterText, setFilterText] = useState("");
   const [filterOpen, setFilterOpen] = useState(false);
-  const [statusPreset, setStatusPreset] = useState<StatusPreset>("active");
+  const [statusPreset, setStatusPreset] = useState<StatusPreset>(() =>
+    readStoredLens() === "all" ? "all" : "active",
+  );
   const [kindPreset, setKindPreset] = useState<KindPreset>("all");
-  const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({ completed: true });
-  const [recapExpandedOverride, setRecapExpandedOverride] = useState<boolean | null>(null);
+  const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>(readStoredCollapsedGroups);
+  const [recapExpandedOverride, setRecapExpandedOverride] = useState<boolean | null>(readStoredRecapOpen);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_LENS_KEY, lens);
+    } catch {
+      // ignore
+    }
+  }, [lens]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_COLLAPSED_KEY, JSON.stringify(collapsedGroups));
+    } catch {
+      // ignore
+    }
+  }, [collapsedGroups]);
+
+  useEffect(() => {
+    try {
+      if (recapExpandedOverride === null) localStorage.removeItem(STORAGE_RECAP_OPEN_KEY);
+      else localStorage.setItem(STORAGE_RECAP_OPEN_KEY, String(recapExpandedOverride));
+    } catch {
+      // ignore
+    }
+  }, [recapExpandedOverride]);
 
   const [searchResults, setSearchResults] = useState<BoardThread[] | null>(null);
   const [searchTotal, setSearchTotal] = useState<number | null>(null);
@@ -244,16 +314,28 @@ export function BoardView({
 
   const recapOpen = recapExpandedOverride ?? groupedInbox.needs.length === 0;
 
+  const isGroupCollapsed = useCallback(
+    (key: string): boolean => {
+      const explicit = collapsedGroups[key];
+      if (typeof explicit === "boolean") return explicit;
+      if (key === "completed") {
+        return groupedInbox.needs.length > 0 || groupedInbox.active.length > 0;
+      }
+      return false;
+    },
+    [collapsedGroups, groupedInbox.needs.length, groupedInbox.active.length],
+  );
+
   const flatOrder = useMemo(() => {
     if (effectiveLens === "briefing") {
       return [...groupedInbox.needs, ...(recapOpen ? recentVerified : [])];
     }
     return [
-      ...(collapsedGroups["needs"] ? [] : groupedInbox.needs),
-      ...(collapsedGroups["active"] ? [] : groupedInbox.active),
-      ...(collapsedGroups["completed"] ? [] : groupedInbox.completed),
+      ...(isGroupCollapsed("needs") ? [] : groupedInbox.needs),
+      ...(isGroupCollapsed("active") ? [] : groupedInbox.active),
+      ...(isGroupCollapsed("completed") ? [] : groupedInbox.completed),
     ];
-  }, [effectiveLens, groupedInbox, recapOpen, recentVerified, collapsedGroups]);
+  }, [effectiveLens, groupedInbox, recapOpen, recentVerified, isGroupCollapsed]);
 
   const effectiveId =
     selectedThreadId && flatOrder.some((t) => t.id === selectedThreadId)
@@ -778,8 +860,9 @@ export function BoardView({
     return parts.length > 0 ? parts.join(" · ") : "Posts to Board";
   }, [wakeInfo]);
 
+  const defaultStatusForLens: StatusPreset = lens === "all" ? "all" : "active";
   const activeFilterCount =
-    (statusPreset !== "active" ? 1 : 0) +
+    (statusPreset !== defaultStatusForLens ? 1 : 0) +
     (kindPreset !== "all" ? 1 : 0) +
     (channelFilter ? 1 : 0);
 
@@ -934,12 +1017,13 @@ export function BoardView({
 
   const renderGroup = (key: string, label: string, items: BoardThread[], tone: "warn" | "default" = "default") => {
     if (items.length === 0) return null;
-    const isCollapsed = Boolean(collapsedGroups[key]);
+    const isCollapsed = isGroupCollapsed(key);
     return (
       <div key={key}>
         <button
           type="button"
-          onClick={() => setCollapsedGroups((prev) => ({ ...prev, [key]: !prev[key] }))}
+          aria-expanded={!isCollapsed}
+          onClick={() => setCollapsedGroups((prev) => ({ ...prev, [key]: !isCollapsed }))}
           className="flex w-full items-center justify-between border-b border-[var(--border)] bg-[var(--surface-2)]/70 px-3.5 py-2 text-left text-[12px] font-medium text-[var(--fg-muted)] hover:text-[var(--fg)]"
         >
           <span className="inline-flex items-center gap-2">
@@ -1160,7 +1244,12 @@ export function BoardView({
                         <button
                           key={st}
                           type="button"
-                          onClick={() => setStatusPreset(st)}
+                          onClick={() => {
+                            setStatusPreset(st);
+                            if (st === "completed") {
+                              setCollapsedGroups((prev) => ({ ...prev, completed: false }));
+                            }
+                          }}
                           className={`tb-btn tb-btn-sm ${statusPreset === st ? "tb-btn-tonal" : ""}`}
                         >
                           {st}
@@ -1190,7 +1279,7 @@ export function BoardView({
             <span className="mono text-[11px] text-[var(--fg-subtle)]">
               {effectiveLens === "briefing"
                 ? `${groupedInbox.needs.length} decision${groupedInbox.needs.length === 1 ? "" : "s"}`
-                : `${flatOrder.length} ${flatOrder.length === 1 ? "thread" : "threads"}`}
+                : `${filteredThreads.length} ${filteredThreads.length === 1 ? "thread" : "threads"}`}
             </span>
           </div>
         </header>
@@ -1274,7 +1363,7 @@ export function BoardView({
                 </div>
               )}
             </>
-          ) : flatOrder.length === 0 ? (
+          ) : filteredThreads.length === 0 ? (
             <div className="px-4 py-10 text-center text-[13px] text-[var(--fg-muted)]">
               No matching threads.
             </div>
@@ -1285,9 +1374,9 @@ export function BoardView({
               {renderGroup("completed", "Completed", groupedInbox.completed)}
             </>
           )}
-          {effectiveLens === "all" && searchTotal !== null && searchTotal > flatOrder.length && (
+          {effectiveLens === "all" && searchTotal !== null && searchTotal > filteredThreads.length && (
             <div className="mono px-4 py-2.5 text-[11px] text-[var(--fg-subtle)]">
-              Showing {flatOrder.length} of {searchTotal} matches
+              Showing {filteredThreads.length} of {searchTotal} matches
             </div>
           )}
         </div>
