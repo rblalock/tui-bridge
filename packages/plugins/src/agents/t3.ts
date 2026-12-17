@@ -381,6 +381,65 @@ export const t3Plugin = definePlugin({
         return openExternalUrl(url);
       },
     },
+    start: {
+      id: "start",
+      description: "Start a new T3 Code thread in a project via `t3 thread start`",
+      mutating: true,
+      inputSchema: {
+        type: "object",
+        properties: {
+          project: { type: "string", description: "Project ID or workspace path" },
+          message: { type: "string", description: "Initial prompt message for the new thread" },
+          title: { type: "string", description: "Optional thread title" },
+          provider: { type: "string", description: "Optional provider instance ID (requires model)" },
+          model: { type: "string", description: "Optional model slug (requires provider)" },
+        },
+        required: ["project", "message"],
+      },
+      async run(ctx, args) {
+        const project = String(args["project"] || "").trim();
+        const message = String(args["message"] || "").trim();
+        const title = String(args["title"] || "").trim();
+        const provider = String(args["provider"] || "").trim();
+        const model = String(args["model"] || "").trim();
+        if (!project || !message) {
+          return { ok: false, message: "Missing project or message" };
+        }
+        const cliArgs = ["thread", "start", "--json"];
+        if (title) cliArgs.push("--title", title);
+        if (provider && model) cliArgs.push("--provider", provider, "--model", model);
+        cliArgs.push(project, message);
+
+        const bin = resolveT3Bin();
+        const res = await safeExec(bin, cliArgs, { timeoutMs: 20_000 });
+        if (!res.ok) {
+          return {
+            ok: false,
+            message: res.stderr.trim() || res.stdout.trim() || `t3 thread start failed for ${project}`,
+          };
+        }
+        let threadId = "";
+        const rawOut = res.stdout.trim();
+        try {
+          const parsed = JSON.parse(rawOut) as Record<string, unknown>;
+          threadId = String(parsed["threadId"] || parsed["thread_id"] || parsed["id"] || "").trim();
+        } catch {
+          const m = /([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i.exec(rawOut);
+          threadId = m?.[1] || rawOut.split(/\s+/)[0] || "";
+        }
+        return {
+          ok: true,
+          message: threadId ? `Started T3 thread ${threadId} on ${ctx.host}` : `Started T3 thread on ${ctx.host}`,
+          refresh: true,
+          data: {
+            threadId,
+            project,
+            host: ctx.host,
+            stdout: rawOut,
+          },
+        };
+      },
+    },
     send: {
       id: "send",
       description: "Send a message to a T3 Code thread via `t3 thread send` (queues safely without interrupting a busy turn)",
@@ -476,6 +535,227 @@ export const t3Plugin = definePlugin({
           };
         } catch (err) {
           return { ok: false, message: err instanceof Error ? err.message : "Failed reading T3 messages" };
+        } finally {
+          db?.close();
+        }
+      },
+    },
+    read_trace: {
+      id: "read_trace",
+      description: "Read structured plan tasks, activity ledger items, checkpoints, and sub-agents for a T3 Code thread",
+      mutating: false,
+      inputSchema: {
+        type: "object",
+        properties: { sessionId: { type: "string" }, limit: { type: "number" } },
+        required: ["sessionId"],
+      },
+      run(_ctx, args) {
+        const tid = String(args["sessionId"] || args["threadId"] || args["target"] || "").trim();
+        const limit = Math.min(60, Math.max(10, Number(args["limit"] || 30)));
+        const file = dbPath();
+        if (!tid || !existsSync(file)) {
+          return { ok: false, message: "T3 Code database or thread id unavailable" };
+        }
+        let db: DatabaseSync | null = null;
+        try {
+          db = new DatabaseSync(file, { readOnly: true });
+
+          // 1. Latest task checklist / plan
+          let plan: {
+            status: string;
+            kind: string;
+            steps: Array<{ id: string; text: string; status: string }>;
+          } | null = null;
+          try {
+            const planRow = db
+              .prepare(
+                `SELECT kind, status, payload_json
+                 FROM orchestration_v2_projection_plans
+                 WHERE thread_id = ?
+                 ORDER BY rowid DESC
+                 LIMIT 1`,
+              )
+              .get(tid) as Record<string, unknown> | undefined;
+            if (planRow && typeof planRow["payload_json"] === "string") {
+              const p = JSON.parse(planRow["payload_json"]) as Record<string, unknown>;
+              const rawSteps = Array.isArray(p["steps"]) ? p["steps"] : [];
+              plan = {
+                kind: String(planRow["kind"] || "todo_list"),
+                status: String(planRow["status"] || "active"),
+                steps: rawSteps.map((s, idx) => {
+                  const obj = (s && typeof s === "object" ? s : {}) as Record<string, unknown>;
+                  return {
+                    id: String(obj["id"] || `step-${idx}`),
+                    text: String(obj["text"] || obj["title"] || "").trim(),
+                    status: String(obj["status"] || "pending"),
+                  };
+                }),
+              };
+            }
+          } catch {
+            // Optional table on older T3 versions
+          }
+
+          // 2. Activity ledger (tool calls, file changes, commands, reasoning, subagents)
+          const items: Array<{
+            id: string;
+            type: string;
+            status: string;
+            title: string;
+            detail: string;
+            updatedAt: number;
+          }> = [];
+          try {
+            const itemRows = db
+              .prepare(
+                `SELECT turn_item_id, type, status, updated_at, payload_json
+                 FROM orchestration_v2_projection_turn_items
+                 WHERE thread_id = ?
+                   AND type IN ('command_execution', 'file_change', 'file_search', 'web_search', 'dynamic_tool', 'reasoning', 'subagent', 'error')
+                 ORDER BY ordinal DESC
+                 LIMIT ?`,
+              )
+              .all(tid, limit) as Array<Record<string, unknown>>;
+            for (const r of itemRows) {
+              let p: Record<string, unknown> = {};
+              if (typeof r["payload_json"] === "string" && r["payload_json"]) {
+                try {
+                  p = JSON.parse(r["payload_json"]) as Record<string, unknown>;
+                } catch {
+                  p = {};
+                }
+              }
+              const type = String(r["type"] || "tool");
+              const rawTitle = String(p["title"] || p["toolName"] || p["fileName"] || type).trim();
+              let detail = "";
+              if (type === "file_change") {
+                detail = String(p["fileName"] || "").trim();
+              } else if (type === "command_execution") {
+                const inp = p["input"];
+                detail = typeof inp === "string" ? inp : inp ? JSON.stringify(inp) : "";
+              } else if (type === "reasoning") {
+                detail = String(p["text"] || "").trim();
+              } else if (type === "dynamic_tool") {
+                detail = String(p["toolName"] || "").trim();
+              } else if (typeof p["text"] === "string") {
+                detail = p["text"].trim();
+              }
+              items.push({
+                id: String(r["turn_item_id"] || ""),
+                type,
+                status: String(r["status"] || "completed"),
+                title: rawTitle.slice(0, 120),
+                detail: detail.replace(/\s+/g, " ").trim().slice(0, 220),
+                updatedAt: parseIsoMs(r["updated_at"]),
+              });
+            }
+          } catch {
+            // Optional table on older T3 versions
+          }
+
+          // 3. Checkpoints
+          const checkpoints: Array<{
+            id: string;
+            ordinal: number;
+            status: string;
+            capturedAt: number;
+            files: string[];
+          }> = [];
+          try {
+            const cpRows = db
+              .prepare(
+                `SELECT checkpoint_id, ordinal_within_scope, status, captured_at, payload_json
+                 FROM orchestration_v2_projection_checkpoints
+                 WHERE thread_id = ?
+                 ORDER BY ordinal_within_scope DESC
+                 LIMIT 14`,
+              )
+              .all(tid) as Array<Record<string, unknown>>;
+            for (const c of cpRows) {
+              let files: string[] = [];
+              if (typeof c["payload_json"] === "string" && c["payload_json"]) {
+                try {
+                  const cp = JSON.parse(c["payload_json"]) as Record<string, unknown>;
+                  if (Array.isArray(cp["files"])) {
+                    files = cp["files"]
+                      .map((f) =>
+                        typeof f === "string"
+                          ? f
+                          : f && typeof f === "object"
+                            ? String((f as Record<string, unknown>)["path"] || (f as Record<string, unknown>)["fileName"] || "")
+                            : "",
+                      )
+                      .filter(Boolean)
+                      .slice(0, 8);
+                  }
+                } catch {
+                  files = [];
+                }
+              }
+              checkpoints.push({
+                id: String(c["checkpoint_id"] || ""),
+                ordinal: Number(c["ordinal_within_scope"] || 0),
+                status: String(c["status"] || "ready"),
+                capturedAt: parseIsoMs(c["captured_at"]),
+                files,
+              });
+            }
+          } catch {
+            // Optional table on older T3 versions
+          }
+
+          // 4. Sub-agents
+          const subagents: Array<{
+            id: string;
+            label: string;
+            role: string;
+            provider: string;
+            status: string;
+          }> = [];
+          try {
+            const subRows = db
+              .prepare(
+                `SELECT subagent_id, provider, status, payload_json
+                 FROM orchestration_v2_projection_subagents
+                 WHERE thread_id = ?
+                 ORDER BY rowid DESC
+                 LIMIT 20`,
+              )
+              .all(tid) as Array<Record<string, unknown>>;
+            for (const s of subRows) {
+              let sp: Record<string, unknown> = {};
+              if (typeof s["payload_json"] === "string" && s["payload_json"]) {
+                try {
+                  sp = JSON.parse(s["payload_json"]) as Record<string, unknown>;
+                } catch {
+                  sp = {};
+                }
+              }
+              subagents.push({
+                id: String(s["subagent_id"] || ""),
+                label: String(sp["title"] || sp["role"] || s["provider"] || "subagent"),
+                role: String(sp["role"] || ""),
+                provider: String(s["provider"] || ""),
+                status: String(s["status"] || "completed"),
+              });
+            }
+          } catch {
+            // Optional table on older T3 versions
+          }
+
+          return {
+            ok: true,
+            message: `Loaded T3 trace (${items.length} items, ${checkpoints.length} checkpoints)`,
+            data: {
+              threadId: tid,
+              plan,
+              items,
+              checkpoints,
+              subagents,
+            },
+          };
+        } catch (err) {
+          return { ok: false, message: err instanceof Error ? err.message : "Failed reading T3 trace" };
         } finally {
           db?.close();
         }

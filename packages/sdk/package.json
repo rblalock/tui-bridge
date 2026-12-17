@@ -3,7 +3,8 @@
   "version": "0.2.0",
   "type": "module",
   "exports": {
-    ".": "./src/index.ts"
+    ".": "./src/index.ts",
+    "./browser": "./src/browser.ts"
   },
   "scripts": {
     "build": "tsc -p tsconfig.json --noEmit"

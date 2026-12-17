@@ -1,0 +1,17 @@
+{
+  "name": "TUI Bridge",
+  "short_name": "TUI Bridge",
+  "description": "Coordination Board and multi-machine AI agent fleet command center",
+  "start_url": "/board",
+  "display": "standalone",
+  "background_color": "#0b0d10",
+  "theme_color": "#0b0d10",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

@@ -92,6 +92,52 @@ function waitLabel(detail: string): string {
   return "Waiting for your response";
 }
 
+const DEVIN_SESSION_ID_RE = /^(?:devin-)?([0-9a-fA-F]{8,64})$/;
+
+function detectDevinDesktopScheme(config: Record<string, unknown>): "devin-next" | "devin" | null {
+  const configured = String(config["desktopScheme"] || config["desktop_scheme"] || "").trim().toLowerCase();
+  if (configured === "web" || configured === "none" || configured === "false") return null;
+  if (configured === "devin-next" || configured === "devin") return configured;
+
+  if (process.platform === "darwin") {
+    if (existsSync("/Applications/Devin - Next.app")) return "devin-next";
+    if (existsSync("/Applications/Devin.app")) return "devin";
+    return null;
+  }
+  if (
+    existsSync("/usr/share/applications/devin-desktop-next-url-handler.desktop") ||
+    existsSync("/opt/devin-desktop-next")
+  ) {
+    return "devin-next";
+  }
+  if (
+    existsSync("/usr/share/applications/devin-desktop-url-handler.desktop") ||
+    existsSync("/opt/devin-desktop")
+  ) {
+    return "devin";
+  }
+  return null;
+}
+
+function buildDevinSessionUrls(
+  rawUrl: unknown,
+  sid: string,
+  desktopScheme: "devin-next" | "devin" | null,
+): { primaryUrl: string; webUrl: string; isDesktop: boolean } {
+  const webUrl =
+    typeof rawUrl === "string" && rawUrl.startsWith("https://")
+      ? rawUrl
+      : `https://app.devin.ai/sessions/${sid}`;
+  if (desktopScheme && DEVIN_SESSION_ID_RE.test(sid)) {
+    return {
+      primaryUrl: `${desktopScheme}://session/${sid}`,
+      webUrl,
+      isDesktop: true,
+    };
+  }
+  return { primaryUrl: webUrl, webUrl, isDesktop: false };
+}
+
 function formatPrSummary(prs: unknown): string {
   if (!Array.isArray(prs) || prs.length === 0) return "";
   const first = prs[0] as { pr_url?: string; pr_state?: string } | undefined;
@@ -210,10 +256,8 @@ export const devinPlugin = definePlugin({
             isLive = true;
           }
 
-          const href =
-            typeof s["url"] === "string" && s["url"].startsWith("https://")
-              ? s["url"]
-              : `https://app.devin.ai/sessions/${sid}`;
+          const desktopScheme = detectDevinDesktopScheme(ctx.config);
+          const { primaryUrl: href, webUrl, isDesktop } = buildDevinSessionUrls(s["url"], sid, desktopScheme);
 
           const prSummary = formatPrSummary(s["pull_requests"]);
           const acus = typeof s["acus_consumed"] === "number" && s["acus_consumed"] > 0
@@ -280,10 +324,21 @@ export const devinPlugin = definePlugin({
               {
                 id: "open",
                 pluginId: "agents-devin",
-                label: "Open in Devin",
+                label: isDesktop ? "Open in Devin Desktop" : "Open in Devin",
                 args: { url: href },
                 mutating: true,
               },
+              ...(isDesktop
+                ? [
+                    {
+                      id: "open_web",
+                      pluginId: "agents-devin",
+                      label: "Open on web",
+                      args: { url: webUrl },
+                      mutating: true,
+                    },
+                  ]
+                : []),
               {
                 id: "send",
                 pluginId: "agents-devin",
@@ -311,7 +366,20 @@ export const devinPlugin = definePlugin({
   actions: {
     open: {
       id: "open",
-      description: "Open a Devin session in the browser",
+      description: "Open a Devin session in Devin Desktop (when installed) or the browser",
+      mutating: true,
+      inputSchema: {
+        type: "object",
+        properties: { url: { type: "string" } },
+        required: ["url"],
+      },
+      async run(_ctx, args) {
+        return openExternalUrl(String(args["url"] || "https://app.devin.ai"));
+      },
+    },
+    open_web: {
+      id: "open_web",
+      description: "Open a Devin session in the web browser (app.devin.ai)",
       mutating: true,
       inputSchema: {
         type: "object",

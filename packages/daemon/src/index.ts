@@ -3,6 +3,20 @@ export { BridgeStore, signStandardWebhook, type RemoteActionDispatcher } from ".
 export { BridgeMcpServer } from "./mcp.ts";
 export { BridgeDaemon, resolveCorsOrigin } from "./server.ts";
 export {
+  resolveWebAuth,
+  checkWebCsrf,
+  resolveSafeMediaPath,
+  resolveWebDistDir,
+  type WebAuthMode,
+  type WebAuthResult,
+} from "./web.ts";
+export {
+  findOmarchyCurrentDir,
+  loadOmarchyWebTheme,
+  watchOmarchyWebTheme,
+  webThemeFromOmarchyToml,
+} from "./omarchy-theme.ts";
+export {
   BoardEngine,
   checkBoardWriterLock,
   createHttpXorSqlTransport,

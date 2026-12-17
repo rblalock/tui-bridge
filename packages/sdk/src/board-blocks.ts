@@ -363,3 +363,45 @@ export function buildChoiceReplyPayload(
     },
   };
 }
+
+export interface BoardReviewNote {
+  section: string;
+  severity?: "blocking" | "suggestion" | "nit";
+  note: string;
+}
+
+export function buildReviewReplyPayload(
+  block: BoardReviewBlock,
+  verdict: "approve" | "request_changes" | "comment",
+  comments: BoardReviewNote[] = [],
+): { body: string; data: Record<string, unknown> } {
+  const clean = comments
+    .map((c) => ({
+      section: c.section.trim(),
+      ...(c.severity ? { severity: c.severity } : {}),
+      note: c.note.trim(),
+    }))
+    .filter((c) => c.note.length > 0);
+  const heading =
+    verdict === "approve"
+      ? `Approved review **${block.title}**`
+      : verdict === "request_changes"
+        ? `Requested changes on review **${block.title}**`
+        : `Review notes on **${block.title}**`;
+  const lines = clean.map((c) => {
+    const sev = c.severity ? `[${c.severity}] ` : "";
+    return `- **${c.section}**: ${sev}${c.note}`;
+  });
+  const body = lines.length > 0 ? `${heading}:\n${lines.join("\n")}` : heading;
+  return {
+    body,
+    data: {
+      blockResponse: {
+        kind: "review",
+        title: block.title,
+        verdict,
+        comments: clean,
+      },
+    },
+  };
+}

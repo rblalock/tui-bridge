@@ -1,0 +1,1391 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { AgentItem, BoardThread, MachineInfo } from "@tui-bridge/sdk/browser";
+import { runPluginAction, type T3TraceData } from "../lib/api.ts";
+import { formatRelativeAge, isThreadNeedsYou, modKeyParts } from "../lib/format.ts";
+import {
+  AlertIcon,
+  CheckCircleIcon,
+  CheckIcon,
+  ClockIcon,
+  ExternalIcon,
+  FlowIcon,
+  SendIcon,
+  SpinnerIcon,
+} from "./Icons.tsx";
+import { MarkdownProse } from "./MarkdownProse.tsx";
+
+interface Props {
+  mode: "fleet" | "flows";
+  onSwitchMode: (mode: "fleet" | "flows") => void;
+  hubHost: string;
+  humanActor: string;
+  agents: AgentItem[];
+  recentAgents: AgentItem[];
+  machines: MachineInfo[];
+  threads: BoardThread[];
+  readOnly: boolean;
+  selectedAgentId: string | null;
+  onSelectAgent: (id: string | null) => void;
+  onOpenThread: (threadId: string) => void;
+  onActivity: (kind: "busy" | "done" | "error", label: string) => void;
+}
+
+function sendPluginForAgent(agent: AgentItem): { pluginId: string; actionId: string; readAction?: string } | null {
+  if (agent.kind === "t3") return { pluginId: "agents-t3", actionId: "send", readAction: "read_output" };
+  if (agent.kind === "herdr") return { pluginId: "agents-herdr", actionId: "send", readAction: "read_terminal" };
+  if (agent.kind === "rex") return { pluginId: "agents-rex", actionId: "send", readAction: "capture" };
+  if (agent.kind === "devin") return { pluginId: "agents-devin", actionId: "send" };
+  return null;
+}
+
+function webFallbackUrlForAgent(agent: AgentItem): string | null {
+  const webAct = agent.actions?.find((a) => a.id === "open_web");
+  const u = webAct?.args?.["url"];
+  return typeof u === "string" && u.startsWith("https://") ? u : null;
+}
+
+function openLabelForAgent(agent: AgentItem, short = false): string {
+  const byKind: Record<string, string> = {
+    t3: "T3",
+    grok: "Grok Bot",
+    herdr: "Herdr",
+    rex: "Rex",
+    devin: "Devin",
+    "cursor-cloud": "Cursor",
+  };
+  const target = byKind[agent.kind] || agent.kindLabel.split(" · ")[0] || "app";
+  return short ? `Open ${target}` : `Open in ${target}`;
+}
+
+function traceTypeLabel(type: string): { label: string; tone: string } {
+  if (type === "file_change") return { label: "Edit", tone: "tb-badge-accent" };
+  if (type === "command_execution") return { label: "Shell", tone: "" };
+  if (type === "reasoning") return { label: "Thinking", tone: "" };
+  if (type === "subagent") return { label: "Sub-agent", tone: "tb-badge-accent" };
+  if (type === "web_search" || type === "file_search") return { label: "Search", tone: "" };
+  if (type === "error") return { label: "Error", tone: "tb-badge-warn" };
+  return { label: "Tool", tone: "" };
+}
+
+function statusMeta(agent: AgentItem): {
+  label: string;
+  badgeClass: string;
+  edgeColor: string;
+  dashed: boolean;
+} {
+  if (agent.status === "blocked") {
+    return {
+      label: "Approval needed",
+      badgeClass: "tb-badge tb-badge-warn",
+      edgeColor: "var(--warn)",
+      dashed: true,
+    };
+  }
+  if (agent.status === "working") {
+    return {
+      label: "Working",
+      badgeClass: "tb-badge tb-badge-accent",
+      edgeColor: "var(--accent)",
+      dashed: false,
+    };
+  }
+  if (agent.status === "review") {
+    return {
+      label: "Ready",
+      badgeClass: "tb-badge",
+      edgeColor: "var(--border-strong)",
+      dashed: false,
+    };
+  }
+  if (agent.status === "done") {
+    return {
+      label: "Done",
+      badgeClass: "tb-badge tb-badge-ok",
+      edgeColor: "var(--ok)",
+      dashed: false,
+    };
+  }
+  return {
+    label: agent.statusLabel || "Idle",
+    badgeClass: "tb-badge",
+    edgeColor: "var(--border-strong)",
+    dashed: false,
+  };
+}
+
+export function FleetView({
+  mode,
+  onSwitchMode,
+  hubHost,
+  humanActor,
+  agents,
+  recentAgents,
+  machines,
+  threads,
+  readOnly,
+  selectedAgentId,
+  onSelectAgent,
+  onOpenThread,
+  onActivity,
+}: Props) {
+  const [hostFilter, setHostFilter] = useState<string>("all");
+  const [expandedId, setExpandedId] = useState<string | null>(selectedAgentId);
+  const [showRecent, setShowRecent] = useState(false);
+
+  const [zoom, setZoom] = useState(1);
+  const [pan, setPan] = useState({ x: 24, y: 20 });
+  const [isPanning, setIsPanning] = useState(false);
+  const viewportRef = useRef<HTMLDivElement>(null);
+  const promptInputRef = useRef<HTMLTextAreaElement>(null);
+  const dragRef = useRef<{
+    pointerId: number;
+    startX: number;
+    startY: number;
+    originX: number;
+    originY: number;
+    moved: boolean;
+  } | null>(null);
+  const suppressNextClickRef = useRef(false);
+  const hasAutoFittedRef = useRef(false);
+  const sendKeyParts = useMemo(() => modKeyParts("Enter"), []);
+
+  const [peekText, setPeekText] = useState<string>("");
+  const [loadingPeek, setLoadingPeek] = useState(false);
+  const [inspectorTab, setInspectorTab] = useState<"reply" | "activity" | "checkpoints">("reply");
+  const [traceData, setTraceData] = useState<T3TraceData | null>(null);
+  const [loadingTrace, setLoadingTrace] = useState(false);
+  const [prompt, setPrompt] = useState("");
+  const [sending, setSending] = useState(false);
+
+  const childMap = useMemo(() => {
+    const map = new Map<string, AgentItem[]>();
+    for (const a of agents) {
+      if (a.parentId) {
+        const list = map.get(a.parentId) ?? [];
+        list.push(a);
+        map.set(a.parentId, list);
+      }
+    }
+    return map;
+  }, [agents]);
+
+  const threadBySessionId = useMemo(() => {
+    const map = new Map<string, BoardThread>();
+    for (const t of threads) {
+      if (t.status === "completed" || t.status === "canceled") continue;
+      const sid = t.labels["t3_thread"] || t.labels["session_id"];
+      if (sid) map.set(sid, t);
+    }
+    return map;
+  }, [threads]);
+
+  const leadAgents = useMemo(() => {
+    return agents
+      .filter((a) => !a.parentId)
+      .filter((a) => hostFilter === "all" || a.host === hostFilter);
+  }, [agents, hostFilter]);
+
+  const agentNeedsAction = useCallback(
+    (a: AgentItem) => {
+      if (a.status === "blocked") return true;
+      const linked = a.jump?.sessionId ? threadBySessionId.get(a.jump.sessionId) : null;
+      return Boolean(linked && isThreadNeedsYou(linked, humanActor));
+    },
+    [threadBySessionId, humanActor],
+  );
+
+  const waiting = leadAgents.filter(agentNeedsAction);
+  const running = leadAgents.filter((a) => !agentNeedsAction(a) && a.status === "working");
+  const readyIdle = leadAgents.filter((a) => !agentNeedsAction(a) && a.status !== "working");
+  const filteredRecent = recentAgents.filter((a) => hostFilter === "all" || a.host === hostFilter);
+
+  const selected = useMemo(() => {
+    const all = [...agents, ...recentAgents];
+    return all.find((a) => a.id === selectedAgentId) ?? leadAgents[0] ?? filteredRecent[0] ?? null;
+  }, [agents, recentAgents, selectedAgentId, leadAgents, filteredRecent]);
+
+  const linkedThread = useMemo(() => {
+    if (!selected?.jump?.sessionId) return null;
+    return threadBySessionId.get(selected.jump.sessionId) ?? null;
+  }, [selected, threadBySessionId]);
+
+  const fetchPeek = useCallback(
+    async (agent: AgentItem) => {
+      const spec = sendPluginForAgent(agent);
+      if (!spec?.readAction || !agent.jump?.sessionId) {
+        setPeekText(agent.lastTurnSummary || agent.latest || agent.activity || "");
+        return;
+      }
+      setLoadingPeek(true);
+      onActivity("busy", `Reading output from ${agent.host}…`);
+      try {
+        const res = await runPluginAction(
+          spec.pluginId,
+          spec.readAction,
+          { sessionId: agent.jump.sessionId, target: agent.jump.sessionId, lines: 12 },
+          agent.host,
+        );
+        const data = (res.data ?? {}) as { output?: string };
+        setPeekText(data.output || agent.lastTurnSummary || res.message || "");
+        onActivity("done", "Output updated");
+      } catch {
+        setPeekText(agent.lastTurnSummary || agent.latest || "");
+        onActivity("error", "Could not fetch output");
+      } finally {
+        setLoadingPeek(false);
+      }
+    },
+    [onActivity],
+  );
+
+  // Canvas geometry for Flows (max 3 columns per row so Fit stays crisp ~85-100% instead of 45%)
+  const flowAgents = useMemo(() => leadAgents.slice(0, 6), [leadAgents]);
+  const flowCols = Math.max(1, Math.min(3, flowAgents.length));
+  const flowRows = Math.max(1, Math.ceil(flowAgents.length / flowCols));
+  const flowCardW = 268;
+  const flowGapX = 24;
+  const flowRowGapY = 260;
+  const flowCanvasW = Math.max(640, flowCols * flowCardW + (flowCols + 1) * flowGapX);
+  const flowCanvasH = 176 + flowRows * flowRowGapY + 40;
+
+  const fitCanvasToView = useCallback(() => {
+    const vp = viewportRef.current;
+    if (!vp) return;
+    const vw = vp.clientWidth;
+    const vh = vp.clientHeight;
+    if (vw <= 0 || vh <= 0) return;
+    const padX = 36;
+    const padY = 48;
+    const fitZoom = Math.min(1, Math.max(0.45, Math.min((vw - padX * 2) / flowCanvasW, (vh - padY * 2) / flowCanvasH)));
+    const roundedZoom = Number(fitZoom.toFixed(2));
+    const centeredX = Math.round((vw - flowCanvasW * roundedZoom) / 2);
+    const centeredY = Math.max(20, Math.round((vh - flowCanvasH * roundedZoom) / 2) - 12);
+    setZoom(roundedZoom);
+    setPan({ x: centeredX, y: centeredY });
+  }, [flowCanvasW, flowCanvasH]);
+
+  useEffect(() => {
+    if (mode !== "flows") {
+      hasAutoFittedRef.current = false;
+      return;
+    }
+    if (!hasAutoFittedRef.current && flowAgents.length > 0) {
+      hasAutoFittedRef.current = true;
+      const frame = window.requestAnimationFrame(() => fitCanvasToView());
+      return () => window.cancelAnimationFrame(frame);
+    }
+  }, [mode, flowAgents.length, fitCanvasToView]);
+
+  // Native non-passive wheel listener on Flows viewport for smooth wheel-pan + Ctrl/pinch zoom
+  useEffect(() => {
+    if (mode !== "flows") return;
+    const vp = viewportRef.current;
+    if (!vp) return;
+    const onWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      if (e.ctrlKey || e.metaKey) {
+        const rect = vp.getBoundingClientRect();
+        const cursorX = e.clientX - rect.left;
+        const cursorY = e.clientY - rect.top;
+        const factor = e.deltaY < 0 ? 1.09 : 1 / 1.09;
+        setZoom((prevZoom) => {
+          const nextZoom = Math.min(1.5, Math.max(0.4, Number((prevZoom * factor).toFixed(3))));
+          const ratio = nextZoom / prevZoom;
+          setPan((prevPan) => ({
+            x: Math.round(cursorX - (cursorX - prevPan.x) * ratio),
+            y: Math.round(cursorY - (cursorY - prevPan.y) * ratio),
+          }));
+          return nextZoom;
+        });
+      } else {
+        setPan((prev) => ({
+          x: prev.x - e.deltaX,
+          y: prev.y - e.deltaY,
+        }));
+      }
+    };
+    vp.addEventListener("wheel", onWheel, { passive: false });
+    return () => vp.removeEventListener("wheel", onWheel);
+  }, [mode]);
+
+  // Superhuman / hjkl keyboard shortcuts for Fleet & Flows
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const inInput =
+        target?.tagName === "INPUT" ||
+        target?.tagName === "TEXTAREA" ||
+        target?.tagName === "SELECT" ||
+        target?.isContentEditable;
+      if (e.key === "Escape" && inInput) {
+        target?.blur();
+        return;
+      }
+      if (inInput || e.metaKey || e.ctrlKey || e.altKey) return;
+
+      const list = mode === "flows" ? flowAgents : [...waiting, ...running, ...readyIdle];
+      if ((e.key === "j" || e.key === "ArrowDown" || (mode === "flows" && (e.key === "l" || e.key === "ArrowRight"))) && list.length > 0) {
+        e.preventDefault();
+        const curIdx = list.findIndex((a) => a.id === selected?.id);
+        const next = list[Math.min(list.length - 1, curIdx + 1)];
+        if (next) onSelectAgent(next.id);
+      } else if ((e.key === "k" || e.key === "ArrowUp" || (mode === "flows" && (e.key === "h" || e.key === "ArrowLeft"))) && list.length > 0) {
+        e.preventDefault();
+        const curIdx = list.findIndex((a) => a.id === selected?.id);
+        const prev = list[Math.max(0, curIdx <= 0 ? 0 : curIdx - 1)];
+        if (prev) onSelectAgent(prev.id);
+      } else if (e.key === "p" && selected) {
+        e.preventDefault();
+        void fetchPeek(selected);
+      } else if (e.key === "r" && selected) {
+        e.preventDefault();
+        promptInputRef.current?.focus();
+      } else if (mode === "flows" && (e.key === "+" || e.key === "=")) {
+        e.preventDefault();
+        setZoom((z) => Math.min(1.5, Number((z + 0.1).toFixed(2))));
+      } else if (mode === "flows" && e.key === "-") {
+        e.preventDefault();
+        setZoom((z) => Math.max(0.4, Number((z - 0.1).toFixed(2))));
+      } else if (mode === "flows" && (e.key === "0" || e.key === "f")) {
+        e.preventDefault();
+        fitCanvasToView();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [mode, flowAgents, waiting, running, readyIdle, selected, onSelectAgent, fetchPeek, fitCanvasToView]);
+
+  const fetchTrace = useCallback(async (agent: AgentItem) => {
+    if (agent.kind !== "t3" || !agent.jump?.sessionId) {
+      setTraceData(null);
+      return;
+    }
+    setLoadingTrace(true);
+    try {
+      const res = await runPluginAction(
+        "agents-t3",
+        "read_trace",
+        { sessionId: agent.jump.sessionId, limit: 30 },
+        agent.host,
+      );
+      if (res.ok && res.data && typeof res.data === "object") {
+        setTraceData(res.data as T3TraceData);
+      }
+    } catch {
+      // keep previous trace on transient error
+    } finally {
+      setLoadingTrace(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!selected) {
+      setPeekText("");
+      setTraceData(null);
+      return;
+    }
+    setPeekText(selected.lastTurnSummary || selected.latest || selected.activity || "");
+    if (selected.kind !== "t3") {
+      setInspectorTab("reply");
+      setTraceData(null);
+    } else if (inspectorTab !== "reply") {
+      void fetchTrace(selected);
+    }
+  }, [selected?.id]);
+
+  useEffect(() => {
+    if (selected?.kind === "t3" && inspectorTab !== "reply") {
+      void fetchTrace(selected);
+    }
+  }, [inspectorTab, selected?.id, fetchTrace]);
+
+  const handleSend = async () => {
+    if (!selected || !prompt.trim()) return;
+    const spec = sendPluginForAgent(selected);
+    if (!spec || !selected.jump?.sessionId) {
+      onActivity("error", "Direct send is unavailable for this agent");
+      return;
+    }
+    setSending(true);
+    onActivity("busy", `Sending prompt to ${selected.name}…`);
+    try {
+      const sendAction = selected.actions?.find((a) => a.id === spec.actionId);
+      const extraArgs = (sendAction?.args ?? {}) as Record<string, unknown>;
+      const targetHost = selected.host === "cloud" ? undefined : selected.host;
+      const res = await runPluginAction(
+        spec.pluginId,
+        spec.actionId,
+        { ...extraArgs, sessionId: selected.jump.sessionId, text: prompt.trim() },
+        targetHost,
+      );
+      if (!res.ok) throw new Error(res.message);
+      setPrompt("");
+      onActivity("done", `Sent to ${selected.name}`);
+      await fetchPeek(selected);
+    } catch (err) {
+      onActivity("error", err instanceof Error ? err.message : "Failed to send prompt");
+    } finally {
+      setSending(false);
+    }
+  };
+
+  const renderInspector = () => (
+    <aside className="tb-panel flex min-h-0 flex-col">
+      {!selected ? (
+        <div className="flex flex-1 items-center justify-center p-6 text-center text-[13px] text-[var(--fg-muted)]">
+          Select an agent to inspect live output or send a prompt.
+        </div>
+      ) : (
+        <>
+          <div className="border-b border-[var(--border)] px-4 py-3">
+            <div className="flex items-start justify-between gap-2">
+              <div className="min-w-0">
+                <div className="truncate text-[14px] font-semibold text-[var(--fg)]">
+                  {selected.name}
+                </div>
+                <div className="mono mt-0.5 truncate text-[11.5px] text-[var(--fg-muted)]">
+                  {selected.kindLabel} · {selected.host}
+                  {selected.usageModel ? ` · ${selected.usageModel}` : ""}
+                </div>
+              </div>
+              <span className={statusMeta(selected).badgeClass}>{statusMeta(selected).label}</span>
+            </div>
+
+            <div className="mt-3 flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                className="tb-btn tb-btn-sm"
+                disabled={loadingPeek || loadingTrace}
+                onClick={() => {
+                  if (selected.kind === "t3" && inspectorTab !== "reply") {
+                    void fetchTrace(selected);
+                  } else {
+                    void fetchPeek(selected);
+                  }
+                }}
+              >
+                {loadingPeek || loadingTrace ? "Reading…" : selected.kind === "t3" && inspectorTab !== "reply" ? "Refresh trace" : "Peek output"}
+              </button>
+              {linkedThread && (
+                <button
+                  type="button"
+                  className="tb-btn tb-btn-sm"
+                  onClick={() => onOpenThread(linkedThread.id)}
+                >
+                  Board thread
+                </button>
+              )}
+              {selected.jump?.url && (
+                <a href={selected.jump.url} className="tb-btn tb-btn-sm">
+                  <span>{openLabelForAgent(selected)}</span>
+                  <ExternalIcon size={12} />
+                </a>
+              )}
+              {webFallbackUrlForAgent(selected) && (
+                <a
+                  href={webFallbackUrlForAgent(selected)!}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="tb-btn tb-btn-sm"
+                >
+                  <span>Web</span>
+                  <ExternalIcon size={12} />
+                </a>
+              )}
+            </div>
+
+            {selected.kind === "t3" && (
+              <div className="mt-3 inline-flex w-full items-center rounded-lg border border-[var(--border)] bg-[var(--bg)] p-0.5">
+                {(
+                  [
+                    ["reply", "Reply"],
+                    ["activity", "Activity"],
+                    ["checkpoints", "Checkpoints"],
+                  ] as const
+                ).map(([tabId, label]) => (
+                  <button
+                    key={tabId}
+                    type="button"
+                    onClick={() => setInspectorTab(tabId)}
+                    className={`flex-1 rounded-md px-2 py-1 text-[11.5px] font-medium transition ${
+                      inspectorTab === tabId
+                        ? "bg-[var(--surface-hover)] text-[var(--fg)]"
+                        : "text-[var(--fg-muted)] hover:text-[var(--fg)]"
+                    }`}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+
+          <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto p-4">
+            {selected.kind === "t3" && inspectorTab === "activity" ? (
+              loadingTrace && !traceData ? (
+                <div className="flex items-center gap-2 py-6 text-[12.5px] text-[var(--fg-muted)]">
+                  <SpinnerIcon size={13} />
+                  <span>Loading T3 tasks &amp; ledger…</span>
+                </div>
+              ) : (
+                <>
+                  {/* AffectUI Plan / Tasks checklist */}
+                  {traceData?.plan && traceData.plan.steps.length > 0 && (
+                    <div className="rounded-xl border border-[var(--border)] bg-[var(--card-elevated)] p-3">
+                      <div className="mb-2 flex items-center justify-between text-[11.5px] font-semibold text-[var(--fg)]">
+                        <span>Tasks</span>
+                        <span className="mono text-[11px] text-[var(--fg-muted)]">
+                          {traceData.plan.steps.filter((s) => s.status === "completed" || s.status === "done").length}/
+                          {traceData.plan.steps.length}
+                        </span>
+                      </div>
+                      <div className="flex flex-col gap-1.5">
+                        {traceData.plan.steps.map((step) => {
+                          const done = step.status === "completed" || step.status === "done";
+                          const runningStep = step.status === "running" || step.status === "in_progress";
+                          return (
+                            <div key={step.id} className="flex items-start gap-2 text-[12px]">
+                              <span className="mt-0.5 shrink-0">
+                                {done ? (
+                                  <CheckIcon size={12} className="text-[var(--ok)]" />
+                                ) : runningStep ? (
+                                  <SpinnerIcon size={12} className="text-[var(--accent)]" />
+                                ) : (
+                                  <span className="tb-dot tb-dot-muted mt-1 inline-block" />
+                                )}
+                              </span>
+                              <span
+                                className={
+                                  done
+                                    ? "text-[var(--fg-muted)] line-through"
+                                    : runningStep
+                                      ? "font-medium text-[var(--fg)]"
+                                      : "text-[var(--fg-muted)]"
+                                }
+                              >
+                                {step.text}
+                              </span>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* AffectUI Activity Ledger (tool calls, edits, commands, reasoning) */}
+                  <div>
+                    <div className="mb-1.5 flex items-center justify-between text-[11.5px] font-medium text-[var(--fg-muted)]">
+                      <span>Activity ledger</span>
+                      <span className="mono">{traceData?.items.length ?? 0} recent</span>
+                    </div>
+                    {!traceData || traceData.items.length === 0 ? (
+                      <div className="rounded-lg border border-dashed border-[var(--border)] p-3 text-[12px] text-[var(--fg-subtle)]">
+                        No recent tool calls or traces recorded for this session.
+                      </div>
+                    ) : (
+                      <div className="divide-y divide-[var(--border)] rounded-xl border border-[var(--border)] bg-[var(--surface-2)]">
+                        {traceData.items.map((item) => {
+                          const meta = traceTypeLabel(item.type);
+                          const isRun = item.status === "running" || item.status === "pending";
+                          return (
+                            <div key={item.id} className="flex flex-col gap-1 px-3 py-2.5 text-[12px]">
+                              <div className="flex items-center justify-between gap-2">
+                                <div className="flex min-w-0 items-center gap-1.5">
+                                  {isRun ? (
+                                    <SpinnerIcon size={11} className="shrink-0 text-[var(--accent)]" />
+                                  ) : item.status === "failed" ? (
+                                    <AlertIcon size={11} className="shrink-0 text-[var(--danger)]" />
+                                  ) : (
+                                    <CheckIcon size={11} className="shrink-0 text-[var(--ok)]" />
+                                  )}
+                                  <span className={`tb-badge ${meta.tone} h-[18px] px-1.5 text-[10px]`}>
+                                    {meta.label}
+                                  </span>
+                                  <span className="truncate font-medium text-[var(--fg)]">{item.title}</span>
+                                </div>
+                                <span className="mono shrink-0 text-[10.5px] text-[var(--fg-subtle)]">
+                                  {formatRelativeAge(item.updatedAt)}
+                                </span>
+                              </div>
+                              {item.detail && item.detail !== item.title && (
+                                <div className="mono line-clamp-2 pl-4 text-[11px] text-[var(--fg-muted)]">
+                                  {item.detail}
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                </>
+              )
+            ) : selected.kind === "t3" && inspectorTab === "checkpoints" ? (
+              loadingTrace && !traceData ? (
+                <div className="flex items-center gap-2 py-6 text-[12.5px] text-[var(--fg-muted)]">
+                  <SpinnerIcon size={13} />
+                  <span>Loading checkpoints &amp; sub-agents…</span>
+                </div>
+              ) : (
+                <>
+                  {/* Checkpoints timeline */}
+                  <div>
+                    <div className="mb-1.5 flex items-center justify-between text-[11.5px] font-medium text-[var(--fg-muted)]">
+                      <span>Checkpoints</span>
+                      <span className="mono">{traceData?.checkpoints.length ?? 0}</span>
+                    </div>
+                    {!traceData || traceData.checkpoints.length === 0 ? (
+                      <div className="rounded-lg border border-dashed border-[var(--border)] p-3 text-[12px] text-[var(--fg-subtle)]">
+                        No checkpoints captured yet.
+                      </div>
+                    ) : (
+                      <div className="divide-y divide-[var(--border)] rounded-xl border border-[var(--border)] bg-[var(--surface-2)]">
+                        {traceData.checkpoints.map((cp) => (
+                          <div key={cp.id} className="flex flex-col gap-1 px-3 py-2.5 text-[12px]">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="inline-flex items-center gap-2">
+                                <span
+                                  className={`tb-dot ${cp.status === "ready" ? "tb-dot-ok" : "tb-dot-muted"}`}
+                                />
+                                <span className="mono font-medium text-[var(--fg)]">#{cp.ordinal}</span>
+                                <span className="text-[11px] text-[var(--fg-muted)]">{cp.status}</span>
+                              </span>
+                              <span className="mono text-[10.5px] text-[var(--fg-subtle)]">
+                                {formatRelativeAge(cp.capturedAt)}
+                              </span>
+                            </div>
+                            {cp.files.length > 0 && (
+                              <div className="mono flex flex-wrap gap-1 pt-0.5 pl-4 text-[10.5px] text-[var(--fg-muted)]">
+                                {cp.files.map((f) => (
+                                  <span
+                                    key={f}
+                                    className="rounded border border-[var(--border)] bg-[var(--surface)] px-1.5 py-0.5"
+                                  >
+                                    {f.split("/").pop()}
+                                  </span>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Sub-agents tree */}
+                  {traceData && traceData.subagents.length > 0 && (
+                    <div>
+                      <div className="mb-1.5 flex items-center justify-between text-[11.5px] font-medium text-[var(--fg-muted)]">
+                        <span>Sub-agents</span>
+                        <span className="mono">{traceData.subagents.length}</span>
+                      </div>
+                      <div className="divide-y divide-[var(--border)] rounded-xl border border-[var(--border)] bg-[var(--surface-2)]">
+                        {traceData.subagents.map((sub) => (
+                          <div key={sub.id} className="flex items-center justify-between gap-2 px-3 py-2 text-[12px]">
+                            <span className="inline-flex min-w-0 items-center gap-2">
+                              <span
+                                className={`tb-dot ${sub.status === "running" ? "tb-dot-accent" : "tb-dot-ok"}`}
+                              />
+                              <span className="truncate font-medium text-[var(--fg)]">{sub.label}</span>
+                            </span>
+                            <span className="mono shrink-0 text-[10.5px] text-[var(--fg-subtle)]">
+                              {sub.provider || sub.status}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </>
+              )
+            ) : (
+              <>
+                {agentNeedsAction(selected) && (
+                  <div className="rounded-xl border border-[var(--warn-border)] bg-[var(--card-elevated)] p-3.5 text-[12.5px]">
+                    <div className="flex items-center gap-1.5 font-semibold text-[var(--warn)]">
+                      <AlertIcon size={13} />
+                      <span>{selected.status === "blocked" ? "Approval needed" : "Board item needs you"}</span>
+                    </div>
+                    <div className="mt-1 text-[var(--fg-muted)]">
+                      {selected.status === "blocked" ? selected.activity : linkedThread?.title}
+                    </div>
+                    <div className="mt-3 flex flex-wrap items-center gap-2">
+                      {linkedThread && (
+                        <button
+                          type="button"
+                          className="tb-btn tb-btn-sm tb-btn-primary"
+                          onClick={() => onOpenThread(linkedThread.id)}
+                        >
+                          Review in Board
+                        </button>
+                      )}
+                      {selected.jump?.url && (
+                        <a href={selected.jump.url} className="tb-btn tb-btn-sm">
+                          <span>{openLabelForAgent(selected)}</span>
+                          <ExternalIcon size={12} />
+                        </a>
+                      )}
+                    </div>
+                  </div>
+                )}
+
+                <div>
+                  <div className="mb-1.5 flex items-center justify-between text-[11.5px] font-medium text-[var(--fg-muted)]">
+                    <span>
+                      {selected.kind === "t3" || selected.kind === "grok"
+                        ? "Latest reply"
+                        : "Live terminal output"}
+                    </span>
+                    <span className="mono">{formatRelativeAge(selected.sinceMs)}</span>
+                  </div>
+                  {selected.kind === "t3" || selected.kind === "grok" ? (
+                    <div className="max-h-[340px] min-h-[120px] overflow-auto rounded-lg border border-[var(--border)] bg-[var(--surface-2)] p-3 text-[12.5px]">
+                      {peekText ? (
+                        <MarkdownProse text={peekText} onOpenLightbox={() => {}} />
+                      ) : (
+                        <span className="text-[var(--fg-subtle)]">
+                          No recent reply captured yet. Click Peek output to fetch the latest turn.
+                        </span>
+                      )}
+                    </div>
+                  ) : (
+                    <pre className="mono max-h-[320px] min-h-[140px] overflow-auto whitespace-pre-wrap rounded-lg border border-[var(--border)] bg-[var(--code-bg)] p-3 text-[12px] leading-relaxed text-[var(--fg)]">
+                      {peekText || "No recent output captured yet. Click Peek output to fetch live lines."}
+                    </pre>
+                  )}
+                </div>
+              </>
+            )}
+          </div>
+
+          {sendPluginForAgent(selected) && (
+            <div className="border-t border-[var(--border)] p-3.5">
+              <div className="rounded-xl border border-[var(--border-strong)] bg-[var(--card-elevated)] p-2.5">
+                <textarea
+                  ref={promptInputRef}
+                  rows={2}
+                  disabled={readOnly || sending}
+                  value={prompt}
+                  onChange={(e) => setPrompt(e.target.value)}
+                  onKeyDown={(e) => {
+                    if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+                      e.preventDefault();
+                      void handleSend();
+                    }
+                  }}
+                  placeholder={
+                    readOnly
+                      ? "Read-only session"
+                      : `Send prompt to "${selected.name}" (${selected.kindLabel} on ${selected.host})…`
+                  }
+                  className="w-full resize-none bg-transparent text-[13px] text-[var(--fg)] outline-none placeholder:text-[var(--fg-subtle)]"
+                />
+                <div className="mt-2 flex items-center justify-between gap-2">
+                  <span className="mono text-[11px] text-[var(--fg-subtle)]">{selected.host}</span>
+                  <div className="flex items-center gap-2">
+                    <span className="inline-flex items-center gap-1 text-[10px] text-[var(--fg-subtle)]">
+                      {sendKeyParts.map((part) => (
+                        <kbd
+                          key={part}
+                          className="mono rounded border border-[var(--border)] bg-[var(--surface-2)] px-1.5 py-0.5 leading-none text-[var(--fg-muted)]"
+                        >
+                          {part}
+                        </kbd>
+                      ))}
+                    </span>
+                    <button
+                      type="button"
+                      className="tb-btn tb-btn-sm tb-btn-primary"
+                      disabled={readOnly || sending || !prompt.trim()}
+                      onClick={() => void handleSend()}
+                    >
+                      <span>{sending ? "Sending…" : "Send"}</span>
+                      <SendIcon size={11} />
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
+        </>
+      )}
+    </aside>
+  );
+
+  if (mode === "flows") {
+    const cardW = flowCardW;
+    const gapX = flowGapX;
+    const canvasW = flowCanvasW;
+    const rootW = 264;
+    const rootX = (canvasW - rootW) / 2;
+    const rootY = 24;
+    const rootH = 92;
+    const rowY = 172;
+
+    const handleCanvasPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+      // Allow left-click or middle-click drag anywhere on the canvas (except controls/links/inputs)
+      if (e.button !== 0 && e.button !== 1) return;
+      const target = e.target as HTMLElement | null;
+      if (target?.closest("a, input, textarea, select, [data-canvas-control]")) return;
+      dragRef.current = {
+        pointerId: e.pointerId,
+        startX: e.clientX,
+        startY: e.clientY,
+        originX: pan.x,
+        originY: pan.y,
+        moved: false,
+      };
+      e.currentTarget.setPointerCapture(e.pointerId);
+    };
+
+    const handleCanvasPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+      const drag = dragRef.current;
+      if (!drag || drag.pointerId !== e.pointerId) return;
+      const dx = e.clientX - drag.startX;
+      const dy = e.clientY - drag.startY;
+      if (!drag.moved && Math.hypot(dx, dy) > 4) {
+        drag.moved = true;
+        setIsPanning(true);
+      }
+      if (drag.moved) {
+        setPan({ x: drag.originX + dx, y: drag.originY + dy });
+      }
+    };
+
+    const handleCanvasPointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
+      const drag = dragRef.current;
+      if (!drag || drag.pointerId !== e.pointerId) return;
+      if (drag.moved) {
+        suppressNextClickRef.current = true;
+        window.setTimeout(() => {
+          suppressNextClickRef.current = false;
+        }, 0);
+      }
+      dragRef.current = null;
+      setIsPanning(false);
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+    };
+
+    return (
+      <div className="grid min-h-0 flex-1 grid-cols-1 gap-2 lg:grid-cols-[minmax(0,1fr)_360px]">
+        {/* Primary Interactive Pan/Zoom Dot-Grid Flow Canvas */}
+        <section className="tb-panel relative flex min-h-0 flex-col">
+          <header className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border)] px-4 py-2.5">
+            <div className="flex items-center gap-2">
+              <FlowIcon size={15} className="text-[var(--fg-muted)]" />
+              <span className="text-[13.5px] font-semibold text-[var(--fg)]">Live Agent Flows</span>
+              <span className="tb-badge mono">
+                {leadAgents.length} live · {machines.filter((m) => m.online).length}/{machines.length} online
+              </span>
+            </div>
+
+            <div className="flex items-center gap-2">
+              {waiting.length > 0 && (
+                <span className="tb-badge tb-badge-warn">
+                  <AlertIcon size={12} />
+                  {waiting.length} needs you
+                </span>
+              )}
+              <button type="button" className="tb-btn tb-btn-sm" onClick={() => onSwitchMode("fleet")}>
+                List view
+              </button>
+            </div>
+          </header>
+
+          <div
+            ref={viewportRef}
+            onPointerDown={handleCanvasPointerDown}
+            onPointerMove={handleCanvasPointerMove}
+            onPointerUp={handleCanvasPointerUp}
+            onPointerCancel={handleCanvasPointerUp}
+            onClickCapture={(e) => {
+              if (suppressNextClickRef.current) {
+                e.preventDefault();
+                e.stopPropagation();
+              }
+            }}
+            style={{
+              backgroundPosition: `${pan.x}px ${pan.y}px`,
+              touchAction: "none",
+            }}
+            className={`tb-dot-grid relative min-h-0 flex-1 overflow-hidden select-none ${
+              isPanning ? "cursor-grabbing" : "cursor-grab"
+            }`}
+          >
+            {flowAgents.length === 0 ? (
+              <div className="flex h-full min-h-[360px] flex-col items-center justify-center gap-2 text-center">
+                <div className="text-[14px] font-medium text-[var(--fg)]">No active agents running</div>
+                <div className="text-[12.5px] text-[var(--fg-muted)]">
+                  Start a T3 thread from any Board task to watch live orchestration flows here.
+                </div>
+              </div>
+            ) : (
+              <div
+                style={{
+                  width: canvasW,
+                  height: flowCanvasH,
+                  transform: `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${zoom})`,
+                  transformOrigin: "0 0",
+                }}
+                className="relative will-change-transform"
+              >
+                {/* SVG Orthogonal Connector Layer */}
+                <svg
+                  width={canvasW}
+                  height={flowCanvasH}
+                  className="pointer-events-none absolute inset-0"
+                >
+                  {flowAgents.map((agent, idx) => {
+                    const row = Math.floor(idx / flowCols);
+                    const col = idx % flowCols;
+                    const rowCount = Math.min(flowCols, flowAgents.length - row * flowCols);
+                    const rowTotalW = rowCount * cardW + (rowCount - 1) * gapX;
+                    const rowStartX = (canvasW - rowTotalW) / 2;
+                    const startX = rootX + rootW / 2;
+                    const startY = rootY + rootH;
+                    const nodeX = rowStartX + col * (cardW + gapX) + cardW / 2;
+                    const nodeY = rowY + row * flowRowGapY;
+                    const meta = statusMeta(agent);
+                    const isNeeds = agentNeedsAction(agent);
+                    const isWorking = agent.status === "working";
+                    const strokeColor = isNeeds ? "var(--warn)" : isWorking ? meta.edgeColor : "var(--border-strong)";
+                    const strokeOpacity = isNeeds || isWorking ? 0.85 : 0.45;
+                    const strokeWidth = isNeeds || isWorking ? 1.6 : 1.2;
+                    const d =
+                      row === 0
+                        ? `M ${startX} ${startY} L ${startX} ${startY + 26} L ${nodeX} ${startY + 26} L ${nodeX} ${nodeY}`
+                        : `M ${startX} ${startY} L ${startX} ${nodeY - 22} L ${nodeX} ${nodeY - 22} L ${nodeX} ${nodeY}`;
+                    return (
+                      <g key={agent.id}>
+                        <path
+                          d={d}
+                          fill="none"
+                          stroke={strokeColor}
+                          strokeOpacity={strokeOpacity}
+                          strokeWidth={strokeWidth}
+                          strokeDasharray={isNeeds ? "5 4" : undefined}
+                        />
+                        <circle
+                          cx={nodeX}
+                          cy={nodeY}
+                          r={3.5}
+                          fill={isNeeds ? "var(--warn)" : isWorking ? meta.edgeColor : "var(--fg-subtle)"}
+                        />
+                      </g>
+                    );
+                  })}
+                </svg>
+
+                {/* Root Hub Orchestrator Card */}
+                <div
+                  style={{ left: rootX, top: rootY, width: rootW }}
+                  className="tb-card absolute rounded-[14px] px-4 py-3.5 shadow-[0_8px_24px_rgba(0,0,0,0.3)]"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[13.5px] font-semibold text-[var(--fg)]">Hub · {hubHost}</span>
+                    <span className="tb-badge tb-badge-ok">
+                      <span className="tb-dot tb-dot-ok" />
+                      Live
+                    </span>
+                  </div>
+                  <div className="mt-1 text-[12px] text-[var(--fg-muted)]">
+                    Routing {machines.filter((m) => m.online).length} machines · {leadAgents.length} sessions
+                  </div>
+                  <div className="mono mt-2 flex flex-wrap items-center gap-2.5 text-[11px] text-[var(--fg-subtle)]">
+                    {machines.map((m) => (
+                      <span key={m.id} className="inline-flex items-center gap-1">
+                        <span className={`tb-dot ${m.online ? "tb-dot-ok" : "tb-dot-muted"}`} />
+                        {m.hostname}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+
+                {/* Lead Agent Nodes + Docked Action Cards + Unified Sub-Agent Group */}
+                {flowAgents.map((agent, idx) => {
+                  const row = Math.floor(idx / flowCols);
+                  const col = idx % flowCols;
+                  const rowCount = Math.min(flowCols, flowAgents.length - row * flowCols);
+                  const rowTotalW = rowCount * cardW + (rowCount - 1) * gapX;
+                  const rowStartX = (canvasW - rowTotalW) / 2;
+                  const left = rowStartX + col * (cardW + gapX);
+                  const top = rowY + row * flowRowGapY;
+                  const meta = statusMeta(agent);
+                  const isSel = selected?.id === agent.id;
+                  const isNeeds = agentNeedsAction(agent);
+                  const isRecessed = agent.status === "done" || agent.status === "idle";
+                  const subs = childMap.get(agent.id) ?? [];
+                  const graphSubs = subs.length === 0 ? (agent.graph ?? []) : [];
+                  const linked = agent.jump?.sessionId ? threadBySessionId.get(agent.jump.sessionId) : null;
+                  const subtitleText =
+                    agent.status === "review" && agent.activity === "Waiting for your response"
+                      ? "Turn complete · ready for next prompt"
+                      : agent.activity;
+
+                  return (
+                    <div
+                      key={agent.id}
+                      style={{ left, top, width: cardW }}
+                      className={`absolute flex flex-col gap-2.5 transition-opacity duration-150 ${
+                        isRecessed && !isSel ? "opacity-55 hover:opacity-100" : "opacity-100"
+                      }`}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => onSelectAgent(agent.id)}
+                        className={`tb-card w-full rounded-[14px] px-4 py-4 text-left shadow-[0_8px_24px_rgba(0,0,0,0.28)] transition ${
+                          isNeeds
+                            ? "border-[var(--warn-border)] shadow-[0_0_0_1px_rgba(245,158,11,0.18)]"
+                            : isSel
+                              ? "border-[var(--border-strong)] bg-[var(--surface-hover)]"
+                              : ""
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="truncate text-[14px] font-semibold text-[var(--fg)]">
+                            {agent.name}
+                          </span>
+                          <span className={`${meta.badgeClass} shrink-0 text-[10.5px]`}>
+                            {agent.status === "working" && <SpinnerIcon size={10} />}
+                            {meta.label}
+                          </span>
+                        </div>
+
+                        <div className="mt-1.5 line-clamp-2 text-[12.5px] leading-relaxed text-[var(--fg-muted)]">
+                          {subtitleText}
+                        </div>
+
+                        <div className="mono mt-3 flex items-center justify-between border-t border-[var(--border)] pt-2.5 text-[11px] text-[var(--fg-subtle)]">
+                          <span className="truncate">
+                            {agent.host} · {agent.usageModel || agent.kind}
+                          </span>
+                          <span className="shrink-0 pl-2">{formatRelativeAge(agent.sinceMs)}</span>
+                        </div>
+                      </button>
+
+                      {/* Docked Actionable Decision Card beneath Needs-You nodes (matches Img 3) */}
+                      {isNeeds && (linked || agent.jump?.url) && (
+                        <div className="rounded-[10px] border border-[var(--warn-border)] bg-[var(--surface)] p-3">
+                          <div className="flex items-center gap-1.5 text-[11.5px] font-medium text-[var(--warn)]">
+                            <AlertIcon size={12} />
+                            <span>Action required</span>
+                          </div>
+                          {linked && (
+                            <div className="mt-1 line-clamp-1 text-[12px] text-[var(--fg-muted)]">
+                              {linked.title}
+                            </div>
+                          )}
+                          <div className="mt-2.5 flex items-center gap-2">
+                            {linked && (
+                              <button
+                                type="button"
+                                className="tb-btn tb-btn-sm tb-btn-primary"
+                                onClick={() => onOpenThread(linked.id)}
+                              >
+                                Review &amp; approve
+                              </button>
+                            )}
+                            {agent.jump?.url && (
+                              <a href={agent.jump.url} className="tb-btn tb-btn-sm">
+                                {openLabelForAgent(agent, true)}
+                              </a>
+                            )}
+                          </div>
+                        </div>
+                      )}
+
+                      {/* Non-blocking Linked Board Thread pill */}
+                      {!isNeeds && linked && (
+                        <button
+                          type="button"
+                          onClick={() => onOpenThread(linked.id)}
+                          className="rounded-[10px] border border-[var(--border)] bg-[var(--surface)] px-3 py-2.5 text-left transition hover:border-[var(--border-strong)]"
+                        >
+                          <div className="text-[11px] font-medium text-[var(--accent)]">Board thread</div>
+                          <div className="mt-0.5 truncate text-[12px] text-[var(--fg)]">{linked.title}</div>
+                        </button>
+                      )}
+
+                      {/* Unified Sub-Agent Crew Group (one container, zero border ladder) */}
+                      {(subs.length > 0 || graphSubs.length > 0) && (
+                        <div className="divide-y divide-[var(--border)] rounded-[10px] border border-[var(--border)] bg-[var(--surface)]">
+                          {subs.map((sub) => (
+                            <button
+                              key={sub.id}
+                              type="button"
+                              onClick={() => onSelectAgent(sub.id)}
+                              className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left text-[12px] hover:bg-[var(--surface-hover)]"
+                            >
+                              <span className="inline-flex min-w-0 items-center gap-2">
+                                <span
+                                  className={`tb-dot ${sub.status === "working" ? "tb-dot-accent" : "tb-dot-ok"}`}
+                                />
+                                <span className="truncate font-medium text-[var(--fg)]">{sub.name}</span>
+                              </span>
+                              <span className="mono shrink-0 text-[10.5px] text-[var(--fg-muted)]">
+                                {sub.statusLabel}
+                              </span>
+                            </button>
+                          ))}
+                          {graphSubs.slice(0, 4).map((g) => (
+                            <div
+                              key={g.id}
+                              className="flex items-center justify-between gap-2 px-3 py-2 text-[12px]"
+                            >
+                              <span className="inline-flex min-w-0 items-center gap-2">
+                                <span
+                                  className={`tb-dot ${g.status === "working" ? "tb-dot-accent" : "tb-dot-ok"}`}
+                                />
+                                <span className="truncate text-[var(--fg)]">{g.label}</span>
+                              </span>
+                              <span className="mono shrink-0 text-[10.5px] text-[var(--fg-subtle)]">
+                                {g.status}
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
+          {/* Bottom-left Viewport Zoom & Fit Controls */}
+          <div
+            data-canvas-control="true"
+            className="absolute bottom-4 left-4 inline-flex items-center gap-1 rounded-lg border border-[var(--border-strong)] bg-[var(--surface)]/95 p-1 shadow-lg backdrop-blur"
+          >
+            <button
+              type="button"
+              aria-label="Zoom out"
+              className="tb-btn-ghost h-6 px-2 text-[12px]"
+              onClick={() => setZoom((z) => Math.max(0.4, Number((z - 0.1).toFixed(2))))}
+            >
+              −
+            </button>
+            <span className="mono px-1.5 text-[11px] text-[var(--fg-muted)]">{Math.round(zoom * 100)}%</span>
+            <button
+              type="button"
+              aria-label="Zoom in"
+              className="tb-btn-ghost h-6 px-2 text-[12px]"
+              onClick={() => setZoom((z) => Math.min(1.5, Number((z + 0.1).toFixed(2))))}
+            >
+              +
+            </button>
+            <button
+              type="button"
+              className="tb-btn-ghost h-6 px-2 text-[11.5px]"
+              onClick={() => fitCanvasToView()}
+            >
+              Fit
+            </button>
+            <button
+              type="button"
+              className="tb-btn-ghost h-6 px-2 text-[11.5px]"
+              onClick={() => {
+                setZoom(1);
+                setPan({ x: 24, y: 20 });
+              }}
+            >
+              100%
+            </button>
+          </div>
+          <div className="pointer-events-none absolute right-4 bottom-4 hidden rounded-md border border-[var(--border)] bg-[var(--surface)]/80 px-2.5 py-1 text-[11px] text-[var(--fg-subtle)] backdrop-blur sm:block">
+            Drag to pan · Scroll to move · {sendKeyParts[0]} + scroll to zoom
+          </div>
+        </section>
+
+        {/* Inspector permanently locked on the right across both Flows & Fleet */}
+        {renderInspector()}
+      </div>
+    );
+  }
+
+  /* FLEET STACKED-CARD LIST + DOCKED MONITOR */
+  const renderAgentCard = (agent: AgentItem) => {
+    const isSel = selected?.id === agent.id;
+    const subAgents = childMap.get(agent.id) ?? [];
+    const graphSubs = agent.graph ?? [];
+    const subCount = subAgents.length + (subAgents.length === 0 ? graphSubs.length : 0);
+    const isExpanded = expandedId === agent.id && subCount > 0;
+    const meta = statusMeta(agent);
+    const linked = agent.jump?.sessionId ? threadBySessionId.get(agent.jump.sessionId) : null;
+
+    return (
+      <div
+        key={agent.id}
+        className={`tb-card overflow-hidden ${
+          isSel ? "border-[var(--accent)]" : agentNeedsAction(agent) ? "border-[var(--warn-border)]" : ""
+        }`}
+      >
+        <button
+          type="button"
+          onClick={() => {
+            onSelectAgent(agent.id);
+            setExpandedId((prev) => (prev === agent.id ? null : agent.id));
+          }}
+          className="flex w-full flex-col gap-2 p-4 text-left"
+        >
+          <div className="flex items-start justify-between gap-3">
+            <div className="min-w-0">
+              <div className="truncate text-[14px] font-semibold text-[var(--fg)]">{agent.name}</div>
+              <div className="mt-0.5 text-[12.5px] text-[var(--fg-muted)]">{agent.activity}</div>
+            </div>
+            <span className={`${meta.badgeClass} shrink-0`}>
+              {agent.status === "working" && <SpinnerIcon size={11} />}
+              {meta.label}
+            </span>
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border)] pt-2.5 text-[11.5px] text-[var(--fg-muted)]">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="tb-badge mono">{agent.host}</span>
+              <span className="tb-badge">{agent.kindLabel}</span>
+              {agent.usageModel && <span className="mono">{agent.usageModel}</span>}
+              {linked && <span className="tb-badge tb-badge-accent">Linked thread</span>}
+            </div>
+            <div className="mono flex items-center gap-3">
+              {subCount > 0 && <span>{subCount} sub {isExpanded ? "▾" : "▸"}</span>}
+              <span className="inline-flex items-center gap-1">
+                <ClockIcon size={12} />
+                {formatRelativeAge(agent.sinceMs)}
+              </span>
+            </div>
+          </div>
+        </button>
+
+        {isExpanded && (
+          <div className="flex flex-col gap-1.5 border-t border-[var(--border)] bg-[var(--bg)] p-3">
+            {subAgents.map((sub) => (
+              <button
+                key={sub.id}
+                type="button"
+                onClick={() => onSelectAgent(sub.id)}
+                className="flex items-center justify-between rounded-md border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-left text-[12px] hover:border-[var(--border-strong)]"
+              >
+                <span className="inline-flex items-center gap-2">
+                  <span className={`tb-dot ${sub.status === "working" ? "tb-dot-accent" : "tb-dot-ok"}`} />
+                  <span className="font-medium text-[var(--fg)]">{sub.name}</span>
+                </span>
+                <span className="mono text-[11px] text-[var(--fg-muted)]">{sub.statusLabel}</span>
+              </button>
+            ))}
+            {subAgents.length === 0 &&
+              graphSubs.map((g) => (
+                <div
+                  key={g.id}
+                  className="flex items-center justify-between rounded-md border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-[12px]"
+                >
+                  <span className="inline-flex items-center gap-2">
+                    <CheckCircleIcon
+                      size={13}
+                      className={g.status === "working" ? "text-[var(--accent)]" : "text-[var(--ok)]"}
+                    />
+                    <span className="font-medium text-[var(--fg)]">{g.label}</span>
+                  </span>
+                  <span className="mono text-[11px] text-[var(--fg-muted)]">{g.detail || g.status}</span>
+                </div>
+              ))}
+          </div>
+        )}
+      </div>
+    );
+  };
+
+  return (
+    <div className="grid min-h-0 flex-1 grid-cols-1 gap-2 lg:grid-cols-[minmax(0,1fr)_360px]">
+      <section className="tb-panel flex min-h-0 flex-col">
+        <header className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border)] px-5 py-3">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => setHostFilter("all")}
+              className={`tb-btn tb-btn-sm ${hostFilter === "all" ? "tb-btn-primary" : ""}`}
+            >
+              All machines ({machines.length})
+            </button>
+            {machines.map((m) => (
+              <button
+                key={m.id}
+                type="button"
+                onClick={() => setHostFilter(m.hostname)}
+                className={`tb-btn tb-btn-sm ${hostFilter === m.hostname ? "tb-btn-primary" : ""}`}
+              >
+                <span className={`tb-dot ${m.online ? "tb-dot-ok" : "tb-dot-muted"}`} />
+                <span className="mono">{m.hostname}</span>
+              </button>
+            ))}
+          </div>
+
+          <button type="button" className="tb-btn tb-btn-sm" onClick={() => onSwitchMode("flows")}>
+            <FlowIcon size={13} />
+            <span>Flow graph</span>
+          </button>
+        </header>
+
+        <div className="min-h-0 flex-1 overflow-y-auto p-5">
+          <div className="flex flex-col gap-5">
+            {waiting.length > 0 && (
+              <div className="flex flex-col gap-2.5">
+                <div className="flex items-center justify-between text-[12px] font-semibold text-[var(--fg-muted)]">
+                  <span>Approval needed</span>
+                  <span className="tb-badge tb-badge-warn mono">{waiting.length}</span>
+                </div>
+                {waiting.map(renderAgentCard)}
+              </div>
+            )}
+
+            {running.length > 0 && (
+              <div className="flex flex-col gap-2.5">
+                <div className="flex items-center justify-between text-[12px] font-semibold text-[var(--fg-muted)]">
+                  <span>Working</span>
+                  <span className="tb-badge tb-badge-accent mono">{running.length}</span>
+                </div>
+                {running.map(renderAgentCard)}
+              </div>
+            )}
+
+            {readyIdle.length > 0 && (
+              <div className="flex flex-col gap-2.5">
+                <div className="flex items-center justify-between text-[12px] font-semibold text-[var(--fg-muted)]">
+                  <span>Ready &amp; idle</span>
+                  <span className="tb-badge mono">{readyIdle.length}</span>
+                </div>
+                {readyIdle.map(renderAgentCard)}
+              </div>
+            )}
+
+            {waiting.length === 0 && running.length === 0 && readyIdle.length === 0 && (
+              <div className="tb-card p-8 text-center text-[13px] text-[var(--fg-muted)]">
+                No active agents{hostFilter !== "all" ? ` on ${hostFilter}` : ""}.
+              </div>
+            )}
+
+            {filteredRecent.length > 0 && (
+              <div className="border-t border-[var(--border)] pt-3">
+                <button
+                  type="button"
+                  onClick={() => setShowRecent((v) => !v)}
+                  className="tb-btn tb-btn-sm"
+                >
+                  Recent sessions ({filteredRecent.length}) {showRecent ? "▾" : "▸"}
+                </button>
+                {showRecent && (
+                  <div className="mt-3 flex flex-col gap-2.5">
+                    {filteredRecent.slice(0, 10).map(renderAgentCard)}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        </div>
+      </section>
+
+      {renderInspector()}
+    </div>
+  );
+}

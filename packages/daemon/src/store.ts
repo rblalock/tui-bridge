@@ -23,12 +23,14 @@ import {
   type PluginContext,
   type PluginHealth,
   type UsageSnapshot,
+  type WebOmarchyTheme,
   type WorkLane,
 } from "@tui-bridge/sdk";
 import type { LoadedPlugin } from "./loader.ts";
 import { BoardEngine, type SettleAction } from "./board.ts";
 import { BoardProgressMirror, extractSessionRefs, matchActorToLiveAgent } from "./mirror.ts";
 import { collectBridgeVersionInfo } from "./build-info.ts";
+import { loadOmarchyWebTheme, watchOmarchyWebTheme } from "./omarchy-theme.ts";
 
 const STATUS_RANK: Record<string, number> = {
   blocked: 0,
@@ -106,6 +108,8 @@ export class BridgeStore {
   private readonly resolvedCacheDir: string;
   private readonly resolvedStateDir: string;
   private cachedBridgeVersion?: { info: BridgeVersionInfo; fetchedAt: number };
+  private omarchyTheme?: WebOmarchyTheme;
+  private stopOmarchyWatch?: () => void;
 
   constructor(
     config: BridgeConfig,
@@ -231,7 +235,17 @@ export class BridgeStore {
     };
   }
 
+  getOmarchyTheme(): WebOmarchyTheme | undefined {
+    return this.omarchyTheme;
+  }
+
   async start(): Promise<void> {
+    this.omarchyTheme = loadOmarchyWebTheme();
+    this.stopOmarchyWatch?.();
+    this.stopOmarchyWatch = watchOmarchyWebTheme((next) => {
+      this.omarchyTheme = next;
+      this.emitChange();
+    });
     const initJobs: Promise<void>[] = [];
     if (this.board) {
       initJobs.push(this.board.start());
@@ -247,6 +261,8 @@ export class BridgeStore {
   }
 
   stop(): void {
+    this.stopOmarchyWatch?.();
+    this.stopOmarchyWatch = undefined;
     this.boardMirror?.stop();
     this.board?.stop();
     for (const st of this.pluginStates.values()) {
@@ -605,8 +621,34 @@ export class BridgeStore {
     const machines: MachineInfo[] = [local.machine];
     const agentsById = new Map<string, AgentItem>();
     const recentById = new Map<string, AgentItem>();
-    for (const a of local.agents) agentsById.set(a.id, a);
-    for (const a of local.recentAgents) recentById.set(a.id, a);
+    const syncedAgentKey = (a: AgentItem): string => {
+      // Cloud/synced chat bots (e.g. Grok Bot, Devin, Cursor Cloud) appear identically on every machine
+      // where the desktop app or plugin runs; deduplicate them by kind + canonical session/name.
+      if (a.kind === "grok" || a.kind === "devin" || a.kind === "cursor-cloud") {
+        const sid = a.jump?.sessionId?.trim().toLowerCase() || a.name.trim().toLowerCase();
+        return `synced:${a.kind}:${sid}`;
+      }
+      return a.id;
+    };
+    const upsertAgent = (map: Map<string, AgentItem>, a: AgentItem, preferRemoteHost?: string) => {
+      const key = syncedAgentKey(a);
+      const prev = map.get(key);
+      if (!prev) {
+        map.set(key, a);
+        return;
+      }
+      const prevRank = STATUS_RANK[prev.status] ?? 9;
+      const nextRank = STATUS_RANK[a.status] ?? 9;
+      if (
+        nextRank < prevRank ||
+        (preferRemoteHost && a.host === preferRemoteHost && prev.host !== this.hostname) ||
+        (a.sinceMs ?? 0) > (prev.sinceMs ?? 0)
+      ) {
+        map.set(key, a);
+      }
+    };
+    for (const a of local.agents) upsertAgent(agentsById, a);
+    for (const a of local.recentAgents) upsertAgent(recentById, a);
     const bots: BotItem[] = [...local.bots];
     const workLaneMap = new Map<string, WorkLane>();
     for (const l of local.workLanes) workLaneMap.set(l.id, l);
@@ -623,14 +665,10 @@ export class BridgeStore {
       machines.push({ ...r.machine, online: entry.online, lastSeenMs: entry.lastSeenMs });
       if (entry.online) {
         for (const a of r.agents) {
-          const prev = agentsById.get(a.id);
-          // Prefer the direct spoke-local collector when a hub SSH collector (like herdr-core) also saw the same remote terminal
-          if (!prev || a.host === r.machine.hostname || (a.sinceMs ?? 0) > (prev.sinceMs ?? 0)) {
-            agentsById.set(a.id, a);
-          }
+          upsertAgent(agentsById, a, r.machine.hostname);
         }
         for (const a of r.recentAgents) {
-          if (!recentById.has(a.id)) recentById.set(a.id, a);
+          upsertAgent(recentById, a, r.machine.hostname);
         }
         bots.push(...r.bots);
         for (const l of r.workLanes) {
@@ -705,6 +743,7 @@ export class BridgeStore {
       events: [...this.events],
       plugins: local.plugins,
       board: this.board?.getSnapshot(),
+      ...(this.omarchyTheme ? { omarchyTheme: this.omarchyTheme } : {}),
     };
   }
 
@@ -1066,6 +1105,21 @@ export class BridgeStore {
                 data: { reason: res.reason, threadId: res.threadId, labels: res.labels },
               };
         }
+        case "assign": {
+          const res = this.board.assignThread(str("threadId"), {
+            assignee: str("assignee"),
+            actor,
+          });
+          return res.ok
+            ? {
+                ok: true,
+                message: res.thread?.assignee
+                  ? `Assigned ${res.thread.id} to @${res.thread.assignee}`
+                  : `Cleared assignee on ${res.thread?.id}`,
+                data: { thread: res.thread },
+              }
+            : { ok: false, message: res.error || "Assign failed" };
+        }
         case "schedule": {
           const res = this.board.scheduleFollowUp({
             threadId: str("threadId"),
@@ -1155,27 +1209,56 @@ export class BridgeStore {
         text.slice(0, 140),
       );
 
+      const receiptId =
+        ev.threadId && ev.messageId && watcher.targetKind !== "attention"
+          ? this.board.recordDeliveryReceipt({
+              threadId: ev.threadId,
+              messageId: ev.messageId,
+              targetName: watcher.name,
+              targetKind: watcher.targetKind,
+              status: "queued",
+              detail: `Dispatching to ${watcher.targetKind}`,
+            })
+          : null;
+
       if (watcher.targetKind === "rex") {
-        void this.runAction("agents-rex", "send", { target: watcher.target, text });
-      } else if (watcher.targetKind === "herdr") {
-        if (watcher.target.toLowerCase().startsWith("spawn:")) {
-          const spec = watcher.target.slice(6).trim();
-          const atIdx = spec.indexOf("@");
-          const command = (atIdx > 0 ? spec.slice(0, atIdx) : spec).trim() || "claude";
-          const machine = atIdx > 0 ? spec.slice(atIdx + 1).trim() : undefined;
-          void this.runAction("agents-herdr", "spawn", {
-            command,
-            machine,
-            task: text,
-            keep: true,
-            labels: {
-              ...(ev.threadId ? { "board.thread": ev.threadId } : {}),
-              ...(thread?.labels["product"] ? { product: thread.labels["product"] } : {}),
-            },
+        void this.runAction("agents-rex", "send", { target: watcher.target, text })
+          .then((r) => {
+            this.board?.updateDeliveryReceipt(receiptId, r.ok ? "delivered" : "failed", r.message);
+            this.emitChange();
+          })
+          .catch((err) => {
+            this.board?.updateDeliveryReceipt(receiptId, "failed", err instanceof Error ? err.message : String(err));
+            this.emitChange();
           });
-        } else {
-          void this.runAction("agents-herdr", "send", { target: watcher.target, text });
-        }
+      } else if (watcher.targetKind === "herdr") {
+        const herdrPromise = watcher.target.toLowerCase().startsWith("spawn:")
+          ? (() => {
+              const spec = watcher.target.slice(6).trim();
+              const atIdx = spec.indexOf("@");
+              const command = (atIdx > 0 ? spec.slice(0, atIdx) : spec).trim() || "claude";
+              const machine = atIdx > 0 ? spec.slice(atIdx + 1).trim() : undefined;
+              return this.runAction("agents-herdr", "spawn", {
+                command,
+                machine,
+                task: text,
+                keep: true,
+                labels: {
+                  ...(ev.threadId ? { "board.thread": ev.threadId } : {}),
+                  ...(thread?.labels["product"] ? { product: thread.labels["product"] } : {}),
+                },
+              });
+            })()
+          : this.runAction("agents-herdr", "send", { target: watcher.target, text });
+        void herdrPromise
+          .then((r) => {
+            this.board?.updateDeliveryReceipt(receiptId, r.ok ? "delivered" : "failed", r.message);
+            this.emitChange();
+          })
+          .catch((err) => {
+            this.board?.updateDeliveryReceipt(receiptId, "failed", err instanceof Error ? err.message : String(err));
+            this.emitChange();
+          });
       } else if (watcher.targetKind === "xor_agent") {
         const apiKey = this.board.config.xorApiKey || process.env["XOR_API_KEY"] || "";
         if (apiKey) {
@@ -1191,11 +1274,26 @@ export class BridgeStore {
             },
             body: JSON.stringify({ op: "run_now", project, name }),
             signal: AbortSignal.timeout(8000),
-          }).catch(() => {});
+          })
+            .then((resp) => {
+              this.board?.updateDeliveryReceipt(
+                receiptId,
+                resp.ok ? "delivered" : "failed",
+                resp.ok ? `Accepted (HTTP ${resp.status})` : `HTTP ${resp.status}`,
+              );
+              this.emitChange();
+            })
+            .catch((err) => {
+              this.board?.updateDeliveryReceipt(receiptId, "failed", err instanceof Error ? err.message : String(err));
+              this.emitChange();
+            });
+        } else {
+          this.board?.updateDeliveryReceipt(receiptId, "failed", "Missing XOR API key");
         }
       } else if (watcher.targetKind === "webhook") {
         if (/^https?:\/\//i.test(watcher.target)) {
           if ((watcher.signing === "standard-webhooks" || watcher.authHeader) && !watcher.authToken) {
+            this.board?.updateDeliveryReceipt(receiptId, "failed", "Missing webhook secret");
             this.pushEvent(
               this.hostname,
               "high",
@@ -1250,6 +1348,11 @@ export class BridgeStore {
             signal: AbortSignal.timeout(8000),
           })
             .then((resp) => {
+              this.board?.updateDeliveryReceipt(
+                receiptId,
+                resp.ok ? "delivered" : "failed",
+                resp.ok ? `Received (HTTP ${resp.status})` : `HTTP ${resp.status}`,
+              );
               if (!resp.ok) {
                 this.pushEvent(
                   this.hostname,
@@ -1259,15 +1362,19 @@ export class BridgeStore {
                   watcher.target,
                 );
               }
+              this.emitChange();
             })
             .catch((err) => {
+              const msg = err instanceof Error ? err.message : String(err);
+              this.board?.updateDeliveryReceipt(receiptId, "failed", msg);
               this.pushEvent(
                 this.hostname,
                 "high",
                 "board.watcher.error",
                 `Watcher "${watcher.name}" webhook failed`,
-                err instanceof Error ? err.message : String(err),
+                msg,
               );
+              this.emitChange();
             });
         }
       } else if (watcher.targetKind === "attention") {
@@ -1350,6 +1457,14 @@ export class BridgeStore {
         (storedLink?.target && a.jump?.target?.trim() === storedLink.target),
     );
     if ((kind === "herdr" || kind === "rex") && liveMatch?.status === "working") {
+      this.board.recordDeliveryReceipt({
+        threadId: thread.id,
+        messageId: msg.id,
+        targetName: `${kind.toUpperCase()} (${targetHostRaw || this.hostname})`,
+        targetKind: "session",
+        status: "deferred",
+        detail: "Session is currently busy",
+      });
       this.pushEvent(
         targetHostRaw || this.hostname,
         "normal",
@@ -1362,6 +1477,14 @@ export class BridgeStore {
 
     // Mark delivered before async dispatch so re-entrant pulls never double-deliver
     this.board.setSyncMeta(dedupeKey, String(Date.now()));
+    const sessionReceiptId = this.board.recordDeliveryReceipt({
+      threadId: thread.id,
+      messageId: msg.id,
+      targetName: `${kind.toUpperCase()} (${targetHostRaw || this.hostname})`,
+      targetKind: "session",
+      status: "queued",
+      detail: `Delivering to ${sessionId.slice(0, 12)}`,
+    });
 
     const text = `[Board #${ev.channel} ${thread.id}] ${ev.actor}: ${msg.body}`;
     const actionArgs: Record<string, unknown> =
@@ -1376,9 +1499,19 @@ export class BridgeStore {
       `Board reply from ${ev.actor} → ${kind}:${sessionId.slice(0, 12)}`,
       msg.body.slice(0, 120),
     );
-    void this.runAction(pluginId, "send", actionArgs, targetHost).catch(() => {
-      // keep board event pipeline resilient
-    });
+    void this.runAction(pluginId, "send", actionArgs, targetHost)
+      .then((r) => {
+        this.board?.updateDeliveryReceipt(sessionReceiptId, r.ok ? "delivered" : "failed", r.message);
+        this.emitChange();
+      })
+      .catch((err) => {
+        this.board?.updateDeliveryReceipt(
+          sessionReceiptId,
+          "failed",
+          err instanceof Error ? err.message : String(err),
+        );
+        this.emitChange();
+      });
   }
 }
 

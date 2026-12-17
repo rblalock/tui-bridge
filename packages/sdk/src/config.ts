@@ -153,7 +153,7 @@ export function loadConfig(explicitPath?: string): BridgeConfig {
     usage: "usage-aggregator",
   };
 
-  const reservedTopLevel = new Set(["daemon", "mcp", "plugins", "ui", "tabs", "theme", "themes", "board"]);
+  const reservedTopLevel = new Set(["daemon", "mcp", "web", "plugins", "ui", "tabs", "theme", "themes", "board"]);
 
   const extractPlacement = (pluginId: string, tbl: Record<string, unknown>) => {
     const p: PluginPlacementConfig = { ...(placement[pluginId] || {}) };
@@ -430,6 +430,24 @@ export function loadConfig(explicitPath?: string): BridgeConfig {
   };
 
   const rawCorsOrigins = asStringArray(daemon["cors_origins"] ?? daemon["corsOrigins"]);
+  const webSection = asRecord(primary["web"]);
+  const expandHome = (p: string): string =>
+    p === "~" ? homedir() : p.startsWith("~/") ? join(homedir(), p.slice(2)) : p;
+  const rawWebEnabled = process.env["TUI_BRIDGE_WEB_ENABLED"];
+  const webEnabled =
+    rawWebEnabled !== undefined
+      ? /^(1|true|yes)$/i.test(rawWebEnabled.trim())
+      : webSection["enabled"] === true;
+  const webDistDir = asString(
+    process.env["TUI_BRIDGE_WEB_DIST"] || webSection["dist_dir"] || webSection["distDir"],
+    "",
+  ).trim();
+  const webTrustUsers = asStringArray(
+    webSection["trust_tailscale_users"] ?? webSection["trustTailscaleUsers"],
+  );
+  const webMediaRoots = asStringArray(
+    webSection["media_roots"] ?? webSection["mediaRoots"],
+  ).map(expandHome);
 
   return {
     machineName,
@@ -455,6 +473,14 @@ export function loadConfig(explicitPath?: string): BridgeConfig {
       ),
       tailscaleReadOnly:
         mcp["tailscale_read_only"] !== false && mcp["tailscaleReadOnly"] !== false,
+    },
+    web: {
+      enabled: webEnabled,
+      distDir: webDistDir ? expandHome(webDistDir) : undefined,
+      trustTailscaleUsers: webTrustUsers.length > 0 ? webTrustUsers : undefined,
+      tailscaleReadOnly:
+        webSection["tailscale_read_only"] !== false && webSection["tailscaleReadOnly"] !== false,
+      mediaRoots: webMediaRoots.length > 0 ? webMediaRoots : [homedir(), tmpdir()],
     },
     plugins: {
       disabled: asStringArray(pluginsSection["disabled"]),

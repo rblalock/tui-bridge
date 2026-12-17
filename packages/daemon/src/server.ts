@@ -13,6 +13,13 @@ import { WebSocket, WebSocketServer } from "ws";
 import { loadAllPlugins } from "./loader.ts";
 import { BridgeMcpServer } from "./mcp.ts";
 import { BridgeStore } from "./store.ts";
+import {
+  checkWebCsrf,
+  resolveWebAuth,
+  resolveWebDistDir,
+  serveMediaFile,
+  serveWebStatic,
+} from "./web.ts";
 
 function readBody(req: IncomingMessage, maxBytes = 2 * 1024 * 1024): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -93,7 +100,7 @@ function applyCorsHeaders(req: IncomingMessage, res: ServerResponse, configured?
   if (!allowed) return false;
   res.setHeader("Access-Control-Allow-Origin", allowed);
   res.setHeader("Vary", "Origin");
-  res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+  res.setHeader("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS");
   res.setHeader("Access-Control-Allow-Headers", "Authorization, Content-Type, Accept, Mcp-Session-Id");
   res.setHeader("Access-Control-Max-Age", "86400");
   return true;
@@ -315,20 +322,31 @@ export class BridgeDaemon {
       const wss = new WebSocketServer({ noServer: true });
 
       server.on("upgrade", (req, socket, head) => {
-        if (!isAuthorized(req, this.config.authToken)) {
-          socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n");
-          socket.destroy();
+        const url = new URL(req.url || "/", "http://localhost");
+        if (url.pathname === "/ws/spoke") {
+          if (!isAuthorized(req, this.config.authToken)) {
+            socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n");
+            socket.destroy();
+            return;
+          }
+          wss.handleUpgrade(req, socket, head, (ws) => {
+            this.handleSpokeWs(ws);
+          });
           return;
         }
-        const url = new URL(req.url || "/", "http://localhost");
-        if (url.pathname === "/ws/client" || url.pathname === "/ws/spoke") {
+        if (url.pathname === "/ws/client") {
+          const webAuth = resolveWebAuth(req, this.config);
+          if (!webAuth.authorized) {
+            socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n");
+            socket.destroy();
+            return;
+          }
           wss.handleUpgrade(req, socket, head, (ws) => {
-            if (url.pathname === "/ws/client") this.handleClientWs(ws);
-            else this.handleSpokeWs(ws);
+            this.handleClientWs(ws);
           });
-        } else {
-          socket.destroy();
+          return;
         }
+        socket.destroy();
       });
 
       server.on("error", reject);
@@ -395,7 +413,44 @@ export class BridgeDaemon {
       return;
     }
 
-    if (!isAuthorized(req, this.config.authToken)) {
+    if (url.pathname === "/api/web/theme" && req.method === "GET") {
+      const theme = this.store.getOmarchyTheme();
+      res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-cache" });
+      res.end(JSON.stringify({ ok: true, available: Boolean(theme), theme: theme ?? null }));
+      return;
+    }
+
+    if (url.pathname === "/api/web/me" && req.method === "GET") {
+      const auth = resolveWebAuth(req, this.config);
+      res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
+      res.end(
+        JSON.stringify({
+          authenticated: auth.authorized,
+          authMode: auth.mode,
+          readOnly: auth.readOnly,
+          actor: auth.actor || this.config.board?.humanActor || "human",
+          hubHost: this.store.hostname,
+          role: this.config.role,
+          webEnabled: Boolean(this.config.web?.enabled),
+        }),
+      );
+      return;
+    }
+
+    const isApiOrWs =
+      url.pathname.startsWith("/api/") ||
+      url.pathname.startsWith("/ws/") ||
+      url.pathname === "/mcp" ||
+      url.pathname === "/health";
+    if (!isApiOrWs && this.config.web?.enabled && this.config.role !== "spoke") {
+      const distDir = resolveWebDistDir(this.config);
+      if (serveWebStatic(req, res, url.pathname, distDir)) {
+        return;
+      }
+    }
+
+    const webAuth = resolveWebAuth(req, this.config);
+    if (!webAuth.authorized) {
       res.writeHead(401, {
         "Content-Type": "application/json",
         "WWW-Authenticate": 'Bearer realm="tui-bridge"',
@@ -409,6 +464,28 @@ export class BridgeDaemon {
         }),
       );
       return;
+    }
+
+    const method = (req.method || "GET").toUpperCase();
+    const isReadOnlyPost = url.pathname === "/api/board/preview-wake" && method === "POST";
+    const isMutating = (method === "POST" || method === "PUT" || method === "DELETE" || method === "PATCH") && !isReadOnlyPost;
+    if (isMutating) {
+      if (webAuth.readOnly) {
+        res.writeHead(403, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            ok: false,
+            error: "Read-only Tailscale web session; set [web] tailscale_read_only = false or authenticate with a Bearer token",
+          }),
+        );
+        return;
+      }
+      const csrf = checkWebCsrf(req, webAuth.mode);
+      if (!csrf.ok) {
+        res.writeHead(403, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: false, error: csrf.reason }));
+        return;
+      }
     }
 
     if (url.pathname === "/api/snapshot" && req.method === "GET") {
@@ -473,6 +550,68 @@ export class BridgeDaemon {
       return;
     }
 
+    if (url.pathname === "/api/board/media" && (req.method === "GET" || req.method === "HEAD")) {
+      const rawPath = url.searchParams.get("path") || "";
+      serveMediaFile(req, res, rawPath, this.config.web?.mediaRoots ?? []);
+      return;
+    }
+
+    if (url.pathname === "/api/board/actors" && req.method === "GET") {
+      const actors = this.store.board?.listKnownActors() ?? [];
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: true, actors }));
+      return;
+    }
+
+    if (url.pathname === "/api/board/preview-wake" && req.method === "POST") {
+      try {
+        const body = JSON.parse(await readBody(req)) as Record<string, unknown>;
+        const preview = this.store.board?.previewWake({
+          threadId: String(body["threadId"] || ""),
+          actor: String(body["actor"] || webAuth.actor || "human"),
+          body: String(body["body"] || ""),
+        }) ?? { linkedSession: null, watchers: [], mentions: [] };
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true, ...preview }));
+      } catch (err) {
+        res.writeHead(400, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: false, error: err instanceof Error ? err.message : "Bad request" }));
+      }
+      return;
+    }
+
+    const draftMatch = /^\/api\/board\/threads\/([^/]+)\/draft$/.exec(url.pathname);
+    if (draftMatch) {
+      const threadId = decodeURIComponent(draftMatch[1]!);
+      if (req.method === "GET") {
+        const draft = this.store.board?.getDraft(webAuth.actor, threadId) ?? null;
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true, draft }));
+        return;
+      }
+      if (req.method === "PUT") {
+        try {
+          const body = JSON.parse(await readBody(req)) as Record<string, unknown>;
+          const draft = this.store.board?.setDraft(webAuth.actor, threadId, String(body["body"] || "")) ?? {
+            body: "",
+            updatedAt: Date.now(),
+          };
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ ok: true, draft }));
+        } catch (err) {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ ok: false, error: err instanceof Error ? err.message : "Bad request" }));
+        }
+        return;
+      }
+      if (req.method === "DELETE") {
+        this.store.board?.deleteDraft(webAuth.actor, threadId);
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true }));
+        return;
+      }
+    }
+
     if (url.pathname.startsWith("/api/board/threads/") && req.method === "GET") {
       const threadId = decodeURIComponent(url.pathname.slice("/api/board/threads/".length));
       const full = this.store.board?.getThread(threadId);
@@ -481,8 +620,20 @@ export class BridgeDaemon {
         res.end(JSON.stringify({ ok: false, error: "Thread not found" }));
         return;
       }
+      const receipts = this.store.board?.getThreadDeliveryReceipts(full.thread.id) ?? [];
+      const pendingOutboxMessageIds = this.store.board?.getPendingOutboxMessageIds(full.thread.id) ?? [];
+      const syncStatus = this.store.board?.getSyncStatus();
       res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ ok: true, ...full, cursor: this.store.board?.getLatestCursor() ?? 0 }));
+      res.end(
+        JSON.stringify({
+          ok: true,
+          ...full,
+          receipts,
+          pendingOutboxMessageIds,
+          backendActive: syncStatus?.backendActive ?? "sqlite",
+          cursor: this.store.board?.getLatestCursor() ?? 0,
+        }),
+      );
       return;
     }
 

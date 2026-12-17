@@ -446,6 +446,13 @@ export interface NodeSnapshot {
   plugins: PluginHealth[];
 }
 
+export interface WebOmarchyTheme {
+  name: string;
+  mode: "dark" | "light";
+  generation?: string;
+  tokens: Record<string, string>;
+}
+
 export interface BridgeSnapshot {
   generatedAt: number;
   localMachineId: string;
@@ -465,6 +472,8 @@ export interface BridgeSnapshot {
   plugins: PluginHealth[];
   /** Live Coordination Board snapshot (channels, tasks with leases, proposals, event cursor) */
   board?: BoardSnapshot;
+  /** Live Omarchy dynamic desktop theme tokens (when running on an Omarchy host) */
+  omarchyTheme?: WebOmarchyTheme;
 }
 
 export type BoardBackendKind = "auto" | "sqlite" | "xor";
@@ -501,6 +510,20 @@ export interface BoardMessage {
   data?: Record<string, unknown>;
   noSync?: boolean;
   createdAt: number;
+}
+
+export type BoardDeliveryReceiptStatus = "queued" | "delivered" | "failed" | "deferred";
+
+export interface BoardDeliveryReceipt {
+  id: number;
+  threadId: string;
+  messageId: string;
+  targetName: string;
+  targetKind: string;
+  status: BoardDeliveryReceiptStatus;
+  detail?: string;
+  createdAt: number;
+  updatedAt: number;
 }
 
 export interface BoardThread {
@@ -749,6 +772,19 @@ export interface UiConfig {
   themes: Record<string, CustomThemeConfig>;
 }
 
+export interface WebConfig {
+  /** Serve the built Web UI SPA/PWA from `/` on Hub or standalone daemons (default false). */
+  enabled: boolean;
+  /** Optional override path to the built `packages/web/dist` static bundle. */
+  distDir?: string;
+  /** Trusted Tailscale user logins via loopback `Tailscale-User-Login` (falls back to `[mcp].trust_tailscale_users`). */
+  trustTailscaleUsers?: string[];
+  /** When true (default), Tailscale-identity-only Web requests are read-only; set false to allow seamless read+write on your tailnet. */
+  tailscaleReadOnly?: boolean;
+  /** Allowlisted local directory roots for inline media previews (`GET /api/board/media?path=...`). */
+  mediaRoots?: string[];
+}
+
 export interface BridgeConfig {
   machineName: string;
   role: "standalone" | "hub" | "spoke";
@@ -767,6 +803,7 @@ export interface BridgeConfig {
     trustTailscaleIps?: string[];
     tailscaleReadOnly?: boolean;
   };
+  web?: WebConfig;
   plugins: {
     disabled: string[];
     userDirs: string[];

@@ -8,5 +8,6 @@
       "@tui-bridge/tui": ["./packages/tui/src/index.ts"]
     }
   },
-  "include": ["packages/*/src/**/*.ts", "packages/*/test/**/*.ts"]
+  "include": ["packages/*/src/**/*.ts", "packages/*/test/**/*.ts"],
+  "exclude": ["packages/web/**"]
 }

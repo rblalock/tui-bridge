@@ -9,6 +9,8 @@ import {
   type BoardChannel,
   type BoardChannelMode,
   type BoardConfig,
+  type BoardDeliveryReceipt,
+  type BoardDeliveryReceiptStatus,
   type BoardEvent,
   type BoardInboxItem,
   type BoardInboxResult,
@@ -762,6 +764,18 @@ export class BoardEngine {
       key TEXT PRIMARY KEY,
       value TEXT NOT NULL
     )`);
+    this.db.exec(`CREATE TABLE IF NOT EXISTS board_delivery_receipts (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      thread_id TEXT NOT NULL,
+      message_id TEXT NOT NULL,
+      target_name TEXT NOT NULL,
+      target_kind TEXT NOT NULL,
+      status TEXT NOT NULL,
+      detail TEXT NOT NULL DEFAULT '',
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL
+    )`);
+    this.db.exec(`CREATE INDEX IF NOT EXISTS idx_board_delivery_receipts_thread ON board_delivery_receipts (thread_id, updated_at DESC)`);
     try {
       const curRow = this.db.prepare(`SELECT value FROM board_sync_meta WHERE key = 'xor_last_cursor'`).get() as
         | { value?: string }
@@ -800,6 +814,47 @@ export class BoardEngine {
     } catch {
       // ignore meta write errors
     }
+  }
+
+  deleteSyncMeta(key: string): void {
+    if (this.stopped) return;
+    try {
+      this.db.prepare(`DELETE FROM board_sync_meta WHERE key = ?`).run(key);
+    } catch {
+      // ignore meta delete errors
+    }
+  }
+
+  private draftMetaKey(actor: string, threadId: string): string {
+    const cleanActor = (actor || "human").trim().toLowerCase() || "human";
+    const canonical = this.resolveThreadId(threadId.trim());
+    return `web_draft:${cleanActor}:${canonical}`;
+  }
+
+  getDraft(actor: string, threadId: string): { body: string; updatedAt: number } | null {
+    if (!threadId.trim()) return null;
+    const raw = this.getSyncMeta(this.draftMetaKey(actor, threadId));
+    if (!raw) return null;
+    const parsed = safeJsonParse<{ body?: string; updatedAt?: number }>(raw, {});
+    if (typeof parsed.body !== "string" || !parsed.body) return null;
+    return { body: parsed.body, updatedAt: Number(parsed.updatedAt ?? 0) };
+  }
+
+  setDraft(actor: string, threadId: string, body: string): { body: string; updatedAt: number } {
+    const key = this.draftMetaKey(actor, threadId);
+    const trimmed = body ?? "";
+    if (!trimmed.trim()) {
+      this.deleteSyncMeta(key);
+      return { body: "", updatedAt: Date.now() };
+    }
+    const payload = { body: trimmed.slice(0, 32_000), updatedAt: Date.now() };
+    this.setSyncMeta(key, JSON.stringify(payload));
+    return payload;
+  }
+
+  deleteDraft(actor: string, threadId: string): void {
+    if (!threadId.trim()) return;
+    this.deleteSyncMeta(this.draftMetaKey(actor, threadId));
   }
 
   private isXorConfigured(): boolean {
@@ -1338,6 +1393,7 @@ export class BoardEngine {
         this.db.prepare(`UPDATE board_messages SET thread_id = ? WHERE thread_id = ?`).run(remoteId, localId);
         this.db.prepare(`UPDATE board_events SET thread_id = ? WHERE thread_id = ?`).run(remoteId, localId);
         this.db.prepare(`UPDATE board_schedules SET thread_id = ? WHERE thread_id = ?`).run(remoteId, localId);
+        this.db.prepare(`UPDATE board_delivery_receipts SET thread_id = ? WHERE thread_id = ?`).run(remoteId, localId);
         this.rememberIdAlias(localId, remoteId);
         changed = true;
       }
@@ -1349,6 +1405,7 @@ export class BoardEngine {
           this.db.prepare(`DELETE FROM board_messages WHERE id = ?`).run(localMsgId);
         }
         this.db.prepare(`UPDATE board_events SET message_id = ? WHERE message_id = ?`).run(remoteMsgId, localMsgId);
+        this.db.prepare(`UPDATE board_delivery_receipts SET message_id = ? WHERE message_id = ?`).run(remoteMsgId, localMsgId);
         this.pendingMsgReconcile.delete(localMsgId);
         changed = true;
       }
@@ -1379,6 +1436,7 @@ export class BoardEngine {
         this.db.prepare(`DELETE FROM board_messages WHERE id = ?`).run(localMsgId);
       }
       this.db.prepare(`UPDATE board_events SET message_id = ? WHERE message_id = ?`).run(remoteMsgId, localMsgId);
+      this.db.prepare(`UPDATE board_delivery_receipts SET message_id = ? WHERE message_id = ?`).run(remoteMsgId, localMsgId);
       this.pendingMsgReconcile.delete(localMsgId);
       this.db.exec("COMMIT");
     } catch {
@@ -3102,6 +3160,44 @@ export class BoardEngine {
     return { ok: true, threadId, labels };
   }
 
+  assignThread(
+    rawThreadId: string,
+    input: { assignee: string; actor: string },
+  ): { ok: boolean; error?: string; thread?: BoardThread } {
+    const threadId = this.resolveThreadId(rawThreadId);
+    const row = this.db.prepare(`SELECT * FROM board_threads WHERE id = ?`).get(threadId) as
+      | Record<string, unknown>
+      | undefined;
+    if (!row) return { ok: false, error: `Thread ${rawThreadId} not found` };
+
+    const now = Date.now();
+    const assignee = input.assignee.trim().replace(/^@+/, "");
+    const actor = input.actor.trim() || this.config.humanActor;
+    const updSql = `UPDATE board_threads SET assignee = ?, updated_at = ? WHERE id = ?`;
+    this.db.prepare(updSql).run(assignee, now, threadId);
+    const ev = this.appendEvent(
+      "thread.assigned",
+      String(row["channel"]),
+      threadId,
+      "",
+      actor,
+      { assignee },
+      now,
+    );
+    this.mirrorBoardOpToXor(
+      "board_update",
+      () => ({
+        thread_id: this.resolveThreadId(threadId),
+        assignee,
+        actor,
+      }),
+      () => [{ sql: updSql, params: [assignee, now, this.resolveThreadId(threadId)] }, ev.sqlStmt],
+    );
+    this.onChange?.(ev.event);
+    const updated = this.db.prepare(`SELECT * FROM board_threads WHERE id = ?`).get(threadId) as Record<string, unknown>;
+    return { ok: true, thread: this.rowToThread(updated) };
+  }
+
   /**
    * Compact, zero-waste 1-call inbox for a specific agent identity:
    * returns ONLY tasks assigned/claimed by `actor`, recent `@actor` mentions since `sinceCursor`,
@@ -3205,6 +3301,99 @@ export class BoardEngine {
       assigned,
       mentions,
       ready,
+    };
+  }
+
+  /**
+   * Pure read-only dry-run predicting which local linked session, `@mentions`, and local watchers
+   * would fire if `actor` posted `body` on `threadId`. Does not mutate DB or watcher cooldowns.
+   */
+  previewWake(input: { threadId: string; actor: string; body: string }): {
+    linkedSession: { kind: string; host: string; sessionId: string; actor?: string } | null;
+    watchers: Array<{ name: string; targetKind: string }>;
+    mentions: string[];
+  } {
+    const full = this.getThread(input.threadId);
+    const threadObj = full?.thread ?? null;
+    const body = String(input.body || "");
+    const actor = String(input.actor || this.config.humanActor || "human").trim();
+
+    const mentionMatches = new Set<string>();
+    for (const m of body.matchAll(/(?:^|[\s([{"'*_`])@([a-zA-Z0-9][a-zA-Z0-9_-]{0,48})(?=$|[\s.,;:!?)\]}"'*_`])/g)) {
+      if (m[1]) mentionMatches.add(`@${m[1].toLowerCase()}`);
+    }
+
+    let linkedSession: { kind: string; host: string; sessionId: string; actor?: string } | null = null;
+    if (threadObj) {
+      const autoDeliver = (threadObj.labels["auto_deliver"] || "").toLowerCase();
+      if (autoDeliver !== "false") {
+        const link = this.getSessionLinkForThread(threadObj.id);
+        if (link && link.actor.toLowerCase() !== actor.toLowerCase()) {
+          linkedSession = {
+            kind: link.kind || threadObj.labels["session_kind"] || "t3",
+            host: link.host || threadObj.labels["session_host"] || "",
+            sessionId: link.sessionId,
+            actor: link.actor,
+          };
+        } else if (threadObj.labels["t3_thread"] || threadObj.labels["session_id"]) {
+          linkedSession = {
+            kind: threadObj.labels["session_kind"] || (threadObj.labels["t3_thread"] ? "t3" : "session"),
+            host: threadObj.labels["session_host"] || "",
+            sessionId: threadObj.labels["t3_thread"] || threadObj.labels["session_id"] || "",
+          };
+        }
+      }
+    }
+
+    const matchedWatchers: Array<{ name: string; targetKind: string }> = [];
+    const watchers = this.config.watchers ?? [];
+    if (threadObj && watchers.length > 0) {
+      const eventType = "message.posted";
+      for (const w of watchers) {
+        if (w.actors && w.actors.length > 0 && !w.actors.some((a) => a.toLowerCase() === actor.toLowerCase())) continue;
+        if (w.ignoreActors && w.ignoreActors.some((a) => a.toLowerCase() === actor.toLowerCase())) continue;
+        if (w.events && w.events.length > 0 && !w.events.includes(eventType)) continue;
+        if (!matchesChannelPatterns(threadObj.channel, w.channels)) continue;
+        if (w.unassignedOnly && (threadObj.assignee.trim() !== "" || threadObj.claimedBy.trim() !== "")) continue;
+
+        const assigneeTargets = [...(w.assignees ?? []), ...(w.assignee ? [w.assignee] : [])]
+          .map((a) => a.trim().toLowerCase())
+          .filter(Boolean);
+        if (
+          assigneeTargets.length > 0 &&
+          !assigneeTargets.some(
+            (t) => threadObj.assignee.toLowerCase() === t || threadObj.claimedBy.toLowerCase() === t,
+          )
+        ) {
+          continue;
+        }
+
+        const participantTargets = [...(w.participants ?? []), ...(w.participant ? [w.participant] : [])]
+          .map((a) => a.trim().toLowerCase())
+          .filter(Boolean);
+        if (participantTargets.length > 0) {
+          if (threadObj.status === "completed" || threadObj.status === "canceled") continue;
+          const participated = participantTargets.some(
+            (t) =>
+              threadObj.author.toLowerCase() === t ||
+              threadObj.assignee.toLowerCase() === t ||
+              threadObj.claimedBy.toLowerCase() === t ||
+              Boolean(full?.messages.some((m) => m.author.toLowerCase() === t || mentionsHandle(m.body, t))),
+          );
+          if (!participated) continue;
+        }
+
+        if (w.labels && !matchesLabelFilter(threadObj.labels, w.labels)) continue;
+        if (w.mention && !mentionsHandle(body, w.mention)) continue;
+        if (w.ignoreMentions && w.ignoreMentions.some((m) => mentionsHandle(body, m))) continue;
+        matchedWatchers.push({ name: w.name, targetKind: w.targetKind });
+      }
+    }
+
+    return {
+      linkedSession,
+      watchers: matchedWatchers,
+      mentions: [...mentionMatches],
     };
   }
 
@@ -3434,6 +3623,145 @@ export class BoardEngine {
       thread: this.rowToThread(row, messages.length, messages[messages.length - 1]),
       messages,
     };
+  }
+
+  recordDeliveryReceipt(input: {
+    threadId: string;
+    messageId: string;
+    targetName: string;
+    targetKind: string;
+    status: BoardDeliveryReceiptStatus;
+    detail?: string;
+  }): number | null {
+    if (this.stopped || !input.threadId || !input.messageId) return null;
+    const threadId = this.resolveThreadId(input.threadId);
+    const now = Date.now();
+    try {
+      const info = this.db
+        .prepare(
+          `INSERT INTO board_delivery_receipts (thread_id, message_id, target_name, target_kind, status, detail, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          threadId,
+          input.messageId,
+          input.targetName,
+          input.targetKind,
+          input.status,
+          (input.detail ?? "").slice(0, 240),
+          now,
+          now,
+        );
+      return Number(info.lastInsertRowid) || null;
+    } catch {
+      return null;
+    }
+  }
+
+  updateDeliveryReceipt(id: number | null, status: BoardDeliveryReceiptStatus, detail?: string): void {
+    if (this.stopped || !id) return;
+    try {
+      this.db
+        .prepare(`UPDATE board_delivery_receipts SET status = ?, detail = ?, updated_at = ? WHERE id = ?`)
+        .run(status, (detail ?? "").slice(0, 240), Date.now(), id);
+    } catch {
+      // ignore local receipt update errors
+    }
+  }
+
+  getThreadDeliveryReceipts(rawThreadId: string): BoardDeliveryReceipt[] {
+    if (this.stopped) return [];
+    const threadId = this.resolveThreadId(rawThreadId);
+    try {
+      const rows = this.db
+        .prepare(
+          `SELECT id, thread_id, message_id, target_name, target_kind, status, detail, created_at, updated_at
+           FROM board_delivery_receipts
+           WHERE thread_id = ?
+           ORDER BY updated_at DESC
+           LIMIT 50`,
+        )
+        .all(threadId) as Record<string, unknown>[];
+      return rows.map((r) => ({
+        id: Number(r["id"]),
+        threadId: String(r["thread_id"]),
+        messageId: String(r["message_id"]),
+        targetName: String(r["target_name"]),
+        targetKind: String(r["target_kind"]),
+        status: String(r["status"]) as BoardDeliveryReceiptStatus,
+        detail: String(r["detail"] || "") || undefined,
+        createdAt: Number(r["created_at"]),
+        updatedAt: Number(r["updated_at"]),
+      }));
+    } catch {
+      return [];
+    }
+  }
+
+  getPendingOutboxMessageIds(rawThreadId: string): string[] {
+    if (this.stopped) return [];
+    const threadId = this.resolveThreadId(rawThreadId);
+    try {
+      const rows = this.db
+        .prepare(`SELECT local_msg_id FROM board_xor_outbox WHERE local_thread_id = ? AND local_msg_id != ''`)
+        .all(threadId) as Array<{ local_msg_id?: string }>;
+      return rows.map((r) => String(r.local_msg_id || "")).filter(Boolean);
+    } catch {
+      return [];
+    }
+  }
+
+  /**
+   * Lists deduplicated actor handles known to the Board (watcher handles, assignees, authors,
+   * and recent message participants) for @mention autocomplete. Exposes NO watcher URLs or secrets.
+   */
+  listKnownActors(): Array<{ handle: string; hasWatcher: boolean; role: string }> {
+    const byLower = new Map<string, { handle: string; hasWatcher: boolean; role: string }>();
+    const add = (raw: string, hasWatcher: boolean, role: string) => {
+      const clean = raw.trim().replace(/^@+/, "");
+      if (!clean || clean === "system" || clean === "scheduler") return;
+      const key = clean.toLowerCase();
+      const prev = byLower.get(key);
+      if (!prev) {
+        byLower.set(key, { handle: clean, hasWatcher, role });
+      } else {
+        if (hasWatcher) prev.hasWatcher = true;
+        if (prev.role === "participant" && role !== "participant") prev.role = role;
+      }
+    };
+
+    for (const w of this.config.watchers ?? []) {
+      if (w.mention) add(w.mention, true, "watcher");
+      if (w.assignee) add(w.assignee, true, "watcher");
+      for (const a of w.assignees ?? []) add(a, true, "watcher");
+      if (w.participant) add(w.participant, true, "watcher");
+      for (const p of w.participants ?? []) add(p, true, "watcher");
+    }
+
+    if (!this.stopped) {
+      try {
+        const rows = this.db
+          .prepare(
+            `SELECT DISTINCT actor FROM (
+               SELECT author AS actor FROM board_threads
+               UNION SELECT assignee AS actor FROM board_threads WHERE assignee != ''
+               UNION SELECT claimed_by AS actor FROM board_threads WHERE claimed_by != ''
+               UNION SELECT author AS actor FROM board_messages ORDER BY 1
+             ) WHERE actor != '' LIMIT 100`,
+          )
+          .all() as Array<{ actor?: string }>;
+        for (const r of rows) {
+          if (r.actor) add(String(r.actor), false, "participant");
+        }
+      } catch {
+        // ignore query errors
+      }
+    }
+
+    return [...byLower.values()].sort((a, b) => {
+      if (a.hasWatcher !== b.hasWatcher) return a.hasWatcher ? -1 : 1;
+      return a.handle.localeCompare(b.handle);
+    });
   }
 
   searchThreads(opts: BoardSearchOptions = {}): BoardSearchResult {
