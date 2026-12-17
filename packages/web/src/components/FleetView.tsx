@@ -243,15 +243,40 @@ export function FleetView({
     [onActivity],
   );
 
-  // Canvas geometry for Flows (max 3 columns per row so Fit stays crisp ~85-100% instead of 45%)
+  // Canvas geometry for Flows (max 3 columns per row, dynamic row heights + outer left spine for wrapped rows)
   const flowAgents = useMemo(() => leadAgents.slice(0, 6), [leadAgents]);
   const flowCols = Math.max(1, Math.min(3, flowAgents.length));
   const flowRows = Math.max(1, Math.ceil(flowAgents.length / flowCols));
   const flowCardW = 268;
   const flowGapX = 24;
-  const flowRowGapY = 260;
-  const flowCanvasW = Math.max(640, flowCols * flowCardW + (flowCols + 1) * flowGapX);
-  const flowCanvasH = 176 + flowRows * flowRowGapY + 40;
+  const flowBusMargin = flowRows > 1 ? 36 : 0;
+  const flowContentW = Math.max(640, flowCols * flowCardW + (flowCols + 1) * flowGapX);
+  const flowCanvasW = flowContentW + flowBusMargin;
+  const flowRowYStart = 172;
+  const flowRowTops = useMemo(() => {
+    const tops: number[] = [];
+    let y = flowRowYStart;
+    for (let r = 0; r < flowRows; r++) {
+      tops.push(y);
+      let maxH = 140;
+      for (let c = 0; c < flowCols; c++) {
+        const agent = flowAgents[r * flowCols + c];
+        if (!agent) continue;
+        const isNeeds = agentNeedsAction(agent);
+        const linked = agent.jump?.sessionId ? threadBySessionId.get(agent.jump.sessionId) : null;
+        const subs = childMap.get(agent.id) ?? [];
+        const subCount = subs.length > 0 ? subs.length : Math.min(4, (agent.graph ?? []).length);
+        let h = 132;
+        if (isNeeds && (linked || agent.jump?.url)) h += 108;
+        else if (!isNeeds && linked) h += 64;
+        if (subCount > 0) h += 14 + subCount * 36;
+        if (h > maxH) maxH = h;
+      }
+      y += maxH + 60;
+    }
+    return { tops, totalH: y + 20 };
+  }, [flowAgents, flowCols, flowRows, agentNeedsAction, threadBySessionId, childMap]);
+  const flowCanvasH = Math.max(420, flowRowTops.totalH);
 
   const fitCanvasToView = useCallback(() => {
     const vp = viewportRef.current;
@@ -918,10 +943,10 @@ export function FleetView({
     const gapX = flowGapX;
     const canvasW = flowCanvasW;
     const rootW = 264;
-    const rootX = (canvasW - rootW) / 2;
+    const rootX = flowBusMargin + (flowContentW - rootW) / 2;
     const rootY = 24;
     const rootH = 92;
-    const rowY = 172;
+    const spineX = 16;
 
     const handleCanvasPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
       // Allow left-click or middle-click drag anywhere on the canvas (except controls/links/inputs)
@@ -1032,51 +1057,58 @@ export function FleetView({
                 }}
                 className="relative will-change-transform"
               >
-                {/* SVG Orthogonal Connector Layer */}
+                {/* SVG Orthogonal Connector Layer (routes wrapped rows around outer left spine, never through Row 0 cards) */}
                 <svg
                   width={canvasW}
                   height={flowCanvasH}
                   className="pointer-events-none absolute inset-0"
                 >
-                  {flowAgents.map((agent, idx) => {
-                    const row = Math.floor(idx / flowCols);
-                    const col = idx % flowCols;
-                    const rowCount = Math.min(flowCols, flowAgents.length - row * flowCols);
-                    const rowTotalW = rowCount * cardW + (rowCount - 1) * gapX;
-                    const rowStartX = (canvasW - rowTotalW) / 2;
-                    const startX = rootX + rootW / 2;
-                    const startY = rootY + rootH;
-                    const nodeX = rowStartX + col * (cardW + gapX) + cardW / 2;
-                    const nodeY = rowY + row * flowRowGapY;
-                    const meta = statusMeta(agent);
-                    const isNeeds = agentNeedsAction(agent);
-                    const isWorking = agent.status === "working";
-                    const strokeColor = isNeeds ? "var(--warn)" : isWorking ? meta.edgeColor : "var(--border-strong)";
-                    const strokeOpacity = isNeeds || isWorking ? 0.85 : 0.45;
-                    const strokeWidth = isNeeds || isWorking ? 1.6 : 1.2;
-                    const d =
-                      row === 0
-                        ? `M ${startX} ${startY} L ${startX} ${startY + 26} L ${nodeX} ${startY + 26} L ${nodeX} ${nodeY}`
-                        : `M ${startX} ${startY} L ${startX} ${nodeY - 22} L ${nodeX} ${nodeY - 22} L ${nodeX} ${nodeY}`;
-                    return (
-                      <g key={agent.id}>
-                        <path
-                          d={d}
-                          fill="none"
-                          stroke={strokeColor}
-                          strokeOpacity={strokeOpacity}
-                          strokeWidth={strokeWidth}
-                          strokeDasharray={isNeeds ? "5 4" : undefined}
-                        />
-                        <circle
-                          cx={nodeX}
-                          cy={nodeY}
-                          r={3.5}
-                          fill={isNeeds ? "var(--warn)" : isWorking ? meta.edgeColor : "var(--fg-subtle)"}
-                        />
-                      </g>
-                    );
-                  })}
+                  {flowAgents
+                    .map((agent, idx) => ({ agent, idx }))
+                    .sort((a, b) => {
+                      const rank = (ag: AgentItem) => (agentNeedsAction(ag) ? 2 : ag.status === "working" ? 1 : 0);
+                      return rank(a.agent) - rank(b.agent);
+                    })
+                    .map(({ agent, idx }) => {
+                      const row = Math.floor(idx / flowCols);
+                      const col = idx % flowCols;
+                      const rowCount = Math.min(flowCols, flowAgents.length - row * flowCols);
+                      const rowTotalW = rowCount * cardW + (rowCount - 1) * gapX;
+                      const rowStartX = flowBusMargin + (flowContentW - rowTotalW) / 2;
+                      const startX = rootX + rootW / 2;
+                      const startY = rootY + rootH;
+                      const topBusY = startY + 26;
+                      const nodeX = rowStartX + col * (cardW + gapX) + cardW / 2;
+                      const nodeY = flowRowTops.tops[row] ?? flowRowYStart;
+                      const meta = statusMeta(agent);
+                      const isNeeds = agentNeedsAction(agent);
+                      const isWorking = agent.status === "working";
+                      const strokeColor = isNeeds ? "var(--warn)" : isWorking ? meta.edgeColor : "var(--border-strong)";
+                      const strokeOpacity = isNeeds || isWorking ? 0.85 : 0.45;
+                      const strokeWidth = isNeeds || isWorking ? 1.6 : 1.2;
+                      const d =
+                        row === 0
+                          ? `M ${startX} ${startY} L ${startX} ${topBusY} L ${nodeX} ${topBusY} L ${nodeX} ${nodeY}`
+                          : `M ${startX} ${startY} L ${startX} ${topBusY} L ${spineX} ${topBusY} L ${spineX} ${nodeY - 24} L ${nodeX} ${nodeY - 24} L ${nodeX} ${nodeY}`;
+                      return (
+                        <g key={agent.id}>
+                          <path
+                            d={d}
+                            fill="none"
+                            stroke={strokeColor}
+                            strokeOpacity={strokeOpacity}
+                            strokeWidth={strokeWidth}
+                            strokeDasharray={isNeeds ? "5 4" : undefined}
+                          />
+                          <circle
+                            cx={nodeX}
+                            cy={nodeY}
+                            r={3.5}
+                            fill={isNeeds ? "var(--warn)" : isWorking ? meta.edgeColor : "var(--fg-subtle)"}
+                          />
+                        </g>
+                      );
+                    })}
                 </svg>
 
                 {/* Root Hub Orchestrator Card */}
@@ -1110,9 +1142,9 @@ export function FleetView({
                   const col = idx % flowCols;
                   const rowCount = Math.min(flowCols, flowAgents.length - row * flowCols);
                   const rowTotalW = rowCount * cardW + (rowCount - 1) * gapX;
-                  const rowStartX = (canvasW - rowTotalW) / 2;
+                  const rowStartX = flowBusMargin + (flowContentW - rowTotalW) / 2;
                   const left = rowStartX + col * (cardW + gapX);
-                  const top = rowY + row * flowRowGapY;
+                  const top = flowRowTops.tops[row] ?? flowRowYStart;
                   const meta = statusMeta(agent);
                   const isSel = selected?.id === agent.id;
                   const isNeeds = agentNeedsAction(agent);
