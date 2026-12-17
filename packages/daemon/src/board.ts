@@ -223,7 +223,6 @@ const SCHEMA_STATEMENTS: string[] = [
     author TEXT NOT NULL,
     assignee TEXT NOT NULL DEFAULT '',
     claimed_by TEXT NOT NULL DEFAULT '',
-    claim_epoch INTEGER NOT NULL DEFAULT 0,
     lease_until_ms INTEGER,
     priority INTEGER NOT NULL DEFAULT 50,
     labels_json TEXT NOT NULL DEFAULT '{}',
@@ -260,14 +259,12 @@ const SCHEMA_STATEMENTS: string[] = [
     prompt TEXT NOT NULL,
     wake_target TEXT NOT NULL DEFAULT '',
     run_at_ms INTEGER NOT NULL,
-    interval_sec INTEGER NOT NULL DEFAULT 0,
     status TEXT NOT NULL DEFAULT 'pending',
     created_at INTEGER NOT NULL
   )`,
   `CREATE INDEX IF NOT EXISTS idx_board_threads_channel_status ON board_threads (channel, status, priority ASC, updated_at DESC)`,
   `CREATE INDEX IF NOT EXISTS idx_board_messages_thread ON board_messages (thread_id, created_at ASC)`,
   `CREATE INDEX IF NOT EXISTS idx_board_events_channel_cursor ON board_events (channel, cursor ASC)`,
-  `CREATE INDEX IF NOT EXISTS idx_board_events_type_created ON board_events (type, created_at DESC)`,
   `CREATE INDEX IF NOT EXISTS idx_board_schedules_due ON board_schedules (status, run_at_ms ASC)`,
 ];
 
@@ -871,6 +868,7 @@ export class BoardEngine {
     if (!schCols.has("interval_sec")) {
       this.db.exec(`ALTER TABLE board_schedules ADD COLUMN interval_sec INTEGER NOT NULL DEFAULT 0`);
     }
+    this.db.exec(`CREATE INDEX IF NOT EXISTS idx_board_events_type_created ON board_events (type, created_at DESC)`);
     try {
       const curRow = this.db.prepare(`SELECT value FROM board_sync_meta WHERE key = 'xor_last_cursor'`).get() as
         | { value?: string }
