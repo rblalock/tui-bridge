@@ -2630,4 +2630,123 @@ describe("@tui-bridge/daemon Coordination Board", () => {
       store.stop();
     }
   });
+
+  it("syncs session_link labels to Board threads and delivers human/coordinator replies back to linked local T3 sessions", async () => {
+    const delivered: Array<{ sessionId: string; text: string }> = [];
+    const mockT3Plugin = {
+      source: "builtin" as const,
+      path: "mock-t3",
+      manifest: {
+        id: "agents-t3",
+        name: "Mock T3",
+        version: "0.1.0",
+        description: "Mock T3 plugin for two-way Board reply delivery test",
+        kind: "agent-source" as const,
+        scope: "machine" as const,
+        pollIntervalMs: 60_000,
+        collect: () => ({
+          agents: [
+            {
+              id: "t3:arch1:11111111-2222-3333-4444-555555555555",
+              name: "Hobbiton",
+              kind: "t3",
+              kindLabel: "T3",
+              host: "arch1",
+              workspace: "hobbiton",
+              status: "review" as const,
+              statusLabel: "REVIEW READY",
+              activity: "Waiting",
+              latest: "Waiting",
+              sinceMs: Date.now() - 1000,
+              jump: {
+                kind: "t3code" as const,
+                sessionId: "11111111-2222-3333-4444-555555555555",
+                cwd: "/repos/hobbiton",
+              },
+            },
+          ],
+        }),
+        actions: {
+          send: {
+            id: "send",
+            description: "Send to mock T3 thread",
+            mutating: true,
+            run: (_ctx: unknown, args: Record<string, unknown>) => {
+              delivered.push({ sessionId: String(args["sessionId"]), text: String(args["text"]) });
+              return { ok: true, message: "sent" };
+            },
+          },
+        },
+      },
+    };
+
+    const cfg: BridgeConfig = {
+      machineName: "arch1",
+      role: "hub",
+      port: 0,
+      bindHost: "127.0.0.1",
+      socketPath: "/tmp/tui-bridge-test-session-wake.sock",
+      hubUrl: "",
+      authToken: "",
+      mcp: { enabled: true, allowActions: ["*"] },
+      plugins: { disabled: [], userDirs: [], config: {} },
+      ui: { tabs: [], placement: {}, themes: {} },
+      board: {
+        enabled: true,
+        backend: "sqlite",
+        dbPath: ":memory:",
+        xorProject: "board",
+        xorDb: "default",
+        syncIntervalMs: 60_000,
+        defaultLeaseSec: 900,
+        humanActor: "rblalock",
+      },
+    };
+
+    const store = new BridgeStore(cfg, [mockT3Plugin]);
+    await store.start();
+    const mcp = new BridgeMcpServer(store);
+    try {
+      const postRes = await mcp.callTool("board_post", {
+        channel: "tasks",
+        kind: "task",
+        title: "Hobbiton Orc silhouettes",
+        body: "Working on Isengard.",
+        actor: "codex-hobbiton",
+      });
+      const tid = (postRes.data as { thread: { id: string } }).thread.id;
+
+      // Claiming automatically links the live T3 session AND syncs session_* + t3_thread labels onto the Board thread!
+      const claimRes = await mcp.callTool("board_task_claim", {
+        threadId: tid,
+        actor: "codex-hobbiton",
+      });
+      assert.equal(claimRes.ok, true);
+      const threadAfterClaim = store.board!.getThread(tid)!.thread;
+      assert.equal(threadAfterClaim.labels["session_id"], "11111111-2222-3333-4444-555555555555");
+      assert.equal(threadAfterClaim.labels["session_kind"], "t3");
+      assert.equal(threadAfterClaim.labels["session_host"], "arch1");
+      assert.equal(threadAfterClaim.labels["t3_thread"], "11111111-2222-3333-4444-555555555555");
+
+      // 1. Self reply from owning actor must NOT echo back to session
+      await mcp.callTool("board_reply", { threadId: tid, actor: "codex-hobbiton", body: "Self update" });
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(delivered.length, 0);
+
+      // 2. [auto] mirror reply must NOT echo back to session
+      store.board!.reply(tid, { author: "grok-bot", body: "[auto] mirrored noise", data: { autoMirror: true } });
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(delivered.length, 0);
+
+      // 3. Human/coordinator reply delivers directly to linked local T3 thread exactly once!
+      await mcp.callTool("board_reply", { threadId: tid, actor: "grok-bot", body: "Rick picked Variant B — ship it." });
+      await new Promise((r) => setTimeout(r, 30));
+      assert.equal(delivered.length, 1);
+      assert.equal(delivered[0]!.sessionId, "11111111-2222-3333-4444-555555555555");
+      assert.match(delivered[0]!.text, /Rick picked Variant B/);
+    } finally {
+      mcp.stop();
+      store.stop();
+    }
+  });
 });

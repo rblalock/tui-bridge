@@ -1,8 +1,14 @@
 import {
+  buildChoiceReplyPayload,
+  buildPlanReplyPayload,
   formatAge,
+  parseBoardBlocks,
   parseBoardFilterQuery,
   type AgentItem,
+  type BoardChoiceBlock,
   type BoardMessage,
+  type BoardPlanBlock,
+  type BoardReviewBlock,
   type BoardThread,
   type BridgeSnapshot,
   type HostRow,
@@ -2809,6 +2815,9 @@ export function createBridgeView(
         }
       } else {
         let y = detailRect.y + 1;
+        let activePlanBlock: BoardPlanBlock | null = null;
+        let activeChoiceBlock: BoardChoiceBlock | null = null;
+        let activeReviewBlock: BoardReviewBlock | null = null;
         if (selected) {
           const headerY = y++;
           const idPill = ` ${selected.id} `;
@@ -2858,6 +2867,8 @@ export function createBridgeView(
           const textW = Math.max(8, iw - 2);
           const msgs = state.boardThreadMessages[selected.id] ?? (selected.latestMessage ? [selected.latestMessage] : []);
           const renderedLines: Array<{ text: string; tone: number; bold?: boolean }> = [];
+          const cardInnerW = Math.max(8, textW - 3);
+
           for (const m of msgs) {
             const ts = new Date(m.createdAt).toLocaleTimeString("en-US", { hour: "2-digit", minute: "2-digit" });
             renderedLines.push({
@@ -2865,8 +2876,105 @@ export function createBridgeView(
               tone: m.author === "scheduler" ? pal.amber : pal.blue,
               bold: true,
             });
-            for (const wl of wrapTextLines(m.body, textW)) {
-              renderedLines.push({ text: wl, tone: pal.text });
+            const resp = m.data?.["blockResponse"] as { kind?: string } | undefined;
+            if (resp?.kind === "plan") activePlanBlock = null;
+            if (resp?.kind === "choice") activeChoiceBlock = null;
+
+            const parsed = parseBoardBlocks(m.body);
+            if (parsed.prose) {
+              for (const wl of wrapTextLines(parsed.prose, textW)) {
+                renderedLines.push({ text: wl, tone: pal.text });
+              }
+            }
+            for (const blk of parsed.blocks) {
+              if (blk.kind === "plan") {
+                activePlanBlock = blk;
+                renderedLines.push({
+                  text: `┌ PLAN v${blk.version} · ${blk.title}`,
+                  tone: pal.amber,
+                  bold: true,
+                });
+                if (blk.items.length > 0) {
+                  for (const item of blk.items) {
+                    const mark = item.checked ? "☑" : "☐";
+                    for (const wl of wrapTextLines(`${mark} ${item.text}`, cardInnerW)) {
+                      renderedLines.push({ text: `│ ${wl}`, tone: item.checked ? pal.green : pal.text });
+                    }
+                  }
+                } else if (blk.rawBody) {
+                  for (const wl of wrapTextLines(blk.rawBody, cardInnerW)) {
+                    renderedLines.push({ text: `│ ${wl}`, tone: pal.text });
+                  }
+                }
+                renderedLines.push({
+                  text: `└ [a] Approve & Start   [r] Reply with changes`,
+                  tone: pal.muted,
+                });
+              } else if (blk.kind === "choice") {
+                activeChoiceBlock = blk;
+                renderedLines.push({
+                  text: `┌ CHOICE · ${blk.prompt}`,
+                  tone: pal.teal,
+                  bold: true,
+                });
+                blk.options.forEach((opt, idx) => {
+                  const imgTag = opt.image ? " [img]" : "";
+                  for (const wl of wrapTextLines(`[${opt.id || idx + 1}] ${opt.label}${imgTag}`, cardInnerW)) {
+                    renderedLines.push({ text: `│ ${wl}`, tone: pal.white });
+                  }
+                  if (opt.description) {
+                    for (const wl of wrapTextLines(`    ${opt.description}`, cardInnerW)) {
+                      renderedLines.push({ text: `│ ${wl}`, tone: pal.muted });
+                    }
+                  }
+                });
+                renderedLines.push({
+                  text: `└ Click an option below (or [r] reply)`,
+                  tone: pal.muted,
+                });
+              } else if (blk.kind === "review") {
+                activeReviewBlock = blk;
+                const refSpan = blk.base && blk.head ? ` (${blk.base}..${blk.head})` : "";
+                renderedLines.push({
+                  text: `┌ GUIDED REVIEW · ${blk.title}${refSpan}`,
+                  tone: pal.blue,
+                  bold: true,
+                });
+                for (const sec of blk.sections) {
+                  for (const wl of wrapTextLines(`• ${sec}`, cardInnerW)) {
+                    renderedLines.push({ text: `│ ${wl}`, tone: pal.text });
+                  }
+                }
+                if (blk.url) {
+                  renderedLines.push({ text: `└ [o] ${blk.url}`, tone: pal.teal });
+                } else {
+                  renderedLines.push({ text: `└ [r] Send review feedback`, tone: pal.muted });
+                }
+              } else if (blk.kind === "run") {
+                const secTxt = blk.uses.length > 0 ? ` · uses: ${blk.uses.join(", ")}` : "";
+                renderedLines.push({
+                  text: `┌ RUN · ${blk.title}${secTxt}`,
+                  tone: pal.amber,
+                  bold: true,
+                });
+                if (blk.folder) renderedLines.push({ text: `│ cwd: ${blk.folder}`, tone: pal.muted });
+                for (const wl of wrapTextLines(`$ ${blk.command}`, cardInnerW)) {
+                  renderedLines.push({ text: `│ ${wl}`, tone: pal.teal });
+                }
+                renderedLines.push({ text: `└ Local command block`, tone: pal.muted });
+              } else if (blk.kind === "secret") {
+                renderedLines.push({
+                  text: `┌ SECRET · ${blk.name}${blk.where ? ` (${blk.where})` : ""}`,
+                  tone: pal.amber,
+                  bold: true,
+                });
+                if (blk.why) {
+                  for (const wl of wrapTextLines(blk.why, cardInnerW)) {
+                    renderedLines.push({ text: `│ ${wl}`, tone: pal.muted });
+                  }
+                }
+                renderedLines.push({ text: `└ Store in OS keychain (never paste in chat)`, tone: pal.muted });
+              }
             }
             renderedLines.push({ text: "", tone: pal.muted });
           }
@@ -2960,20 +3068,37 @@ export function createBridgeView(
             state.boardComposerMode = "reply";
             state.boardComposerText = "";
           });
+          if (activePlanBlock) {
+            const planToApprove = activePlanBlock;
+            addBtn("a Approve Plan", pal.green, () => {
+              const payload = buildPlanReplyPayload(planToApprove, "approve");
+              runBoardUiAction("reply", { threadId: selected.id, body: payload.body, data: payload.data }, selected.id);
+            });
+          }
+          if (activeChoiceBlock && activeChoiceBlock.options.length > 0) {
+            const choiceBlock = activeChoiceBlock;
+            for (const opt of choiceBlock.options.slice(0, 4)) {
+              addBtn(`Pick ${opt.id}`, pal.amber, () => {
+                const payload = buildChoiceReplyPayload(choiceBlock, [opt]);
+                runBoardUiAction("reply", { threadId: selected.id, body: payload.body, data: payload.data }, selected.id);
+              });
+            }
+          }
+          const openableUrl = activeReviewBlock?.url || selected.externalRef;
+          if (openableUrl) {
+            addBtn(activeReviewBlock?.url ? "o Open Review" : "o Open Ref", pal.blue, () => {
+              actions.runAction({
+                id: "open_url",
+                pluginId: "core",
+                label: activeReviewBlock?.url ? "Open Guided Review" : "Open Reference",
+                args: { url: openableUrl },
+              });
+            });
+          }
           addBtn("y Copy ID", pal.blue, () => {
             frame.copy(selected.id);
             setToast(`Copied thread ID · ${selected.id}`);
           });
-          if (selected.externalRef) {
-            addBtn("o Open Ref", pal.blue, () => {
-              actions.runAction({
-                id: "open_url",
-                pluginId: "core",
-                label: "Open Reference",
-                args: { url: selected.externalRef! },
-              });
-            });
-          }
           if (selected.kind === "proposal" && selected.status === "open") {
             addBtn("a Approve→Task", pal.green, () => {
               runBoardUiAction("approve", { threadId: selected.id, targetChannel: "tasks" }, selected.id);
@@ -3424,6 +3549,46 @@ export function createBridgeView(
             if (cur && cur.kind === "proposal" && cur.status === "open") {
               runBoardUiAction("approve", { threadId: cur.id, targetChannel: "tasks" }, cur.id);
               return true;
+            }
+            if (cur) {
+              const msgs = state.boardThreadMessages[cur.id] ?? (cur.latestMessage ? [cur.latestMessage] : []);
+              let pendingPlan: BoardPlanBlock | null = null;
+              for (const m of msgs) {
+                const resp = m.data?.["blockResponse"] as { kind?: string } | undefined;
+                if (resp?.kind === "plan") pendingPlan = null;
+                for (const blk of parseBoardBlocks(m.body).blocks) {
+                  if (blk.kind === "plan") pendingPlan = blk;
+                }
+              }
+              if (pendingPlan) {
+                const payload = buildPlanReplyPayload(pendingPlan, "approve");
+                runBoardUiAction("reply", { threadId: cur.id, body: payload.body, data: payload.data }, cur.id);
+                return true;
+              }
+            }
+          }
+          return false;
+        case "o":
+          if (currentTabSpec().kind === "board" && state.boardSelectedThreadId) {
+            const cur = getFilteredBoardThreads(snap).find((t) => t.id === state.boardSelectedThreadId);
+            if (cur) {
+              const msgs = state.boardThreadMessages[cur.id] ?? (cur.latestMessage ? [cur.latestMessage] : []);
+              let reviewUrl = "";
+              for (const m of msgs) {
+                for (const blk of parseBoardBlocks(m.body).blocks) {
+                  if (blk.kind === "review" && blk.url) reviewUrl = blk.url;
+                }
+              }
+              const targetUrl = reviewUrl || cur.externalRef || "";
+              if (targetUrl) {
+                actions.runAction({
+                  id: "open_url",
+                  pluginId: "core",
+                  label: reviewUrl ? "Open Guided Review" : "Open Reference",
+                  args: { url: targetUrl },
+                });
+                return true;
+              }
             }
           }
           return false;

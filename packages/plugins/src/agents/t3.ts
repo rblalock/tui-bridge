@@ -5,10 +5,24 @@ import { DatabaseSync } from "node:sqlite";
 import {
   definePlugin,
   openExternalUrl,
+  safeExec,
   type AgentItem,
   type AgentStatus,
   type GraphNode,
 } from "@tui-bridge/sdk";
+
+function resolveT3Bin(): string {
+  const candidates = [
+    join(homedir(), ".local", "bin", "t3"),
+    "/opt/homebrew/bin/t3",
+    "/usr/local/bin/t3",
+    "/usr/bin/t3",
+  ];
+  for (const c of candidates) {
+    if (existsSync(c)) return c;
+  }
+  return "t3";
+}
 
 function t3Home(): string {
   return process.env["T3CODE_HOME"] || join(homedir(), ".t3");
@@ -365,6 +379,39 @@ export const t3Plugin = definePlugin({
           return { ok: false, message: "Invalid t3code:// URL" };
         }
         return openExternalUrl(url);
+      },
+    },
+    send: {
+      id: "send",
+      description: "Send a message to a T3 Code thread via `t3 thread send` (queues safely without interrupting a busy turn)",
+      mutating: true,
+      inputSchema: {
+        type: "object",
+        properties: {
+          sessionId: { type: "string", description: "Target T3 thread ID" },
+          text: { type: "string", description: "Message text to deliver as the thread's next turn" },
+        },
+        required: ["sessionId", "text"],
+      },
+      async run(_ctx, args) {
+        const tid = String(args["sessionId"] || args["threadId"] || args["target"] || "").trim();
+        const text = String(args["text"] || "").trim();
+        if (!tid || !text) {
+          return { ok: false, message: "Missing sessionId or text" };
+        }
+        const bin = resolveT3Bin();
+        const res = await safeExec(bin, ["thread", "send", tid, text], { timeoutMs: 12_000 });
+        if (!res.ok) {
+          return {
+            ok: false,
+            message: res.stderr.trim() || res.stdout.trim() || `t3 thread send failed for ${tid}`,
+          };
+        }
+        return {
+          ok: true,
+          message: `Delivered message to T3 thread ${tid}`,
+          data: { threadId: tid, stdout: res.stdout.trim() },
+        };
       },
     },
     read_output: {

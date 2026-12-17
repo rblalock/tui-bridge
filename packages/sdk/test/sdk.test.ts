@@ -3,7 +3,17 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
-import { definePlugin, formatAge, formatCompactNumber, parseBoardFilterQuery, parseToml, verifyPlugin } from "../src/index.ts";
+import {
+  buildChoiceReplyPayload,
+  buildPlanReplyPayload,
+  definePlugin,
+  formatAge,
+  formatCompactNumber,
+  parseBoardBlocks,
+  parseBoardFilterQuery,
+  parseToml,
+  verifyPlugin,
+} from "../src/index.ts";
 import { loadConfig } from "../src/config.ts";
 
 describe("@tui-bridge/sdk", () => {
@@ -257,5 +267,97 @@ target = "cmd"
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it("parses :::plan, :::choice (with images), :::review, :::run, and :::secret blocks cleanly", () => {
+    const body = [
+      "Ready for your look.",
+      "",
+      ":::plan",
+      "title: Two-way Board session delivery",
+      "version: 2",
+      "- [x] Sync session_link labels to XOR",
+      "- [ ] Forward replies into T3 threads",
+      ":::",
+      "",
+      ":::choice",
+      "prompt: Pick Orc silhouette",
+      "- id: a | label: Variant A | image: https://example.com/a.jpg | desc: Heavy armor",
+      "- id: b | label: Variant B | image: https://example.com/b.jpg | desc: Scout silhouette",
+      ":::",
+      "",
+      ":::review",
+      "title: Guided Review PR #210",
+      "url: https://systemofreason.com/pages/review-210",
+      "base: 4880988",
+      "head: e1d7b47",
+      "- 1. Lock and outbox",
+      "- 2. Full ID reconcile",
+      ":::",
+      "",
+      ":::run",
+      "title: Run suite",
+      "folder: /repos/tui-bridge",
+      "uses: VERCEL_TOKEN, $XOR_API_KEY",
+      "```bash",
+      "pnpm test",
+      "```",
+      ":::",
+      "",
+      ":::secret",
+      "name: `XOR_API_KEY`",
+      "where: https://systemofreason.com/account",
+      "Needed for Board sync",
+      ":::",
+    ].join("\n");
+
+    const parsed = parseBoardBlocks(body);
+    assert.equal(parsed.prose, "Ready for your look.");
+    assert.equal(parsed.blocks.length, 5);
+
+    const [plan, choice, review, run, secret] = parsed.blocks;
+    assert.equal(plan?.kind, "plan");
+    if (plan?.kind === "plan") {
+      assert.equal(plan.title, "Two-way Board session delivery");
+      assert.equal(plan.version, 2);
+      assert.equal(plan.items.length, 2);
+      assert.equal(plan.items[0]?.checked, true);
+      const reply = buildPlanReplyPayload(plan, "approve");
+      assert.match(reply.body, /Approved plan/);
+      assert.equal((reply.data["blockResponse"] as { action: string }).action, "approve");
+    }
+
+    assert.equal(choice?.kind, "choice");
+    if (choice?.kind === "choice") {
+      assert.equal(choice.prompt, "Pick Orc silhouette");
+      assert.equal(choice.options.length, 2);
+      assert.equal(choice.options[0]?.image, "https://example.com/a.jpg");
+      const pick = buildChoiceReplyPayload(choice, [choice.options[1]!]);
+      assert.match(pick.body, /Variant B/);
+      assert.deepEqual((pick.data["blockResponse"] as { selected: string[] }).selected, ["b"]);
+    }
+
+    assert.equal(review?.kind, "review");
+    if (review?.kind === "review") {
+      assert.equal(review.url, "https://systemofreason.com/pages/review-210");
+      assert.equal(review.sections.length, 2);
+    }
+
+    assert.equal(run?.kind, "run");
+    if (run?.kind === "run") {
+      assert.deepEqual(run.uses, ["VERCEL_TOKEN", "XOR_API_KEY"]);
+      assert.equal(run.command, "pnpm test");
+    }
+
+    assert.equal(secret?.kind, "secret");
+    if (secret?.kind === "secret") {
+      assert.equal(secret.name, "XOR_API_KEY");
+      assert.equal(secret.where, "https://systemofreason.com/account");
+    }
+
+    // Unclosed fence degrades cleanly to plain prose
+    const unclosed = parseBoardBlocks(":::plan\ntitle: Oops\n- step 1");
+    assert.equal(unclosed.blocks.length, 0);
+    assert.match(unclosed.prose, /title: Oops/);
   });
 });

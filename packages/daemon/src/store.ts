@@ -148,6 +148,7 @@ export class BridgeStore {
               `[#${ev.channel}] ${ev.type} by ${ev.actor}`,
             );
             this.dispatchBoardWatchers(ev);
+            this.deliverBoardReplyToLinkedSession(ev);
           }
           this.emitChange();
         },
@@ -396,16 +397,43 @@ export class BridgeStore {
     const explicitSid = explicit.sessionId?.trim();
     if (explicitSid) refs.add(explicitSid);
 
+    const liveAgents = this.getAllLiveAgents();
+    const findLiveBySid = (sid: string) =>
+      liveAgents.find((a) => a.jump?.sessionId?.trim() === sid || a.jump?.target?.trim() === sid);
+
     let linked: string | undefined;
     for (const sid of refs) {
-      this.board.setSessionLink(sid, canonicalThreadId, actor);
+      const live = findLiveBySid(sid);
+      const kind = live?.kind || (sid.length === 36 && sid.includes("-") ? "t3" : undefined);
+      const host = live?.host || this.hostname;
+      this.board.setSessionLink(sid, canonicalThreadId, actor, {
+        kind,
+        host,
+        target: live?.jump?.target,
+      });
+      this.board.syncSessionLabelsToThread(canonicalThreadId, {
+        sessionId: sid,
+        kind,
+        host,
+        actor,
+      });
       if (!linked) linked = sid;
     }
     if (!linked) {
-      const matched = matchActorToLiveAgent(actor, this.getAllLiveAgents());
-      const liveSid = matched?.jump?.sessionId?.trim();
+      const matched = matchActorToLiveAgent(actor, liveAgents);
+      const liveSid = matched?.jump?.sessionId?.trim() || matched?.jump?.target?.trim();
       if (liveSid) {
-        this.board.setSessionLink(liveSid, canonicalThreadId, actor);
+        this.board.setSessionLink(liveSid, canonicalThreadId, actor, {
+          kind: matched?.kind,
+          host: matched?.host || this.hostname,
+          target: matched?.jump?.target,
+        });
+        this.board.syncSessionLabelsToThread(canonicalThreadId, {
+          sessionId: liveSid,
+          kind: matched?.kind,
+          host: matched?.host || this.hostname,
+          actor,
+        });
         linked = liveSid;
       }
     }
@@ -922,20 +950,23 @@ export class BridgeStore {
         }
         case "reply": {
           const body = str("body");
+          const dataObj =
+            args["data"] && typeof args["data"] === "object" && !Array.isArray(args["data"])
+              ? (args["data"] as Record<string, unknown>)
+              : undefined;
           const res = this.board.reply(str("threadId"), {
             author: actor,
             body,
+            ...(dataObj ? { data: dataObj } : {}),
             noSync: Boolean(args["noSync"]),
           });
           if (!res.ok) return { ok: false, message: res.error || "Reply failed" };
           const canonicalId = res.message!.threadId;
           const explicitReplySid = str("sessionId") || str("t3ThreadId");
-          for (const sid of [
-            ...(explicitReplySid ? [explicitReplySid] : []),
-            ...extractSessionRefs({ body }),
-          ]) {
-            this.board.setSessionLink(sid, canonicalId, actor);
-          }
+          this.linkSessionForBoardAction(canonicalId, actor, {
+            sessionId: explicitReplySid || undefined,
+            body,
+          });
           return {
             ok: true,
             message: `Replied to ${canonicalId}`,
@@ -1261,6 +1292,93 @@ export class BridgeStore {
         }
       }
     }
+  }
+
+  /**
+   * Two-way local session delivery: when a human or coordinator posts a reply on a Board thread
+   * linked to a local T3 / Herdr / Rex session, deliver that reply directly to the owning session
+   * on its host (deduplicated per message ID, never echoing self/autoMirror messages, and guarding
+   * active Herdr/Rex working panes).
+   */
+  private deliverBoardReplyToLinkedSession(ev: BoardEvent): void {
+    if (!this.board || !this.board.hasWriterLock()) return;
+    if (ev.type !== "message.posted" && ev.type !== "proposal.approved" && ev.type !== "task.reopened") return;
+    if (!ev.threadId || !ev.messageId) return;
+
+    const dedupeKey = `session_delivered:${ev.messageId}`;
+    if (this.board.getSyncMeta(dedupeKey)) return;
+
+    const full = this.board.getThread(ev.threadId);
+    if (!full) return;
+    const { thread, messages } = full;
+    if (thread.status === "completed" || thread.status === "canceled" || thread.status === "failed") return;
+    if ((thread.labels["auto_deliver"] || "").toLowerCase() === "false") return;
+
+    const msg = messages.find((m) => m.id === ev.messageId) ?? messages[messages.length - 1];
+    if (!msg || msg.noSync) return;
+    if (msg.data?.["autoMirror"] === true || msg.body.startsWith("[auto] ")) return;
+
+    const storedLink = this.board.getSessionLinkForThread(thread.id);
+    const labelT3 = thread.labels["t3_thread"]?.trim() || "";
+    const labelSid = thread.labels["session_id"]?.trim() || labelT3;
+    const sessionId = storedLink?.sessionId || labelSid;
+    if (!sessionId) return;
+
+    const ownerActor = (storedLink?.actor || thread.claimedBy || thread.assignee || "").trim().toLowerCase();
+    const senderActor = (ev.actor || msg.author || "").trim().toLowerCase();
+    if (!senderActor || (ownerActor && senderActor === ownerActor)) return;
+
+    const kind = (
+      storedLink?.kind ||
+      thread.labels["session_kind"] ||
+      (labelT3 ? "t3" : "")
+    )
+      .trim()
+      .toLowerCase();
+    if (kind !== "t3" && kind !== "herdr" && kind !== "rex") return;
+
+    const targetHostRaw = (storedLink?.host || thread.labels["session_host"] || "").trim();
+    const targetHost = targetHostRaw && targetHostRaw !== this.hostname ? targetHostRaw : undefined;
+
+    const pluginId = kind === "t3" ? "agents-t3" : kind === "herdr" ? "agents-herdr" : "agents-rex";
+    if (!targetHost && !this.pluginStates.has(pluginId)) return;
+
+    const liveAgents = this.getAllLiveAgents();
+    const liveMatch = liveAgents.find(
+      (a) =>
+        a.jump?.sessionId?.trim() === sessionId ||
+        (storedLink?.target && a.jump?.target?.trim() === storedLink.target),
+    );
+    if ((kind === "herdr" || kind === "rex") && liveMatch?.status === "working") {
+      this.pushEvent(
+        targetHostRaw || this.hostname,
+        "normal",
+        "board.session.deferred",
+        `Deferred Board reply to busy ${kind} session ${sessionId.slice(0, 12)}`,
+        `${ev.actor}: ${msg.body.slice(0, 100)}`,
+      );
+      return;
+    }
+
+    // Mark delivered before async dispatch so re-entrant pulls never double-deliver
+    this.board.setSyncMeta(dedupeKey, String(Date.now()));
+
+    const text = `[Board #${ev.channel} ${thread.id}] ${ev.actor}: ${msg.body}`;
+    const actionArgs: Record<string, unknown> =
+      kind === "t3"
+        ? { sessionId, text }
+        : { target: storedLink?.target || liveMatch?.jump?.target || sessionId, text };
+
+    this.pushEvent(
+      targetHostRaw || this.hostname,
+      "normal",
+      "board.session.delivered",
+      `Board reply from ${ev.actor} → ${kind}:${sessionId.slice(0, 12)}`,
+      msg.body.slice(0, 120),
+    );
+    void this.runAction(pluginId, "send", actionArgs, targetHost).catch(() => {
+      // keep board event pipeline resilient
+    });
   }
 }
 

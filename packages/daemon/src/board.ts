@@ -1117,18 +1117,35 @@ export class BoardEngine {
     this.reindexThreadFts(this.resolveThreadId(remoteId), localId);
   }
 
-  getSessionLink(sessionId: string): { boardThreadId: string; actor: string; updatedAt: number } | null {
+  getSessionLink(sessionId: string): {
+    boardThreadId: string;
+    actor: string;
+    kind?: string;
+    host?: string;
+    target?: string;
+    updatedAt: number;
+  } | null {
     if (this.stopped || !sessionId.trim()) return null;
     try {
       const row = this.db
         .prepare(`SELECT value FROM board_sync_meta WHERE key = ?`)
         .get(`session_link:${sessionId.trim()}`) as { value?: string } | undefined;
       if (!row?.value) return null;
-      const parsed = safeJsonParse<{ boardThreadId?: string; actor?: string; updatedAt?: number }>(row.value, {});
+      const parsed = safeJsonParse<{
+        boardThreadId?: string;
+        actor?: string;
+        kind?: string;
+        host?: string;
+        target?: string;
+        updatedAt?: number;
+      }>(row.value, {});
       if (!parsed.boardThreadId || !parsed.actor) return null;
       return {
         boardThreadId: this.resolveThreadId(parsed.boardThreadId),
         actor: parsed.actor,
+        ...(typeof parsed.kind === "string" && parsed.kind ? { kind: parsed.kind } : {}),
+        ...(typeof parsed.host === "string" && parsed.host ? { host: parsed.host } : {}),
+        ...(typeof parsed.target === "string" && parsed.target ? { target: parsed.target } : {}),
         updatedAt: Number(parsed.updatedAt ?? 0),
       };
     } catch {
@@ -1136,15 +1153,126 @@ export class BoardEngine {
     }
   }
 
-  setSessionLink(sessionId: string, boardThreadId: string, actor: string): void {
+  getSessionLinkForThread(rawThreadId: string): {
+    sessionId: string;
+    boardThreadId: string;
+    actor: string;
+    kind?: string;
+    host?: string;
+    target?: string;
+    updatedAt: number;
+  } | null {
+    if (this.stopped || !rawThreadId.trim()) return null;
+    const canonical = this.resolveThreadId(rawThreadId);
+    try {
+      const rows = this.db
+        .prepare(`SELECT key, value FROM board_sync_meta WHERE key LIKE 'session_link:%'`)
+        .all() as Array<{ key?: string; value?: string }>;
+      let best: {
+        sessionId: string;
+        boardThreadId: string;
+        actor: string;
+        kind?: string;
+        host?: string;
+        target?: string;
+        updatedAt: number;
+      } | null = null;
+      for (const r of rows) {
+        if (!r.key || !r.value) continue;
+        const parsed = safeJsonParse<{
+          boardThreadId?: string;
+          actor?: string;
+          kind?: string;
+          host?: string;
+          target?: string;
+          updatedAt?: number;
+        }>(r.value, {});
+        if (!parsed.boardThreadId || !parsed.actor) continue;
+        if (this.resolveThreadId(parsed.boardThreadId) !== canonical) continue;
+        const updatedAt = Number(parsed.updatedAt ?? 0);
+        if (!best || updatedAt >= best.updatedAt) {
+          best = {
+            sessionId: r.key.slice("session_link:".length),
+            boardThreadId: canonical,
+            actor: parsed.actor,
+            ...(typeof parsed.kind === "string" && parsed.kind ? { kind: parsed.kind } : {}),
+            ...(typeof parsed.host === "string" && parsed.host ? { host: parsed.host } : {}),
+            ...(typeof parsed.target === "string" && parsed.target ? { target: parsed.target } : {}),
+            updatedAt,
+          };
+        }
+      }
+      return best;
+    } catch {
+      return null;
+    }
+  }
+
+  setSessionLink(
+    sessionId: string,
+    boardThreadId: string,
+    actor: string,
+    meta?: { kind?: string; host?: string; target?: string },
+  ): void {
     const cleanSession = sessionId.trim();
     const cleanActor = actor.trim();
     if (!cleanSession || !boardThreadId.trim() || !cleanActor) return;
     const canonical = this.resolveThreadId(boardThreadId);
+    const prev = this.getSessionLink(cleanSession);
+    const kind = meta?.kind?.trim() || prev?.kind;
+    const host = meta?.host?.trim() || prev?.host;
+    const target = meta?.target?.trim() || prev?.target;
     this.setSyncMeta(
       `session_link:${cleanSession}`,
-      JSON.stringify({ boardThreadId: canonical, actor: cleanActor, updatedAt: Date.now() }),
+      JSON.stringify({
+        boardThreadId: canonical,
+        actor: cleanActor,
+        ...(kind ? { kind } : {}),
+        ...(host ? { host } : {}),
+        ...(target ? { target } : {}),
+        updatedAt: Date.now(),
+      }),
     );
+  }
+
+  /**
+   * Syncs local session linkage metadata (`session_id`, `session_kind`, `session_host`, `t3_thread`)
+   * onto the Board thread's labels so XOR and cloud coordinators (Grok Bot / Devin) know the exact
+   * owning local session without guessing. No-op when labels already match (zero idle write churn).
+   */
+  syncSessionLabelsToThread(
+    rawThreadId: string,
+    link: { sessionId: string; kind?: string; host?: string; actor?: string },
+  ): boolean {
+    if (this.stopped || !this.writerLocked) return false;
+    const cleanSession = link.sessionId.trim();
+    if (!cleanSession) return false;
+    const canonical = this.resolveThreadId(rawThreadId);
+    const full = this.getThread(canonical);
+    if (!full) return false;
+
+    const desired: Record<string, string> = {
+      session_id: cleanSession,
+    };
+    const kind = link.kind?.trim().toLowerCase();
+    const host = link.host?.trim();
+    if (kind) desired["session_kind"] = kind;
+    if (host) desired["session_host"] = host;
+    if (kind === "t3") desired["t3_thread"] = cleanSession;
+
+    const changed: Record<string, string> = {};
+    for (const [k, v] of Object.entries(desired)) {
+      if (full.thread.labels[k] !== v) {
+        changed[k] = v;
+      }
+    }
+    if (Object.keys(changed).length === 0) return false;
+
+    const res = this.updateLabels(canonical, {
+      set: changed,
+      actor: link.actor?.trim() || "system",
+    });
+    return res.ok;
   }
 
   private rememberIdAlias(localId: string, remoteId: string): void {

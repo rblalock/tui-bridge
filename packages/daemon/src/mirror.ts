@@ -457,6 +457,20 @@ export class BoardProgressMirror {
     st.lastHash = hash;
     this.stateByThread.set(canonicalThreadId, st);
     this.savePersistedState(canonicalThreadId, now, hash, turnKey);
+    const sid = agent.jump?.sessionId?.trim();
+    if (sid) {
+      this.board.setSessionLink(sid, canonicalThreadId, target.actor, {
+        kind: agent.kind,
+        host: agent.host,
+        target: agent.jump?.target,
+      });
+      this.board.syncSessionLabelsToThread(canonicalThreadId, {
+        sessionId: sid,
+        kind: agent.kind,
+        host: agent.host,
+        actor: target.actor,
+      });
+    }
     return { posted: true, threadId: canonicalThreadId, actor: target.actor };
   }
 
