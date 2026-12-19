@@ -22,6 +22,10 @@ export interface GraphNode {
   label: string;
   status: "working" | "done" | "blocked";
   detail?: string;
+  /** Canonical AgentItem.id of the child session, when resolvable. */
+  agentId?: string;
+  /** Direct deep link or URL to open this child session natively. */
+  jumpUrl?: string;
 }
 
 export interface AgentJump {

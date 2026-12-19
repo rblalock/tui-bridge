@@ -1026,7 +1026,8 @@ export function FleetView({
     const bus2Y = machineBottomY + 22;
 
     const handleCanvasPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
-      // Allow left-click or middle-click drag anywhere on the canvas (except controls/links/inputs)
+      // Allow left-click or middle-click drag anywhere on the canvas (except controls/links/inputs).
+      // IMPORTANT: Do NOT call setPointerCapture on pointerdown — capturing early steals clicks from child <button>s!
       if (e.button !== 0 && e.button !== 1) return;
       const target = e.target as HTMLElement | null;
       if (target?.closest("a, input, textarea, select, [data-canvas-control]")) return;
@@ -1038,7 +1039,6 @@ export function FleetView({
         originY: pan.y,
         moved: false,
       };
-      e.currentTarget.setPointerCapture(e.pointerId);
     };
 
     const handleCanvasPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -1046,9 +1046,14 @@ export function FleetView({
       if (!drag || drag.pointerId !== e.pointerId) return;
       const dx = e.clientX - drag.startX;
       const dy = e.clientY - drag.startY;
-      if (!drag.moved && Math.hypot(dx, dy) > 4) {
+      if (!drag.moved && Math.hypot(dx, dy) > 5) {
         drag.moved = true;
         setIsPanning(true);
+        try {
+          e.currentTarget.setPointerCapture(e.pointerId);
+        } catch {
+          // ignore if pointer already released
+        }
       }
       if (drag.moved) {
         setPan({ x: drag.originX + dx, y: drag.originY + dy });
@@ -1083,7 +1088,15 @@ export function FleetView({
       );
       type SubEntry =
         | { kind: "live"; agent: AgentItem; active: boolean; grandchildren: AgentItem[] }
-        | { kind: "graph"; id: string; label: string; status: string; active: boolean };
+        | {
+            kind: "graph";
+            id: string;
+            label: string;
+            status: string;
+            active: boolean;
+            agentId?: string;
+            jumpUrl?: string;
+          };
       const mergedSubs: SubEntry[] = [
         ...liveSubs.map((sub) => ({
           kind: "live" as const,
@@ -1097,6 +1110,8 @@ export function FleetView({
           label: g.label,
           status: g.status,
           active: g.status === "working" || g.status === "blocked",
+          agentId: g.agentId,
+          jumpUrl: g.jumpUrl,
         })),
       ].sort((a, b) => Number(b.active) - Number(a.active));
 
@@ -1125,7 +1140,15 @@ export function FleetView({
           <button
             type="button"
             onClick={() => onSelectAgent(agent.id)}
-            className={`tb-card w-full rounded-[14px] px-4 py-4 text-left shadow-[0_8px_24px_rgba(0,0,0,0.28)] transition ${
+            onDoubleClick={() => {
+              if (agent.jump?.url) window.open(agent.jump.url, "_self");
+            }}
+            title={
+              agent.jump?.url
+                ? "Click to inspect · Double-click to open natively"
+                : "Click to inspect in right panel"
+            }
+            className={`tb-card w-full cursor-pointer rounded-[14px] px-4 py-4 text-left shadow-[0_8px_24px_rgba(0,0,0,0.28)] transition hover:border-[var(--border-strong)] ${
               isNeeds
                 ? "border-[var(--warn-border)] shadow-[0_0_0_1px_rgba(245,158,11,0.18)]"
                 : isSel
@@ -1267,8 +1290,36 @@ export function FleetView({
                       </div>
                     );
                   }
+                  const knownSubAgent = entry.agentId
+                    ? [...agents, ...recentAgents].find((a) => a.id === entry.agentId)
+                    : undefined;
+                  const canSelectSub = Boolean(knownSubAgent);
+                  const canJumpSub = Boolean(entry.jumpUrl);
                   return (
-                    <div key={entry.id} className="flex items-center justify-between gap-2 px-3 py-2 text-[12px]">
+                    <button
+                      key={entry.id}
+                      type="button"
+                      onClick={() => {
+                        if (knownSubAgent) {
+                          onSelectAgent(knownSubAgent.id);
+                        } else if (entry.jumpUrl) {
+                          window.open(entry.jumpUrl, "_self");
+                        } else {
+                          onSelectAgent(agent.id);
+                          if (agent.kind === "t3") setInspectorTab("activity");
+                        }
+                      }}
+                      title={
+                        canSelectSub
+                          ? "Inspect sub-agent in right panel"
+                          : canJumpSub
+                            ? "Open sub-agent thread"
+                            : "Inspect parent activity trace"
+                      }
+                      className={`flex w-full cursor-pointer items-center justify-between gap-2 px-3 py-2 text-left text-[12px] transition hover:bg-[var(--surface-hover)] ${
+                        knownSubAgent && selected?.id === knownSubAgent.id ? "bg-[var(--surface-hover)]" : ""
+                      }`}
+                    >
                       <span className="inline-flex min-w-0 items-center gap-2">
                         <span
                           className={`tb-dot shrink-0 ${
@@ -1281,8 +1332,11 @@ export function FleetView({
                         />
                         <span className="truncate text-[var(--fg)]">{entry.label}</span>
                       </span>
-                      <span className="mono shrink-0 text-[10.5px] text-[var(--fg-subtle)]">{entry.status}</span>
-                    </div>
+                      <span className="mono inline-flex shrink-0 items-center gap-1 text-[10.5px] text-[var(--fg-subtle)]">
+                        <span>{entry.status}</span>
+                        {canJumpSub && !canSelectSub && <ExternalIcon size={10} />}
+                      </span>
+                    </button>
                   );
                 })}
               </div>
@@ -1589,15 +1643,21 @@ export function FleetView({
 
                 {/* Tier 1: Active Machine / Project Group Cards */}
                 {flowLayout.groups.map((group) => (
-                  <div
+                  <button
                     key={`group-${group.key}`}
+                    type="button"
+                    onClick={() => {
+                      const first = group.sessions[0]?.agent;
+                      if (first) onSelectAgent(first.id);
+                    }}
+                    title={`Focus ${group.label}`}
                     style={{
                       left: group.machineCenterX - machineW / 2,
                       top: machineY,
                       width: machineW,
                       height: machineH,
                     }}
-                    className={`tb-card absolute flex items-center justify-between gap-2 rounded-[12px] px-3.5 py-2.5 shadow-[0_6px_18px_rgba(0,0,0,0.22)] ${
+                    className={`tb-card absolute flex cursor-pointer items-center justify-between gap-2 rounded-[12px] px-3.5 py-2.5 text-left shadow-[0_6px_18px_rgba(0,0,0,0.22)] transition hover:border-[var(--border-strong)] ${
                       group.needsCount > 0 ? "border-[var(--warn-border)]" : ""
                     }`}
                   >
@@ -1631,7 +1691,7 @@ export function FleetView({
                     ) : (
                       <span className="tb-badge shrink-0 text-[10px]">Ready</span>
                     )}
-                  </div>
+                  </button>
                 ))}
 
                 {/* Optional Collapsed Groups Summary Card (when >6 projects/machines exist) */}

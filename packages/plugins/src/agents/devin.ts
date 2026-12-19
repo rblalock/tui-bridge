@@ -282,11 +282,14 @@ export const devinPlugin = definePlugin({
             const child = bySid.get(cid);
             if (!child) continue;
             const cStatus = String(child["status"] || "").toLowerCase();
+            const childUrls = buildDevinSessionUrls(child["url"], cid, desktopScheme);
             graph.push({
               id: cid,
               label: String(child["title"] || cid).slice(0, 48),
               status: cStatus === "running" || cStatus === "new" ? "working" : "done",
               detail: formatPrSummary(child["pull_requests"]) || undefined,
+              agentId: `devin:${pid}:${cid}`,
+              jumpUrl: childUrls.primaryUrl || undefined,
             });
           }
 

@@ -156,7 +156,7 @@ export const t3Plugin = definePlugin({
       try {
         subStmt = db.prepare(
           `
-          SELECT subagent_id, provider, status, payload_json
+          SELECT subagent_id, child_thread_id, provider, status, payload_json
           FROM orchestration_v2_projection_subagents
           WHERE thread_id = ?
           ORDER BY rowid DESC
@@ -164,7 +164,19 @@ export const t3Plugin = definePlugin({
         `,
         );
       } catch {
-        subStmt = null;
+        try {
+          subStmt = db.prepare(
+            `
+            SELECT subagent_id, provider, status, payload_json
+            FROM orchestration_v2_projection_subagents
+            WHERE thread_id = ?
+            ORDER BY rowid DESC
+            LIMIT 20
+          `,
+          );
+        } catch {
+          subStmt = null;
+        }
       }
 
       let lastAssistantStmt: ReturnType<DatabaseSync["prepare"]> | null = null;
@@ -262,12 +274,15 @@ export const t3Plugin = definePlugin({
                   subPayload = {};
                 }
               }
+              const childTid = String(s["child_thread_id"] || "").trim();
               graph.push({
                 id: String(s["subagent_id"] || "sub"),
                 label: String(subPayload["title"] || subPayload["role"] || s["provider"] || "subagent"),
                 status:
                   st === "completed" || st === "cancelled" || st === "stopped" ? "done" : "working",
                 detail: String(subPayload["role"] || s["provider"] || ""),
+                agentId: childTid ? `t3:${ctx.host}:${childTid}` : undefined,
+                jumpUrl: childTid && environment ? `t3code://app/${environment}/${childTid}` : undefined,
               });
             }
           } catch {
