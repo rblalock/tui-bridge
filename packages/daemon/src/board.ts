@@ -142,6 +142,10 @@ export function createHttpXorSqlTransport(baseUrl: string, apiKey: string): XorS
         sql: "SELECT 1 AS ok",
       });
       if (probe.ok) return { ok: true };
+      // Don't attempt database creation on auth/quota/billing errors — surface the real probe error directly
+      if (probe.status === 401 || probe.status === 402 || probe.status === 403) {
+        return { ok: false, error: probe.error || `XOR sql_read HTTP ${probe.status}` };
+      }
       const created = await call("create", {
         kind: "database",
         project,
@@ -157,7 +161,7 @@ export function createHttpXorSqlTransport(baseUrl: string, apiKey: string): XorS
         sql: "SELECT 1 AS ok",
       });
       if (probe2.ok) return { ok: true };
-      return { ok: false, error: created.error || probe.error || "Could not access XOR database" };
+      return { ok: false, error: probe2.error || probe.error || created.error || "Could not access XOR database" };
     },
     async sqlRead(project, db, sql, params = []) {
       const res = await call("sql_read", {
