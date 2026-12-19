@@ -3,6 +3,11 @@ import type { AgentItem, BoardThread, MachineInfo } from "@tui-bridge/sdk/browse
 import { runBoardAction, runPluginAction, type T3TraceData } from "../lib/api.ts";
 import { formatRelativeAge, isThreadNeedsYou, modKeyParts } from "../lib/format.ts";
 import {
+  computeFlowsLayout,
+  type FlowGroupBy,
+  type FlowScope,
+} from "../lib/flowsLayout.ts";
+import {
   AlertIcon,
   CheckCircleIcon,
   CheckIcon,
@@ -131,7 +136,44 @@ export function FleetView({
   const [hostFilter, setHostFilter] = useState<string>("all");
   const [expandedId, setExpandedId] = useState<string | null>(selectedAgentId);
   const [expandedFlowSubs, setExpandedFlowSubs] = useState<Record<string, boolean>>({});
+  const [expandedFlowGroups, setExpandedFlowGroups] = useState<Record<string, boolean>>({});
+  const [showAllFlowGroups, setShowAllFlowGroups] = useState(false);
+  const [flowGroupBy, setFlowGroupBy] = useState<FlowGroupBy>(() => {
+    try {
+      const saved = localStorage.getItem("tui_bridge_flows_group_by");
+      if (saved === "machine" || saved === "project") return saved;
+    } catch {
+      // ignore
+    }
+    return "machine";
+  });
+  const [flowScopeOverride, setFlowScopeOverride] = useState<FlowScope | null>(() => {
+    try {
+      const saved = localStorage.getItem("tui_bridge_flows_scope");
+      if (saved === "active" || saved === "needs" || saved === "all") return saved;
+    } catch {
+      // ignore
+    }
+    return null;
+  });
   const [showRecent, setShowRecent] = useState(false);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem("tui_bridge_flows_group_by", flowGroupBy);
+    } catch {
+      // ignore
+    }
+  }, [flowGroupBy]);
+
+  useEffect(() => {
+    try {
+      if (flowScopeOverride) localStorage.setItem("tui_bridge_flows_scope", flowScopeOverride);
+      else localStorage.removeItem("tui_bridge_flows_scope");
+    } catch {
+      // ignore
+    }
+  }, [flowScopeOverride]);
 
   const [zoom, setZoom] = useState(1);
   const [pan, setPan] = useState({ x: 24, y: 20 });
@@ -244,93 +286,48 @@ export function FleetView({
     [onActivity],
   );
 
-  // Canvas geometry for Flows: Hub -> Active Machines -> Lead Sessions -> Expandable Sub-agents
-  const flowMachineGroups = useMemo(() => {
-    const byHost = new Map<string, AgentItem[]>();
-    for (const a of leadAgents) {
-      const hostKey = (a.host || "local").trim() || "local";
-      const list = byHost.get(hostKey) ?? [];
-      list.push(a);
-      byHost.set(hostKey, list);
-    }
-    const machineByHost = new Map<string, MachineInfo>();
-    for (const m of machines) machineByHost.set(m.hostname.toLowerCase(), m);
-
-    const hosts = [...byHost.keys()].sort((a, b) => {
-      const aCloud = a.toLowerCase() === "cloud";
-      const bCloud = b.toLowerCase() === "cloud";
-      if (aCloud !== bCloud) return aCloud ? 1 : -1;
-      const aHub = a.toLowerCase() === hubHost.toLowerCase();
-      const bHub = b.toLowerCase() === hubHost.toLowerCase();
-      if (aHub !== bHub) return aHub ? -1 : 1;
-      return a.localeCompare(b);
-    });
-
-    return hosts.map((host) => {
-      const info = machineByHost.get(host.toLowerCase());
-      const isCloud = host.toLowerCase() === "cloud";
-      return {
-        host,
-        isCloud,
-        online: isCloud ? true : (info?.online ?? true),
-        role: isCloud ? "Cloud" : host.toLowerCase() === hubHost.toLowerCase() ? "Hub" : "Spoke",
-        agents: byHost.get(host) ?? [],
-      };
-    });
-  }, [leadAgents, machines, hubHost]);
-
-  const flowAgents = useMemo(
-    () => flowMachineGroups.flatMap((g) => g.agents),
-    [flowMachineGroups],
-  );
-
+  // Adaptive multi-scale Flows geometry: Hub -> Machines/Projects -> Sessions (horizontal or vertical spine) -> Sub-agents
   const flowCardW = 256;
   const flowGapX = 18;
-  const flowGroupGapX = 40;
-  const flowMachineW = 220;
+  const flowGroupGapX = 36;
+  const flowMachineW = 236;
   const flowRowYStart = 254;
 
-  const flowLayout = useMemo(() => {
-    const groupWidths = flowMachineGroups.map((g) =>
-      Math.max(flowCardW, g.agents.length * flowCardW + Math.max(0, g.agents.length - 1) * flowGapX),
-    );
-    const totalGroupsW =
-      groupWidths.reduce((sum, w) => sum + w, 0) +
-      Math.max(0, flowMachineGroups.length - 1) * flowGroupGapX;
-    const canvasW = Math.max(680, totalGroupsW + 56);
-    const startX = (canvasW - totalGroupsW) / 2;
+  const flowLayout = useMemo(
+    () =>
+      computeFlowsLayout({
+        leadAgents,
+        machines,
+        hubHost,
+        groupBy: flowGroupBy,
+        scopeOverride: flowScopeOverride,
+        agentNeedsAction,
+        threadBySessionId,
+        childMap,
+        expandedGroups: expandedFlowGroups,
+        expandedSubAgents: expandedFlowSubs,
+        showAllGroups: showAllFlowGroups,
+        cardW: flowCardW,
+        gapX: flowGapX,
+        groupGapX: flowGroupGapX,
+        rowYStart: flowRowYStart,
+      }),
+    [
+      leadAgents,
+      machines,
+      hubHost,
+      flowGroupBy,
+      flowScopeOverride,
+      agentNeedsAction,
+      threadBySessionId,
+      childMap,
+      expandedFlowGroups,
+      expandedFlowSubs,
+      showAllFlowGroups,
+    ],
+  );
 
-    let cursorX = startX;
-    const groups = flowMachineGroups.map((g, gi) => {
-      const groupW = groupWidths[gi]!;
-      const groupLeft = cursorX;
-      const machineCenterX = groupLeft + groupW / 2;
-      const sessions = g.agents.map((agent, si) => {
-        const left = groupLeft + si * (flowCardW + flowGapX);
-        return { agent, left, centerX: left + flowCardW / 2 };
-      });
-      cursorX += groupW + flowGroupGapX;
-      return { ...g, groupLeft, groupW, machineCenterX, sessions };
-    });
-
-    let maxSessionH = 160;
-    for (const agent of flowAgents) {
-      const isNeeds = agentNeedsAction(agent);
-      const linked = agent.jump?.sessionId ? threadBySessionId.get(agent.jump.sessionId) : null;
-      const subs = childMap.get(agent.id) ?? [];
-      const totalSubs = subs.length + (agent.graph?.length ?? 0);
-      const isExp = Boolean(expandedFlowSubs[agent.id]);
-      const visibleSubs = isExp ? Math.min(totalSubs, 8) : Math.min(totalSubs, 3);
-      let h = 136;
-      if (isNeeds && (linked || agent.jump?.url)) h += 108;
-      else if (!isNeeds && linked) h += 64;
-      if (visibleSubs > 0) h += 16 + visibleSubs * 36 + (totalSubs > 3 ? 34 : 0);
-      if (h > maxSessionH) maxSessionH = h;
-    }
-    const canvasH = Math.max(460, flowRowYStart + maxSessionH + 56);
-    return { groups, canvasW, canvasH };
-  }, [flowMachineGroups, flowAgents, agentNeedsAction, threadBySessionId, childMap, expandedFlowSubs]);
-
+  const flowAgents = flowLayout.orderedVisibleAgents;
   const flowCanvasW = flowLayout.canvasW;
   const flowCanvasH = flowLayout.canvasH;
 
@@ -361,6 +358,18 @@ export function FleetView({
       return () => window.cancelAnimationFrame(frame);
     }
   }, [mode, flowAgents.length, fitCanvasToView]);
+
+  // Re-fit smoothly when switching By Machine / By Project or Active / Needs / All scope
+  const prevFlowViewKeyRef = useRef(`${flowGroupBy}:${flowLayout.effectiveScope}`);
+  useEffect(() => {
+    const key = `${flowGroupBy}:${flowLayout.effectiveScope}`;
+    if (mode === "flows" && prevFlowViewKeyRef.current !== key) {
+      prevFlowViewKeyRef.current = key;
+      const frame = window.requestAnimationFrame(() => fitCanvasToView());
+      return () => window.cancelAnimationFrame(frame);
+    }
+    prevFlowViewKeyRef.current = key;
+  }, [mode, flowGroupBy, flowLayout.effectiveScope, fitCanvasToView]);
 
   // Native non-passive wheel listener on Flows viewport for smooth wheel-pan + Ctrl/pinch zoom
   useEffect(() => {
@@ -1062,26 +1071,311 @@ export function FleetView({
       }
     };
 
+    const renderFlowSessionContent = (agent: AgentItem) => {
+      const meta = statusMeta(agent);
+      const isSel = selected?.id === agent.id;
+      const isNeeds = agentNeedsAction(agent);
+      const isRecessed = agent.status === "done" || agent.status === "idle";
+      const liveSubs = childMap.get(agent.id) ?? [];
+      const liveSubNames = new Set(liveSubs.map((s) => s.name.trim().toLowerCase()));
+      const extraGraphSubs = (agent.graph ?? []).filter(
+        (g) => !liveSubNames.has(g.label.trim().toLowerCase()),
+      );
+      type SubEntry =
+        | { kind: "live"; agent: AgentItem; active: boolean; grandchildren: AgentItem[] }
+        | { kind: "graph"; id: string; label: string; status: string; active: boolean };
+      const mergedSubs: SubEntry[] = [
+        ...liveSubs.map((sub) => ({
+          kind: "live" as const,
+          agent: sub,
+          active: sub.status === "working" || sub.status === "blocked",
+          grandchildren: childMap.get(sub.id) ?? [],
+        })),
+        ...extraGraphSubs.map((g) => ({
+          kind: "graph" as const,
+          id: g.id,
+          label: g.label,
+          status: g.status,
+          active: g.status === "working" || g.status === "blocked",
+        })),
+      ].sort((a, b) => Number(b.active) - Number(a.active));
+
+      const activeSubCount = mergedSubs.filter((s) => s.active).length;
+      const collapsedLimit = Math.max(3, activeSubCount);
+      const isSubsExpanded = Boolean(expandedFlowSubs[agent.id]);
+      const visibleSubs = isSubsExpanded ? mergedSubs : mergedSubs.slice(0, collapsedLimit);
+      const hiddenSubCount = Math.max(0, mergedSubs.length - visibleSubs.length);
+
+      const linked = agent.jump?.sessionId ? threadBySessionId.get(agent.jump.sessionId) : null;
+      const subtitleText =
+        agent.status === "review" && agent.activity === "Waiting for your response"
+          ? "Turn complete · ready for next prompt"
+          : agent.activity;
+      const footerLeft =
+        flowGroupBy === "project"
+          ? `${agent.host} · ${agent.usageModel || agent.kind}`
+          : agent.usageModel || agent.kindLabel;
+
+      return (
+        <div
+          className={`flex w-full flex-col gap-2.5 transition-opacity duration-150 ${
+            isRecessed && !isSel ? "opacity-55 hover:opacity-100" : "opacity-100"
+          }`}
+        >
+          <button
+            type="button"
+            onClick={() => onSelectAgent(agent.id)}
+            className={`tb-card w-full rounded-[14px] px-4 py-4 text-left shadow-[0_8px_24px_rgba(0,0,0,0.28)] transition ${
+              isNeeds
+                ? "border-[var(--warn-border)] shadow-[0_0_0_1px_rgba(245,158,11,0.18)]"
+                : isSel
+                  ? "border-[var(--border-strong)] bg-[var(--surface-hover)]"
+                  : ""
+            }`}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span className="truncate text-[14px] font-semibold text-[var(--fg)]">{agent.name}</span>
+              <span className={`${meta.badgeClass} shrink-0 text-[10.5px]`}>
+                {agent.status === "working" && <SpinnerIcon size={10} />}
+                {meta.label}
+              </span>
+            </div>
+
+            <div className="mt-1.5 line-clamp-2 text-[12.5px] leading-relaxed text-[var(--fg-muted)]">
+              {subtitleText}
+            </div>
+
+            <div className="mono mt-3 flex items-center justify-between border-t border-[var(--border)] pt-2.5 text-[11px] text-[var(--fg-subtle)]">
+              <span className="truncate">{footerLeft}</span>
+              <span className="shrink-0 pl-2">{formatRelativeAge(agent.sinceMs)}</span>
+            </div>
+          </button>
+
+          {/* Docked Actionable Decision Card beneath Needs-You nodes */}
+          {isNeeds && (linked || agent.jump?.url) && (
+            <div className="rounded-[10px] border border-[var(--warn-border)] bg-[var(--surface)] p-3">
+              <div className="flex items-center gap-1.5 text-[11.5px] font-medium text-[var(--warn)]">
+                <AlertIcon size={12} />
+                <span>Action required</span>
+              </div>
+              {linked && (
+                <div className="mt-1 line-clamp-1 text-[12px] text-[var(--fg-muted)]">{linked.title}</div>
+              )}
+              <div className="mt-2.5 flex items-center gap-2">
+                {linked && (
+                  <button
+                    type="button"
+                    className="tb-btn tb-btn-sm tb-btn-primary"
+                    onClick={() => onOpenThread(linked.id)}
+                  >
+                    Review &amp; approve
+                  </button>
+                )}
+                {agent.jump?.url && (
+                  <a href={agent.jump.url} className="tb-btn tb-btn-sm">
+                    {openLabelForAgent(agent, true)}
+                  </a>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* Non-blocking Linked Board Thread pill */}
+          {!isNeeds && linked && (
+            <button
+              type="button"
+              onClick={() => onOpenThread(linked.id)}
+              className="rounded-[10px] border border-[var(--border)] bg-[var(--surface)] px-3 py-2.5 text-left transition hover:border-[var(--border-strong)]"
+            >
+              <div className="text-[11px] font-medium text-[var(--accent)]">Board thread</div>
+              <div className="mt-0.5 truncate text-[12px] text-[var(--fg)]">{linked.title}</div>
+            </button>
+          )}
+
+          {/* Expandable Sub-Agent & Child Session Tree */}
+          {mergedSubs.length > 0 && (
+            <div
+              data-canvas-control="true"
+              className="overflow-hidden rounded-[10px] border border-[var(--border)] bg-[var(--surface)]"
+            >
+              <div
+                data-flow-scroll="true"
+                className={`divide-y divide-[var(--border)] ${
+                  isSubsExpanded ? "max-h-[260px] overflow-y-auto" : ""
+                }`}
+              >
+                {visibleSubs.map((entry) => {
+                  if (entry.kind === "live") {
+                    const sub = entry.agent;
+                    const crossHost =
+                      sub.host && agent.host && sub.host.toLowerCase() !== agent.host.toLowerCase();
+                    return (
+                      <div key={sub.id}>
+                        <button
+                          type="button"
+                          onClick={() => onSelectAgent(sub.id)}
+                          className={`flex w-full items-center justify-between gap-2 px-3 py-2 text-left text-[12px] hover:bg-[var(--surface-hover)] ${
+                            selected?.id === sub.id ? "bg-[var(--surface-hover)]" : ""
+                          }`}
+                        >
+                          <span className="inline-flex min-w-0 items-center gap-2">
+                            <span
+                              className={`tb-dot shrink-0 ${
+                                sub.status === "blocked"
+                                  ? "tb-dot-warn"
+                                  : sub.status === "working"
+                                    ? "tb-dot-accent"
+                                    : "tb-dot-ok"
+                              }`}
+                            />
+                            <span className="truncate font-medium text-[var(--fg)]">{sub.name}</span>
+                          </span>
+                          <span className="mono flex shrink-0 items-center gap-1.5 text-[10.5px] text-[var(--fg-muted)]">
+                            {crossHost && (
+                              <span className="rounded border border-[var(--border)] bg-[var(--surface-2)] px-1 text-[9.5px] text-[var(--fg-subtle)]">
+                                {sub.host}
+                              </span>
+                            )}
+                            <span>{sub.statusLabel}</span>
+                          </span>
+                        </button>
+                        {entry.grandchildren.length > 0 && (
+                          <div className="border-t border-[var(--border)]/60 bg-[var(--surface-2)]/40 pl-4">
+                            {entry.grandchildren.map((gc) => (
+                              <button
+                                key={gc.id}
+                                type="button"
+                                onClick={() => onSelectAgent(gc.id)}
+                                className="flex w-full items-center justify-between gap-2 px-3 py-1.5 text-left text-[11.5px] hover:bg-[var(--surface-hover)]"
+                              >
+                                <span className="inline-flex min-w-0 items-center gap-1.5">
+                                  <span className="text-[var(--fg-subtle)]">↳</span>
+                                  <span
+                                    className={`tb-dot shrink-0 ${
+                                      gc.status === "working" ? "tb-dot-accent" : "tb-dot-ok"
+                                    }`}
+                                  />
+                                  <span className="truncate text-[var(--fg-muted)]">{gc.name}</span>
+                                </span>
+                                <span className="mono shrink-0 text-[10px] text-[var(--fg-subtle)]">
+                                  {gc.statusLabel}
+                                </span>
+                              </button>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  }
+                  return (
+                    <div key={entry.id} className="flex items-center justify-between gap-2 px-3 py-2 text-[12px]">
+                      <span className="inline-flex min-w-0 items-center gap-2">
+                        <span
+                          className={`tb-dot shrink-0 ${
+                            entry.status === "blocked"
+                              ? "tb-dot-warn"
+                              : entry.status === "working"
+                                ? "tb-dot-accent"
+                                : "tb-dot-ok"
+                          }`}
+                        />
+                        <span className="truncate text-[var(--fg)]">{entry.label}</span>
+                      </span>
+                      <span className="mono shrink-0 text-[10.5px] text-[var(--fg-subtle)]">{entry.status}</span>
+                    </div>
+                  );
+                })}
+              </div>
+              {mergedSubs.length > collapsedLimit && (
+                <button
+                  type="button"
+                  onClick={() => setExpandedFlowSubs((prev) => ({ ...prev, [agent.id]: !isSubsExpanded }))}
+                  className="flex w-full items-center justify-between border-t border-[var(--border)] bg-[var(--surface-2)]/70 px-3 py-1.5 text-[11px] font-medium text-[var(--fg-muted)] transition hover:bg-[var(--surface-hover)] hover:text-[var(--fg)]"
+                >
+                  <span>
+                    {isSubsExpanded ? "Show fewer" : `+${hiddenSubCount} more (${mergedSubs.length} total)`}
+                  </span>
+                  <span>{isSubsExpanded ? "▴" : "▾"}</span>
+                </button>
+              )}
+            </div>
+          )}
+        </div>
+      );
+    };
+
     return (
       <div className="grid min-h-0 flex-1 grid-cols-1 gap-2 lg:grid-cols-[minmax(0,1fr)_360px]">
         {/* Primary Interactive Pan/Zoom Dot-Grid Flow Canvas */}
         <section className="tb-panel relative flex min-h-0 flex-col">
           <header className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border)] px-4 py-2.5">
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <FlowIcon size={15} className="text-[var(--fg-muted)]" />
               <span className="text-[13.5px] font-semibold text-[var(--fg)]">Live Agent Flows</span>
               <span className="tb-badge mono">
                 {leadAgents.length} live · {machines.filter((m) => m.online).length}/{machines.length} online
               </span>
+              {flowLayout.autoScopedToActive && (
+                <span className="text-[11px] text-[var(--fg-subtle)]">showing active</span>
+              )}
             </div>
 
-            <div className="flex items-center gap-2">
-              {waiting.length > 0 && (
-                <span className="tb-badge tb-badge-warn">
-                  <AlertIcon size={12} />
-                  {waiting.length} needs you
-                </span>
-              )}
+            <div className="flex flex-wrap items-center gap-2">
+              {/* Focus scope selector: Active / Needs you / All */}
+              <div className="inline-flex items-center rounded-lg border border-[var(--border)] bg-[var(--bg)] p-0.5 text-[11.5px]">
+                {(
+                  [
+                    { id: "active" as const, label: "Active" },
+                    { id: "needs" as const, label: waiting.length > 0 ? `Needs you (${waiting.length})` : "Needs you" },
+                    { id: "all" as const, label: "All" },
+                  ] as const
+                ).map((item) => {
+                  const active = flowLayout.effectiveScope === item.id;
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      aria-pressed={active}
+                      onClick={() => setFlowScopeOverride(item.id)}
+                      className={`rounded-md px-2 py-0.5 font-medium transition ${
+                        active
+                          ? "bg-[var(--surface-hover)] text-[var(--fg)]"
+                          : "text-[var(--fg-muted)] hover:text-[var(--fg)]"
+                      }`}
+                    >
+                      {item.label}
+                    </button>
+                  );
+                })}
+              </div>
+
+              {/* Group-by selector: By Machine / By Project */}
+              <div className="inline-flex items-center rounded-lg border border-[var(--border)] bg-[var(--bg)] p-0.5 text-[11.5px]">
+                {(
+                  [
+                    { id: "machine" as const, label: "By Machine" },
+                    { id: "project" as const, label: "By Project" },
+                  ] as const
+                ).map((item) => {
+                  const active = flowGroupBy === item.id;
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      aria-pressed={active}
+                      onClick={() => setFlowGroupBy(item.id)}
+                      className={`rounded-md px-2 py-0.5 font-medium transition ${
+                        active
+                          ? "bg-[var(--surface-hover)] text-[var(--fg)]"
+                          : "text-[var(--fg-muted)] hover:text-[var(--fg)]"
+                      }`}
+                    >
+                      {item.label}
+                    </button>
+                  );
+                })}
+              </div>
+
               <button type="button" className="tb-btn tb-btn-sm" onClick={() => onSwitchMode("fleet")}>
                 List view
               </button>
@@ -1108,39 +1402,56 @@ export function FleetView({
               isPanning ? "cursor-grabbing" : "cursor-grab"
             }`}
           >
-            {flowAgents.length === 0 ? (
+            {flowLayout.groups.length === 0 ? (
               <div className="flex h-full min-h-[360px] flex-col items-center justify-center gap-2 text-center">
-                <div className="text-[14px] font-medium text-[var(--fg)]">No active agents running</div>
-                <div className="text-[12.5px] text-[var(--fg-muted)]">
-                  Start a T3 thread from any Board task to watch live orchestration flows here.
+                <div className="text-[14px] font-medium text-[var(--fg)]">
+                  {leadAgents.length === 0
+                    ? "No active agents running"
+                    : flowLayout.effectiveScope === "needs"
+                      ? "No sessions waiting on you"
+                      : "No active sessions right now"}
                 </div>
+                <div className="text-[12.5px] text-[var(--fg-muted)]">
+                  {leadAgents.length === 0
+                    ? "Start a T3 thread from any Board task to watch live orchestration flows here."
+                    : `${leadAgents.length} ready/idle ${leadAgents.length === 1 ? "session is" : "sessions are"} available in All.`}
+                </div>
+                {leadAgents.length > 0 && flowLayout.effectiveScope !== "all" && (
+                  <button
+                    type="button"
+                    className="tb-btn tb-btn-sm mt-1"
+                    onClick={() => setFlowScopeOverride("all")}
+                  >
+                    Show all {leadAgents.length} sessions
+                  </button>
+                )}
               </div>
             ) : (
               <div
                 style={{
                   width: canvasW,
-                  height: flowCanvasH,
+                  minHeight: flowCanvasH,
                   transform: `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${zoom})`,
                   transformOrigin: "0 0",
                 }}
                 className="relative will-change-transform"
               >
-                {/* SVG Orthogonal Connector Layer: Hub -> Machines -> Lead Sessions */}
+                {/* SVG Orthogonal Connector Layer: Hub -> Groups -> Sessions (horizontal fan-out or vertical spine elbow) */}
                 <svg
                   width={canvasW}
-                  height={flowCanvasH}
-                  className="pointer-events-none absolute inset-0"
+                  height={rowY + 24}
+                  className="pointer-events-none absolute left-0 top-0"
                 >
-                  {/* Tier 0 -> Tier 1: Hub to each active Machine */}
+                  {/* Tier 0 -> Tier 1: Hub to each active Group (+ optional collapsed summary group) */}
                   {[...flowLayout.groups]
                     .sort((a, b) => {
                       const rank = (g: (typeof flowLayout.groups)[number]) =>
-                        g.agents.some(agentNeedsAction) ? 2 : g.agents.some((ag) => ag.status === "working") ? 1 : 0;
+                        g.needsCount > 0 ? 2 : g.workingCount > 0 ? 1 : 0;
                       return rank(a) - rank(b);
                     })
                     .map((group) => {
-                      const hasNeeds = group.agents.some(agentNeedsAction);
-                      const hasWorking = group.agents.some((ag) => ag.status === "working");
+                      const hasNeeds = group.needsCount > 0;
+                      const hasWorking = group.workingCount > 0;
                       const strokeColor = hasNeeds
                         ? "var(--warn)"
                         : hasWorking
@@ -1150,7 +1461,7 @@ export function FleetView({
                       const strokeWidth = hasNeeds || hasWorking ? 1.6 : 1.2;
                       const d = `M ${rootCenterX} ${rootBottomY} L ${rootCenterX} ${bus1Y} L ${group.machineCenterX} ${bus1Y} L ${group.machineCenterX} ${machineY}`;
                       return (
-                        <g key={`hub-${group.host}`}>
+                        <g key={`hub-${group.key}`}>
                           <path
                             d={d}
                             fill="none"
@@ -1169,9 +1480,49 @@ export function FleetView({
                       );
                     })}
 
-                  {/* Tier 1 -> Tier 2: Each Machine to its Lead Sessions */}
-                  {flowLayout.groups.flatMap((group) =>
-                    [...group.sessions]
+                  {flowLayout.collapsedGroupsSummary && (
+                    <g key="hub-collapsed-groups">
+                      <path
+                        d={`M ${rootCenterX} ${rootBottomY} L ${rootCenterX} ${bus1Y} L ${flowLayout.collapsedGroupsSummary.machineCenterX} ${bus1Y} L ${flowLayout.collapsedGroupsSummary.machineCenterX} ${machineY}`}
+                        fill="none"
+                        stroke="var(--border-strong)"
+                        strokeOpacity={0.45}
+                        strokeWidth={1.2}
+                      />
+                      <circle
+                        cx={flowLayout.collapsedGroupsSummary.machineCenterX}
+                        cy={machineY}
+                        r={3.5}
+                        fill="var(--fg-subtle)"
+                      />
+                    </g>
+                  )}
+
+                  {/* Tier 1 -> Tier 2: Horizontal fan-out OR single clean elbow into vertical left spine */}
+                  {flowLayout.groups.flatMap((group) => {
+                    if (group.layoutMode === "vertical") {
+                      const spineX = group.groupLeft + 10;
+                      const hasNeeds = group.needsCount > 0;
+                      const hasWorking = group.workingCount > 0;
+                      const strokeColor = hasNeeds
+                        ? "var(--warn)"
+                        : hasWorking
+                          ? "var(--accent)"
+                          : "var(--border-strong)";
+                      const strokeOpacity = hasNeeds || hasWorking ? 0.8 : 0.45;
+                      const elbowY = machineBottomY + 18;
+                      return [
+                        <path
+                          key={`v-elbow-${group.key}`}
+                          d={`M ${group.machineCenterX} ${machineBottomY} L ${group.machineCenterX} ${elbowY} L ${spineX} ${elbowY} L ${spineX} ${rowY}`}
+                          fill="none"
+                          stroke={strokeColor}
+                          strokeOpacity={strokeOpacity}
+                          strokeWidth={1.4}
+                        />,
+                      ];
+                    }
+                    return [...group.sessions]
                       .sort((a, b) => {
                         const rank = (ag: AgentItem) =>
                           agentNeedsAction(ag) ? 2 : ag.status === "working" ? 1 : 0;
@@ -1207,8 +1558,8 @@ export function FleetView({
                             />
                           </g>
                         );
-                      }),
-                  )}
+                      });
+                  })}
                 </svg>
 
                 {/* Root Hub Orchestrator Card */}
@@ -1236,307 +1587,259 @@ export function FleetView({
                   </div>
                 </div>
 
-                {/* Tier 1: Active Machine Nodes */}
+                {/* Tier 1: Active Machine / Project Group Cards */}
+                {flowLayout.groups.map((group) => (
+                  <div
+                    key={`group-${group.key}`}
+                    style={{
+                      left: group.machineCenterX - machineW / 2,
+                      top: machineY,
+                      width: machineW,
+                      height: machineH,
+                    }}
+                    className={`tb-card absolute flex items-center justify-between gap-2 rounded-[12px] px-3.5 py-2.5 shadow-[0_6px_18px_rgba(0,0,0,0.22)] ${
+                      group.needsCount > 0 ? "border-[var(--warn-border)]" : ""
+                    }`}
+                  >
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1.5">
+                        <span
+                          className={`tb-dot shrink-0 ${
+                            group.needsCount > 0
+                              ? "tb-dot-warn"
+                              : group.workingCount > 0
+                                ? "tb-dot-accent"
+                                : group.online
+                                  ? "tb-dot-ok"
+                                  : "tb-dot-muted"
+                          }`}
+                        />
+                        <span className="mono truncate text-[12.5px] font-semibold text-[var(--fg)]">
+                          {group.label}
+                        </span>
+                      </div>
+                      <div className="mt-0.5 truncate text-[11px] text-[var(--fg-muted)]">{group.subtitle}</div>
+                    </div>
+                    {group.needsCount > 0 ? (
+                      <span className="tb-badge tb-badge-warn shrink-0 text-[10px]">
+                        {group.needsCount} waiting
+                      </span>
+                    ) : group.workingCount > 0 ? (
+                      <span className="tb-badge tb-badge-accent shrink-0 text-[10px]">
+                        {group.workingCount} active
+                      </span>
+                    ) : (
+                      <span className="tb-badge shrink-0 text-[10px]">Ready</span>
+                    )}
+                  </div>
+                ))}
+
+                {/* Optional Collapsed Groups Summary Card (when >6 projects/machines exist) */}
+                {flowLayout.collapsedGroupsSummary && (
+                  <div
+                    data-canvas-control="true"
+                    style={{
+                      left: flowLayout.collapsedGroupsSummary.groupLeft,
+                      top: machineY,
+                      width: flowLayout.collapsedGroupsSummary.groupW,
+                    }}
+                    className="tb-card absolute rounded-[12px] border-dashed px-3.5 py-3 shadow-[0_6px_18px_rgba(0,0,0,0.2)]"
+                  >
+                    <div className="text-[12.5px] font-semibold text-[var(--fg)]">
+                      +{flowLayout.collapsedGroupsSummary.hiddenGroupCount} more{" "}
+                      {flowGroupBy === "project" ? "projects" : "machines"}
+                    </div>
+                    <div className="mt-0.5 text-[11.5px] text-[var(--fg-muted)]">
+                      {flowLayout.collapsedGroupsSummary.hiddenSessionCount} sessions
+                      {flowLayout.collapsedGroupsSummary.hiddenWorkingCount > 0
+                        ? ` · ${flowLayout.collapsedGroupsSummary.hiddenWorkingCount} working`
+                        : ""}
+                    </div>
+                    <div className="mt-2 flex flex-wrap gap-1">
+                      {flowLayout.collapsedGroupsSummary.topGroups.map((tg) => (
+                        <span key={tg.label} className="tb-badge mono text-[10px]">
+                          {tg.label} ({tg.count})
+                        </span>
+                      ))}
+                    </div>
+                    <div className="mt-2.5 flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        className="tb-btn tb-btn-sm"
+                        onClick={() => setShowAllFlowGroups(true)}
+                      >
+                        Show all
+                      </button>
+                      <button
+                        type="button"
+                        className="tb-btn tb-btn-sm"
+                        onClick={() => {
+                          setHostFilter("all");
+                          onSwitchMode("fleet");
+                        }}
+                      >
+                        Fleet →
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {/* Tier 2 & 3: Horizontal Sessions OR Vertical Spine Columns + Overflow Cluster Cards */}
                 {flowLayout.groups.map((group) => {
-                  const workingCount = group.agents.filter((a) => a.status === "working").length;
-                  const needsCount = group.agents.filter(agentNeedsAction).length;
+                  if (group.layoutMode === "horizontal") {
+                    return group.sessions.map(({ agent, left }) => (
+                      <div
+                        key={agent.id}
+                        style={{ left, top: rowY, width: cardW }}
+                        className="absolute"
+                      >
+                        {renderFlowSessionContent(agent)}
+                      </div>
+                    ));
+                  }
+
+                  // Vertical Spine Column: CSS flex stack guarantees 0px overlap even when sub-agents expand
+                  const isGroupExpanded = Boolean(expandedFlowGroups[group.key]);
+                  const hasOverflow = Boolean(group.overflow);
+                  const totalRows = group.sessions.length + (hasOverflow || isGroupExpanded ? 1 : 0);
+                  const spineTone =
+                    group.needsCount > 0
+                      ? "bg-[var(--warn)]/65"
+                      : group.workingCount > 0
+                        ? "bg-[var(--accent)]/65"
+                        : "bg-[var(--border-strong)]/60";
+
                   return (
                     <div
-                      key={`machine-${group.host}`}
-                      style={{
-                        left: group.machineCenterX - machineW / 2,
-                        top: machineY,
-                        width: machineW,
-                        height: machineH,
-                      }}
-                      className={`tb-card absolute flex items-center justify-between gap-2 rounded-[12px] px-3.5 py-2.5 shadow-[0_6px_18px_rgba(0,0,0,0.22)] ${
-                        needsCount > 0 ? "border-[var(--warn-border)]" : ""
-                      }`}
+                      key={`vcol-${group.key}`}
+                      style={{ left: group.groupLeft, top: rowY, width: group.groupW }}
+                      className="absolute flex flex-col gap-3 pl-[24px]"
                     >
-                      <div className="min-w-0">
-                        <div className="flex items-center gap-1.5">
+                      {group.sessions.map(({ agent }, idx) => {
+                        const isLast = idx === totalRows - 1;
+                        const isNeeds = agentNeedsAction(agent);
+                        const isWorking = agent.status === "working";
+                        const dotTone = isNeeds
+                          ? "bg-[var(--warn)]"
+                          : isWorking
+                            ? "bg-[var(--accent)]"
+                            : "bg-[var(--fg-subtle)]";
+                        return (
+                          <div key={agent.id} className="relative">
+                            {/* Vertical spine segment aligned to exact spineX (groupLeft + 10) */}
+                            <span
+                              aria-hidden="true"
+                              className={`pointer-events-none absolute -left-[14px] w-[1.5px] ${spineTone} ${
+                                idx === 0 ? "top-0" : "-top-3"
+                              } ${isLast ? "h-[29px]" : "bottom-0"}`}
+                            />
+                            {/* Horizontal branch tick + terminal dot */}
+                            <span
+                              aria-hidden="true"
+                              className={`pointer-events-none absolute -left-[14px] top-[28px] h-[1.5px] w-[14px] ${spineTone}`}
+                            />
+                            <span
+                              aria-hidden="true"
+                              className={`pointer-events-none absolute -left-[3.5px] top-[25px] h-[7px] w-[7px] rounded-full ${dotTone}`}
+                            />
+                            {renderFlowSessionContent(agent)}
+                          </div>
+                        );
+                      })}
+
+                      {(group.overflow || isGroupExpanded) && (
+                        <div className="relative" data-canvas-control="true">
                           <span
-                            className={`tb-dot ${
-                              needsCount > 0
-                                ? "tb-dot-warn"
-                                : workingCount > 0
-                                  ? "tb-dot-accent"
-                                  : group.online
-                                    ? "tb-dot-ok"
-                                    : "tb-dot-muted"
-                            }`}
+                            aria-hidden="true"
+                            className={`pointer-events-none absolute -left-[14px] -top-3 h-[41px] w-[1.5px] ${spineTone}`}
                           />
-                          <span className="mono truncate text-[12.5px] font-semibold text-[var(--fg)]">
-                            {group.host}
-                          </span>
+                          <span
+                            aria-hidden="true"
+                            className={`pointer-events-none absolute -left-[14px] top-[28px] h-[1.5px] w-[14px] ${spineTone}`}
+                          />
+                          <span
+                            aria-hidden="true"
+                            className="pointer-events-none absolute -left-[3.5px] top-[25px] h-[7px] w-[7px] rounded-full bg-[var(--fg-subtle)]"
+                          />
+                          <div className="tb-card rounded-[12px] border-dashed px-3.5 py-3">
+                            {group.overflow ? (
+                              <>
+                                <div className="text-[12.5px] font-semibold text-[var(--fg)]">
+                                  +{group.overflow.totalHidden} more{" "}
+                                  {group.overflow.totalHidden === 1 ? "session" : "sessions"}
+                                </div>
+                                <div className="mt-0.5 text-[11.5px] text-[var(--fg-muted)]">
+                                  {[
+                                    group.overflow.needsHidden > 0
+                                      ? `${group.overflow.needsHidden} waiting`
+                                      : null,
+                                    group.overflow.workingHidden > 0
+                                      ? `${group.overflow.workingHidden} working`
+                                      : null,
+                                    group.overflow.readyHidden > 0
+                                      ? `${group.overflow.readyHidden} ready`
+                                      : null,
+                                  ]
+                                    .filter(Boolean)
+                                    .join(" · ")}
+                                </div>
+                                {group.overflow.breakdown.length > 0 && (
+                                  <div className="mt-2 flex flex-wrap gap-1">
+                                    {group.overflow.breakdown.map((b) => (
+                                      <span key={b.label} className="tb-badge mono text-[10px]">
+                                        {b.label} · {b.count}
+                                      </span>
+                                    ))}
+                                  </div>
+                                )}
+                              </>
+                            ) : (
+                              <div className="text-[12px] text-[var(--fg-muted)]">
+                                Showing all {group.sessions.length} sessions in {group.label}
+                              </div>
+                            )}
+
+                            <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
+                              {group.canExpandMore && (
+                                <button
+                                  type="button"
+                                  className="tb-btn tb-btn-sm"
+                                  onClick={() =>
+                                    setExpandedFlowGroups((prev) => ({ ...prev, [group.key]: true }))
+                                  }
+                                >
+                                  Expand
+                                </button>
+                              )}
+                              {isGroupExpanded && (
+                                <button
+                                  type="button"
+                                  className="tb-btn tb-btn-sm"
+                                  onClick={() =>
+                                    setExpandedFlowGroups((prev) => ({ ...prev, [group.key]: false }))
+                                  }
+                                >
+                                  Collapse
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                className="tb-btn tb-btn-sm"
+                                onClick={() => {
+                                  if (group.hostFilterValue) setHostFilter(group.hostFilterValue);
+                                  else setHostFilter("all");
+                                  onSwitchMode("fleet");
+                                }}
+                              >
+                                Inspect in Fleet →
+                              </button>
+                            </div>
+                          </div>
                         </div>
-                        <div className="mt-0.5 text-[11px] text-[var(--fg-muted)]">
-                          {group.role} · {group.agents.length}{" "}
-                          {group.agents.length === 1 ? "session" : "sessions"}
-                        </div>
-                      </div>
-                      {workingCount > 0 ? (
-                        <span className="tb-badge tb-badge-accent shrink-0 text-[10px]">
-                          {workingCount} active
-                        </span>
-                      ) : needsCount > 0 ? (
-                        <span className="tb-badge tb-badge-warn shrink-0 text-[10px]">
-                          {needsCount} waiting
-                        </span>
-                      ) : (
-                        <span className="tb-badge shrink-0 text-[10px]">Ready</span>
                       )}
                     </div>
                   );
                 })}
-
-                {/* Tier 2 & 3: Lead Agent Nodes + Docked Action Cards + Expandable Sub-Agent Crew */}
-                {flowLayout.groups.flatMap((group) =>
-                  group.sessions.map(({ agent, left }) => {
-                    const top = rowY;
-                    const meta = statusMeta(agent);
-                    const isSel = selected?.id === agent.id;
-                    const isNeeds = agentNeedsAction(agent);
-                    const isRecessed = agent.status === "done" || agent.status === "idle";
-                    const liveSubs = childMap.get(agent.id) ?? [];
-                    const liveSubNames = new Set(liveSubs.map((s) => s.name.trim().toLowerCase()));
-                    const extraGraphSubs = (agent.graph ?? []).filter(
-                      (g) => !liveSubNames.has(g.label.trim().toLowerCase()),
-                    );
-                    type SubEntry =
-                      | { kind: "live"; agent: AgentItem; active: boolean; grandchildren: AgentItem[] }
-                      | { kind: "graph"; id: string; label: string; status: string; active: boolean };
-                    const mergedSubs: SubEntry[] = [
-                      ...liveSubs.map((sub) => ({
-                        kind: "live" as const,
-                        agent: sub,
-                        active: sub.status === "working" || sub.status === "blocked",
-                        grandchildren: childMap.get(sub.id) ?? [],
-                      })),
-                      ...extraGraphSubs.map((g) => ({
-                        kind: "graph" as const,
-                        id: g.id,
-                        label: g.label,
-                        status: g.status,
-                        active: g.status === "working" || g.status === "blocked",
-                      })),
-                    ].sort((a, b) => Number(b.active) - Number(a.active));
-
-                    const activeSubCount = mergedSubs.filter((s) => s.active).length;
-                    const collapsedLimit = Math.max(3, activeSubCount);
-                    const isSubsExpanded = Boolean(expandedFlowSubs[agent.id]);
-                    const visibleSubs = isSubsExpanded ? mergedSubs : mergedSubs.slice(0, collapsedLimit);
-                    const hiddenSubCount = Math.max(0, mergedSubs.length - visibleSubs.length);
-
-                    const linked = agent.jump?.sessionId ? threadBySessionId.get(agent.jump.sessionId) : null;
-                    const subtitleText =
-                      agent.status === "review" && agent.activity === "Waiting for your response"
-                        ? "Turn complete · ready for next prompt"
-                        : agent.activity;
-
-                    return (
-                      <div
-                        key={agent.id}
-                        style={{ left, top, width: cardW }}
-                        className={`absolute flex flex-col gap-2.5 transition-opacity duration-150 ${
-                          isRecessed && !isSel ? "opacity-55 hover:opacity-100" : "opacity-100"
-                        }`}
-                      >
-                        <button
-                          type="button"
-                          onClick={() => onSelectAgent(agent.id)}
-                          className={`tb-card w-full rounded-[14px] px-4 py-4 text-left shadow-[0_8px_24px_rgba(0,0,0,0.28)] transition ${
-                            isNeeds
-                              ? "border-[var(--warn-border)] shadow-[0_0_0_1px_rgba(245,158,11,0.18)]"
-                              : isSel
-                                ? "border-[var(--border-strong)] bg-[var(--surface-hover)]"
-                                : ""
-                          }`}
-                        >
-                          <div className="flex items-center justify-between gap-2">
-                            <span className="truncate text-[14px] font-semibold text-[var(--fg)]">
-                              {agent.name}
-                            </span>
-                            <span className={`${meta.badgeClass} shrink-0 text-[10.5px]`}>
-                              {agent.status === "working" && <SpinnerIcon size={10} />}
-                              {meta.label}
-                            </span>
-                          </div>
-
-                          <div className="mt-1.5 line-clamp-2 text-[12.5px] leading-relaxed text-[var(--fg-muted)]">
-                            {subtitleText}
-                          </div>
-
-                          <div className="mono mt-3 flex items-center justify-between border-t border-[var(--border)] pt-2.5 text-[11px] text-[var(--fg-subtle)]">
-                            <span className="truncate">{agent.usageModel || agent.kindLabel}</span>
-                            <span className="shrink-0 pl-2">{formatRelativeAge(agent.sinceMs)}</span>
-                          </div>
-                        </button>
-
-                        {/* Docked Actionable Decision Card beneath Needs-You nodes */}
-                        {isNeeds && (linked || agent.jump?.url) && (
-                          <div className="rounded-[10px] border border-[var(--warn-border)] bg-[var(--surface)] p-3">
-                            <div className="flex items-center gap-1.5 text-[11.5px] font-medium text-[var(--warn)]">
-                              <AlertIcon size={12} />
-                              <span>Action required</span>
-                            </div>
-                            {linked && (
-                              <div className="mt-1 line-clamp-1 text-[12px] text-[var(--fg-muted)]">
-                                {linked.title}
-                              </div>
-                            )}
-                            <div className="mt-2.5 flex items-center gap-2">
-                              {linked && (
-                                <button
-                                  type="button"
-                                  className="tb-btn tb-btn-sm tb-btn-primary"
-                                  onClick={() => onOpenThread(linked.id)}
-                                >
-                                  Review &amp; approve
-                                </button>
-                              )}
-                              {agent.jump?.url && (
-                                <a href={agent.jump.url} className="tb-btn tb-btn-sm">
-                                  {openLabelForAgent(agent, true)}
-                                </a>
-                              )}
-                            </div>
-                          </div>
-                        )}
-
-                        {/* Non-blocking Linked Board Thread pill */}
-                        {!isNeeds && linked && (
-                          <button
-                            type="button"
-                            onClick={() => onOpenThread(linked.id)}
-                            className="rounded-[10px] border border-[var(--border)] bg-[var(--surface)] px-3 py-2.5 text-left transition hover:border-[var(--border-strong)]"
-                          >
-                            <div className="text-[11px] font-medium text-[var(--accent)]">Board thread</div>
-                            <div className="mt-0.5 truncate text-[12px] text-[var(--fg)]">{linked.title}</div>
-                          </button>
-                        )}
-
-                        {/* Expandable Sub-Agent & Child Session Tree */}
-                        {mergedSubs.length > 0 && (
-                          <div
-                            data-canvas-control="true"
-                            className="overflow-hidden rounded-[10px] border border-[var(--border)] bg-[var(--surface)]"
-                          >
-                            <div
-                              data-flow-scroll="true"
-                              className={`divide-y divide-[var(--border)] ${
-                                isSubsExpanded ? "max-h-[260px] overflow-y-auto" : ""
-                              }`}
-                            >
-                              {visibleSubs.map((entry) => {
-                                if (entry.kind === "live") {
-                                  const sub = entry.agent;
-                                  const crossHost =
-                                    sub.host && agent.host && sub.host.toLowerCase() !== agent.host.toLowerCase();
-                                  return (
-                                    <div key={sub.id}>
-                                      <button
-                                        type="button"
-                                        onClick={() => onSelectAgent(sub.id)}
-                                        className={`flex w-full items-center justify-between gap-2 px-3 py-2 text-left text-[12px] hover:bg-[var(--surface-hover)] ${
-                                          selected?.id === sub.id ? "bg-[var(--surface-hover)]" : ""
-                                        }`}
-                                      >
-                                        <span className="inline-flex min-w-0 items-center gap-2">
-                                          <span
-                                            className={`tb-dot shrink-0 ${
-                                              sub.status === "blocked"
-                                                ? "tb-dot-warn"
-                                                : sub.status === "working"
-                                                  ? "tb-dot-accent"
-                                                  : "tb-dot-ok"
-                                            }`}
-                                          />
-                                          <span className="truncate font-medium text-[var(--fg)]">{sub.name}</span>
-                                        </span>
-                                        <span className="mono flex shrink-0 items-center gap-1.5 text-[10.5px] text-[var(--fg-muted)]">
-                                          {crossHost && (
-                                            <span className="rounded border border-[var(--border)] bg-[var(--surface-2)] px-1 text-[9.5px] text-[var(--fg-subtle)]">
-                                              {sub.host}
-                                            </span>
-                                          )}
-                                          <span>{sub.statusLabel}</span>
-                                        </span>
-                                      </button>
-                                      {entry.grandchildren.length > 0 && (
-                                        <div className="border-t border-[var(--border)]/60 bg-[var(--surface-2)]/40 pl-4">
-                                          {entry.grandchildren.map((gc) => (
-                                            <button
-                                              key={gc.id}
-                                              type="button"
-                                              onClick={() => onSelectAgent(gc.id)}
-                                              className="flex w-full items-center justify-between gap-2 px-3 py-1.5 text-left text-[11.5px] hover:bg-[var(--surface-hover)]"
-                                            >
-                                              <span className="inline-flex min-w-0 items-center gap-1.5">
-                                                <span className="text-[var(--fg-subtle)]">↳</span>
-                                                <span
-                                                  className={`tb-dot shrink-0 ${
-                                                    gc.status === "working" ? "tb-dot-accent" : "tb-dot-ok"
-                                                  }`}
-                                                />
-                                                <span className="truncate text-[var(--fg-muted)]">{gc.name}</span>
-                                              </span>
-                                              <span className="mono shrink-0 text-[10px] text-[var(--fg-subtle)]">
-                                                {gc.statusLabel}
-                                              </span>
-                                            </button>
-                                          ))}
-                                        </div>
-                                      )}
-                                    </div>
-                                  );
-                                }
-                                return (
-                                  <div
-                                    key={entry.id}
-                                    className="flex items-center justify-between gap-2 px-3 py-2 text-[12px]"
-                                  >
-                                    <span className="inline-flex min-w-0 items-center gap-2">
-                                      <span
-                                        className={`tb-dot shrink-0 ${
-                                          entry.status === "blocked"
-                                            ? "tb-dot-warn"
-                                            : entry.status === "working"
-                                              ? "tb-dot-accent"
-                                              : "tb-dot-ok"
-                                        }`}
-                                      />
-                                      <span className="truncate text-[var(--fg)]">{entry.label}</span>
-                                    </span>
-                                    <span className="mono shrink-0 text-[10.5px] text-[var(--fg-subtle)]">
-                                      {entry.status}
-                                    </span>
-                                  </div>
-                                );
-                              })}
-                            </div>
-                            {mergedSubs.length > collapsedLimit && (
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  setExpandedFlowSubs((prev) => ({ ...prev, [agent.id]: !isSubsExpanded }))
-                                }
-                                className="flex w-full items-center justify-between border-t border-[var(--border)] bg-[var(--surface-2)]/70 px-3 py-1.5 text-[11px] font-medium text-[var(--fg-muted)] transition hover:bg-[var(--surface-hover)] hover:text-[var(--fg)]"
-                              >
-                                <span>
-                                  {isSubsExpanded
-                                    ? "Show fewer"
-                                    : `+${hiddenSubCount} more (${mergedSubs.length} total)`}
-                                </span>
-                                <span>{isSubsExpanded ? "▴" : "▾"}</span>
-                              </button>
-                            )}
-                          </div>
-                        )}
-                      </div>
-                    );
-                  }),
-                )}
               </div>
             )}
           </div>
