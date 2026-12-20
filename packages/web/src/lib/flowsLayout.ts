@@ -1,7 +1,7 @@
 import type { AgentItem, BoardThread, MachineInfo } from "@tui-bridge/sdk/browser";
 
 export type FlowScope = "active" | "needs" | "all";
-export type FlowGroupBy = "machine" | "project";
+export type FlowGroupBy = "flat" | "project";
 
 export interface FlowOverflowSummary {
   totalHidden: number;
@@ -27,6 +27,8 @@ export interface FlowGroupLayout {
   isCloud: boolean;
   online: boolean;
   hostFilterValue: string | null;
+  /** When true, no intermediate Tier-1 group card is rendered — sessions connect directly from Hub. */
+  directFromHub: boolean;
   layoutMode: "horizontal" | "vertical";
   totalCount: number;
   workingCount: number;
@@ -71,7 +73,11 @@ export interface ComputeFlowsLayoutInput {
 
 export interface ComputeFlowsLayoutResult {
   effectiveScope: FlowScope;
+  effectiveGroupBy: FlowGroupBy;
   autoScopedToActive: boolean;
+  autoGroupedByProject: boolean;
+  directSessionsMode: boolean;
+  sessionRowY: number;
   totalLeadCount: number;
   visibleLeadCount: number;
   groups: FlowGroupLayout[];
@@ -83,6 +89,7 @@ export interface ComputeFlowsLayoutResult {
 
 const DEFAULT_MAX_GROUPS = 6;
 const AUTO_ACTIVE_THRESHOLD = 8;
+const DIRECT_FLAT_MAX_SESSIONS = 6;
 const HORIZONTAL_MAX_PER_GROUP = 3;
 const HORIZONTAL_MAX_TOTAL = 8;
 const COLLAPSED_MAX_NEEDS = 6;
@@ -124,17 +131,10 @@ function sortBySignal(agents: AgentItem[], agentNeedsAction: (a: AgentItem) => b
   });
 }
 
-function buildBreakdown(
-  hidden: AgentItem[],
-  groupBy: FlowGroupBy,
-  threadBySessionId: Map<string, BoardThread>,
-): Array<{ label: string; count: number }> {
+function buildHostBreakdown(hidden: AgentItem[]): Array<{ label: string; count: number }> {
   const counts = new Map<string, number>();
   for (const a of hidden) {
-    const key =
-      groupBy === "machine"
-        ? resolveAgentProjectLabel(a, threadBySessionId)
-        : (a.host || "local").trim() || "local";
+    const key = (a.host || "local").trim() || "local";
     counts.set(key, (counts.get(key) ?? 0) + 1);
   }
   return [...counts.entries()]
@@ -146,8 +146,6 @@ function buildBreakdown(
 export function computeFlowsLayout(input: ComputeFlowsLayoutInput): ComputeFlowsLayoutResult {
   const {
     leadAgents,
-    machines,
-    hubHost,
     groupBy,
     scopeOverride,
     agentNeedsAction,
@@ -184,16 +182,93 @@ export function computeFlowsLayout(input: ComputeFlowsLayoutInput): ComputeFlows
         ? activeAgents
         : leadAgents;
 
-  const machineByHost = new Map<string, MachineInfo>();
-  for (const m of machines) machineByHost.set(m.hostname.toLowerCase(), m);
+  const estimateCardH = (agent: AgentItem): number => {
+    const isNeeds = agentNeedsAction(agent);
+    const linked = agent.jump?.sessionId ? threadBySessionId.get(agent.jump.sessionId) : null;
+    const subs = childMap.get(agent.id) ?? [];
+    const totalSubs = subs.length + (agent.graph?.length ?? 0);
+    const isExp = Boolean(expandedSubAgents[agent.id]);
+    const visibleSubs = isExp ? Math.min(totalSubs, 7) : Math.min(totalSubs, 3);
+    let h = 136;
+    if (isNeeds && (linked || agent.jump?.url)) h += 108;
+    else if (!isNeeds && linked) h += 64;
+    if (visibleSubs > 0) h += 16 + visibleSubs * 36 + (totalSubs > 3 ? 34 : 0);
+    return h;
+  };
 
-  // Build raw groups (by Machine or by Project)
+  // Direct Flat Flow Mode: Hub -> Parent Sessions -> Sub-agents (no intermediate tier) for <= 6 sessions
+  if (groupBy === "flat" && scopedAgents.length <= DIRECT_FLAT_MAX_SESSIONS) {
+    const sorted = sortBySignal(scopedAgents, agentNeedsAction);
+    const directRowY = 166;
+    const totalW = Math.max(cardW, sorted.length * cardW + Math.max(0, sorted.length - 1) * gapX);
+    const canvasW = Math.max(680, totalW + 56);
+    const startX = (canvasW - totalW) / 2;
+
+    const sessions: FlowSessionNode[] = sorted.map((agent, idx) => {
+      const left = startX + idx * (cardW + gapX);
+      return {
+        agent,
+        left,
+        centerX: left + cardW / 2,
+        needsAction: agentNeedsAction(agent),
+      };
+    });
+
+    let maxH = 180;
+    for (const a of sorted) maxH = Math.max(maxH, estimateCardH(a));
+
+    const needsCount = sorted.filter(agentNeedsAction).length;
+    const workingCount = sorted.filter((a) => !agentNeedsAction(a) && a.status === "working").length;
+    const groups: FlowGroupLayout[] =
+      sorted.length > 0
+        ? [
+            {
+              key: "__direct__",
+              label: "Flows",
+              subtitle: `${sorted.length} ${sorted.length === 1 ? "session" : "sessions"}`,
+              role: "Flows",
+              isCloud: false,
+              online: true,
+              hostFilterValue: null,
+              directFromHub: true,
+              layoutMode: "horizontal",
+              totalCount: sorted.length,
+              workingCount,
+              needsCount,
+              readyCount: sorted.length - needsCount - workingCount,
+              groupLeft: startX,
+              groupW: totalW,
+              machineCenterX: canvasW / 2,
+              sessions,
+              overflow: null,
+              canExpandMore: false,
+            },
+          ]
+        : [];
+
+    return {
+      effectiveScope,
+      effectiveGroupBy: "flat",
+      autoScopedToActive,
+      autoGroupedByProject: false,
+      directSessionsMode: true,
+      sessionRowY: directRowY,
+      totalLeadCount,
+      visibleLeadCount: scopedAgents.length,
+      groups,
+      collapsedGroupsSummary: null,
+      orderedVisibleAgents: sorted,
+      canvasW,
+      canvasH: Math.max(440, directRowY + maxH + 64),
+    };
+  }
+
+  // Project / Swarm Grouping (explicit By Project, or auto-engaged once >6 sessions are visible in Flows)
+  const autoGroupedByProject = groupBy === "flat" && scopedAgents.length > DIRECT_FLAT_MAX_SESSIONS;
+
   const rawMap = new Map<string, AgentItem[]>();
   for (const a of scopedAgents) {
-    const key =
-      groupBy === "machine"
-        ? (a.host || "local").trim() || "local"
-        : resolveAgentProjectLabel(a, threadBySessionId);
+    const key = resolveAgentProjectLabel(a, threadBySessionId);
     const list = rawMap.get(key) ?? [];
     list.push(a);
     rawMap.set(key, list);
@@ -204,30 +279,16 @@ export function computeFlowsLayout(input: ComputeFlowsLayoutInput): ComputeFlows
     const needsCount = sorted.filter(agentNeedsAction).length;
     const workingCount = sorted.filter((a) => !agentNeedsAction(a) && a.status === "working").length;
     const readyCount = sorted.length - needsCount - workingCount;
-    const isCloud = groupBy === "machine" && key.toLowerCase() === "cloud";
-    const info = groupBy === "machine" ? machineByHost.get(key.toLowerCase()) : undefined;
-    const hostsInProject =
-      groupBy === "project"
-        ? [...new Set(sorted.map((a) => (a.host || "local").trim()).filter(Boolean))]
-        : [];
-    const role =
-      groupBy === "machine"
-        ? isCloud
-          ? "Cloud"
-          : key.toLowerCase() === hubHost.toLowerCase()
-            ? "Hub"
-            : "Spoke"
-        : hostsInProject.length === 1
-          ? hostsInProject[0]!
-          : `${hostsInProject.length} hosts`;
+    const hostsInProject = [...new Set(sorted.map((a) => (a.host || "local").trim()).filter(Boolean))];
+    const role = hostsInProject.length === 1 ? hostsInProject[0]! : `${hostsInProject.length} devices`;
     return {
       key,
       label: key,
-      subtitle: `${role} · ${sorted.length} ${sorted.length === 1 ? "session" : "sessions"}`,
+      subtitle: `${role} · ${sorted.length} ${sorted.length === 1 ? "flow" : "flows"}`,
       role,
-      isCloud,
-      online: groupBy === "machine" ? (isCloud ? true : (info?.online ?? true)) : true,
-      hostFilterValue: groupBy === "machine" && !isCloud ? key : null,
+      isCloud: hostsInProject.length === 1 && hostsInProject[0]!.toLowerCase() === "cloud",
+      online: true,
+      hostFilterValue: hostsInProject.length === 1 ? hostsInProject[0]! : null,
       items: sorted,
       totalCount: sorted.length,
       workingCount,
@@ -237,20 +298,12 @@ export function computeFlowsLayout(input: ComputeFlowsLayoutInput): ComputeFlows
   });
 
   rawGroups.sort((a, b) => {
-    if (groupBy === "machine") {
-      if (a.isCloud !== b.isCloud) return a.isCloud ? 1 : -1;
-      const aHub = a.key.toLowerCase() === hubHost.toLowerCase();
-      const bHub = b.key.toLowerCase() === hubHost.toLowerCase();
-      if (aHub !== bHub) return aHub ? -1 : 1;
-      return a.key.localeCompare(b.key);
-    }
     if (a.needsCount !== b.needsCount) return b.needsCount - a.needsCount;
     if (a.workingCount !== b.workingCount) return b.workingCount - a.workingCount;
     if (a.totalCount !== b.totalCount) return b.totalCount - a.totalCount;
     return a.label.localeCompare(b.label);
   });
 
-  // Cap top-level groups when there are many (e.g. 20+ projects at 1,000-session scale)
   const visibleRawGroups =
     showAllGroups || rawGroups.length <= DEFAULT_MAX_GROUPS
       ? rawGroups
@@ -260,7 +313,6 @@ export function computeFlowsLayout(input: ComputeFlowsLayoutInput): ComputeFlows
       ? []
       : rawGroups.slice(DEFAULT_MAX_GROUPS);
 
-  // Per-group folding (signal-first)
   const foldedGroups = visibleRawGroups.map((g) => {
     const isExpanded = Boolean(expandedGroups[g.key]);
     const cap = isExpanded ? EXPANDED_MAX_PER_GROUP : COLLAPSED_MAX_TOTAL;
@@ -270,7 +322,6 @@ export function computeFlowsLayout(input: ComputeFlowsLayoutInput): ComputeFlows
     } else if (isExpanded) {
       visibleItems = g.items.slice(0, EXPANDED_MAX_PER_GROUP);
     } else {
-      // Surface all Needs You (up to COLLAPSED_MAX_NEEDS) + top Working (up to COLLAPSED_MAX_WORKING)
       const needs = g.items.filter(agentNeedsAction).slice(0, COLLAPSED_MAX_NEEDS);
       const remainingSlots = Math.max(0, Math.max(COLLAPSED_MAX_TOTAL, needs.length + 2) - needs.length);
       const working = g.items
@@ -294,7 +345,7 @@ export function computeFlowsLayout(input: ComputeFlowsLayoutInput): ComputeFlows
             needsHidden: hiddenItems.filter(agentNeedsAction).length,
             workingHidden: hiddenItems.filter((a) => !agentNeedsAction(a) && a.status === "working").length,
             readyHidden: hiddenItems.filter((a) => !agentNeedsAction(a) && a.status !== "working").length,
-            breakdown: buildBreakdown(hiddenItems, groupBy, threadBySessionId),
+            breakdown: buildHostBreakdown(hiddenItems),
           }
         : null;
     const canExpandMore = !isExpanded && hiddenItems.length > 0;
@@ -353,6 +404,7 @@ export function computeFlowsLayout(input: ComputeFlowsLayoutInput): ComputeFlows
       isCloud: g.isCloud,
       online: g.online,
       hostFilterValue: g.hostFilterValue,
+      directFromHub: false,
       layoutMode: g.layoutMode,
       totalCount: g.totalCount,
       workingCount: g.workingCount,
@@ -381,20 +433,6 @@ export function computeFlowsLayout(input: ComputeFlowsLayoutInput): ComputeFlows
         }
       : null;
 
-  const estimateCardH = (agent: AgentItem): number => {
-    const isNeeds = agentNeedsAction(agent);
-    const linked = agent.jump?.sessionId ? threadBySessionId.get(agent.jump.sessionId) : null;
-    const subs = childMap.get(agent.id) ?? [];
-    const totalSubs = subs.length + (agent.graph?.length ?? 0);
-    const isExp = Boolean(expandedSubAgents[agent.id]);
-    const visibleSubs = isExp ? Math.min(totalSubs, 7) : Math.min(totalSubs, 3);
-    let h = 136;
-    if (isNeeds && (linked || agent.jump?.url)) h += 108;
-    else if (!isNeeds && linked) h += 64;
-    if (visibleSubs > 0) h += 16 + visibleSubs * 36 + (totalSubs > 3 ? 34 : 0);
-    return h;
-  };
-
   let maxColH = 180;
   for (const g of groups) {
     if (g.layoutMode === "horizontal") {
@@ -416,7 +454,11 @@ export function computeFlowsLayout(input: ComputeFlowsLayoutInput): ComputeFlows
 
   return {
     effectiveScope,
+    effectiveGroupBy: "project",
     autoScopedToActive,
+    autoGroupedByProject,
+    directSessionsMode: false,
+    sessionRowY: rowYStart,
     totalLeadCount,
     visibleLeadCount: scopedAgents.length,
     groups,

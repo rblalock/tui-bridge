@@ -21,24 +21,24 @@ function makeAgent(i: number, overrides: Partial<AgentItem> = {}): AgentItem {
 }
 
 const MACHINES: MachineInfo[] = [
-  { id: "m1", hostname: "hub-1", role: "hub", online: true, lastSeenMs: 1, agentCount: 0, platform: "linux", tailscaleIp: "" },
-  { id: "m2", hostname: "workstation-b", role: "spoke", online: true, lastSeenMs: 1, agentCount: 0, platform: "darwin", tailscaleIp: "" },
-  { id: "m3", hostname: "worker-c", role: "spoke", online: true, lastSeenMs: 1, agentCount: 0, platform: "darwin", tailscaleIp: "" },
+  { id: "m1", hostname: "hub-1", os: "linux", arch: "x64", role: "hub", online: true, lastSeenMs: 1, agentCount: 0, attentionCount: 0, tailscaleIp: "" },
+  { id: "m2", hostname: "workstation-b", os: "darwin", arch: "arm64", role: "spoke", online: true, lastSeenMs: 1, agentCount: 0, attentionCount: 0, tailscaleIp: "" },
+  { id: "m3", hostname: "worker-c", os: "darwin", arch: "arm64", role: "spoke", online: true, lastSeenMs: 1, agentCount: 0, attentionCount: 0, tailscaleIp: "" },
 ];
 
-describe("computeFlowsLayout multi-scale behavior", () => {
-  it("renders small setups (4 sessions) in clean horizontal fan-out with all sessions visible", () => {
+describe("computeFlowsLayout pure agent-tree multi-scale behavior", () => {
+  it("renders small setups (4 flows) directly under Hub with no intermediate machine tier", () => {
     const agents = [
       makeAgent(1, { host: "hub-1", status: "working" }),
       makeAgent(2, { host: "hub-1", status: "review" }),
-      makeAgent(3, { host: "hub-1", status: "review" }),
+      makeAgent(3, { host: "workstation-b", status: "review" }),
       makeAgent(4, { host: "cloud", kind: "devin", status: "review" }),
     ];
     const layout = computeFlowsLayout({
       leadAgents: agents,
       machines: MACHINES,
       hubHost: "hub-1",
-      groupBy: "machine",
+      groupBy: "flat",
       scopeOverride: null,
       agentNeedsAction: (a) => a.status === "blocked",
       threadBySessionId: new Map(),
@@ -49,24 +49,21 @@ describe("computeFlowsLayout multi-scale behavior", () => {
     });
 
     assert.equal(layout.effectiveScope, "all");
-    assert.equal(layout.autoScopedToActive, false);
-    assert.equal(layout.groups.length, 2);
-    assert.equal(layout.groups[0]!.label, "hub-1");
-    assert.equal(layout.groups[0]!.layoutMode, "horizontal");
-    assert.equal(layout.groups[0]!.sessions.length, 3);
-    assert.equal(layout.groups[0]!.overflow, null);
-    assert.equal(layout.groups[1]!.label, "cloud");
-    assert.equal(layout.groups[1]!.layoutMode, "horizontal");
-    assert.equal(layout.groups[1]!.sessions.length, 1);
+    assert.equal(layout.directSessionsMode, true);
+    assert.equal(layout.autoGroupedByProject, false);
+    assert.equal(layout.groups.length, 1);
+    assert.equal(layout.groups[0]!.directFromHub, true);
+    assert.equal(layout.groups[0]!.sessions.length, 4);
+    assert.equal(layout.orderedVisibleAgents[0]!.status, "working");
   });
 
-  it("switches to vertical spine columns and folds overflow cleanly at 25 sessions", () => {
+  it("auto-groups into project vertical spine columns and folds overflow cleanly at 25 sessions", () => {
     const agents: AgentItem[] = [];
     for (let i = 0; i < 15; i++) {
       agents.push(
         makeAgent(i, {
-          host: "hub-1",
-          workspace: i % 2 === 0 ? "repo-a" : "repo-b",
+          host: i % 2 === 0 ? "hub-1" : "workstation-b",
+          workspace: i < 10 ? "repo-a" : "repo-b",
           status: i === 0 ? "blocked" : i < 8 ? "working" : "review",
         }),
       );
@@ -85,7 +82,7 @@ describe("computeFlowsLayout multi-scale behavior", () => {
       leadAgents: agents,
       machines: MACHINES,
       hubHost: "hub-1",
-      groupBy: "machine",
+      groupBy: "flat",
       scopeOverride: "all",
       agentNeedsAction: (a) => a.status === "blocked",
       threadBySessionId: new Map(),
@@ -95,28 +92,22 @@ describe("computeFlowsLayout multi-scale behavior", () => {
       showAllGroups: false,
     });
 
-    assert.equal(layout.groups.length, 2);
+    assert.equal(layout.directSessionsMode, false);
+    assert.equal(layout.autoGroupedByProject, true);
+    assert.equal(layout.groups.length, 3);
+    assert.equal(layout.groups[0]!.label, "repo-a");
     assert.equal(layout.groups[0]!.layoutMode, "vertical");
-    assert.equal(layout.groups[1]!.layoutMode, "vertical");
-    // Needs-you session must be pinned at index 0
     assert.equal(layout.groups[0]!.sessions[0]!.agent.status, "blocked");
-    // Overflow folds remaining sessions cleanly and bounds canvas width
     assert.ok(layout.groups[0]!.overflow !== null);
-    assert.equal(layout.groups[0]!.overflow!.totalHidden, 15 - layout.groups[0]!.sessions.length);
-    assert.ok(layout.canvasW <= 800, `Expected compact width for 2 vertical columns, got ${layout.canvasW}`);
+    assert.ok(layout.canvasW <= 1100, `Expected compact width for 3 vertical project columns, got ${layout.canvasW}`);
   });
 
-  it("handles 1,000 concurrent sessions with bounded DOM cards, bounded width, and zero lost Needs-You items", () => {
+  it("handles 1,000 concurrent sessions with bounded project columns, bounded cards, and zero lost Needs-You items", () => {
     const hosts = ["hub-1", "workstation-b", "worker-c", "cloud"];
     const projects = Array.from({ length: 14 }, (_, idx) => `project-${idx + 1}`);
     const agents: AgentItem[] = [];
     for (let i = 0; i < 1000; i++) {
-      const status =
-        i < 4
-          ? "blocked"
-          : i < 200
-            ? "working"
-            : "review";
+      const status = i < 4 ? "blocked" : i < 200 ? "working" : "review";
       agents.push(
         makeAgent(i, {
           id: `t3:${hosts[i % hosts.length]}:${i}`,
@@ -127,37 +118,12 @@ describe("computeFlowsLayout multi-scale behavior", () => {
       );
     }
 
-    // By Machine (auto-scopes to Active at >8 sessions)
-    const byMachine = computeFlowsLayout({
+    const layout = computeFlowsLayout({
       leadAgents: agents,
       machines: MACHINES,
       hubHost: "hub-1",
-      groupBy: "machine",
+      groupBy: "flat",
       scopeOverride: null,
-      agentNeedsAction: (a) => a.status === "blocked",
-      threadBySessionId: new Map(),
-      childMap: new Map(),
-      expandedGroups: {},
-      expandedSubAgents: {},
-      showAllGroups: false,
-    });
-
-    assert.equal(byMachine.effectiveScope, "active");
-    assert.equal(byMachine.autoScopedToActive, true);
-    assert.equal(byMachine.groups.length, 4);
-    assert.ok(byMachine.canvasW <= 1400, `Expected bounded canvasW at 1,000 sessions, got ${byMachine.canvasW}`);
-    assert.ok(byMachine.orderedVisibleAgents.length <= 24, `Expected <=24 rendered cards, got ${byMachine.orderedVisibleAgents.length}`);
-    // Every single one of the 4 blocked ("Needs you") sessions must be surfaced immediately
-    const surfacedBlocked = byMachine.orderedVisibleAgents.filter((a) => a.status === "blocked");
-    assert.equal(surfacedBlocked.length, 4);
-
-    // By Project (14 projects -> caps top 6 + 1 collapsed summary card)
-    const byProject = computeFlowsLayout({
-      leadAgents: agents,
-      machines: MACHINES,
-      hubHost: "hub-1",
-      groupBy: "project",
-      scopeOverride: "all",
       agentNeedsAction: (a) => a.status === "blocked",
       threadBySessionId: new Map<string, BoardThread>(),
       childMap: new Map(),
@@ -166,9 +132,14 @@ describe("computeFlowsLayout multi-scale behavior", () => {
       showAllGroups: false,
     });
 
-    assert.equal(byProject.groups.length, 6);
-    assert.ok(byProject.collapsedGroupsSummary !== null);
-    assert.equal(byProject.collapsedGroupsSummary!.hiddenGroupCount, 8);
-    assert.ok(byProject.canvasW <= 2400, `Expected bounded project canvasW, got ${byProject.canvasW}`);
+    assert.equal(layout.effectiveScope, "active");
+    assert.equal(layout.autoScopedToActive, true);
+    assert.equal(layout.groups.length, 6);
+    assert.ok(layout.collapsedGroupsSummary !== null);
+    assert.equal(layout.collapsedGroupsSummary!.hiddenGroupCount, 8);
+    assert.ok(layout.canvasW <= 2400, `Expected bounded canvasW at 1,000 sessions, got ${layout.canvasW}`);
+    assert.ok(layout.orderedVisibleAgents.length <= 36);
+    const surfacedBlocked = layout.orderedVisibleAgents.filter((a) => a.status === "blocked");
+    assert.equal(surfacedBlocked.length, 4);
   });
 });

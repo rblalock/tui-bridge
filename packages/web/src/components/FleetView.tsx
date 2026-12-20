@@ -11,9 +11,11 @@ import {
   AlertIcon,
   CheckCircleIcon,
   CheckIcon,
+  ChevronDownIcon,
   ClockIcon,
   ExternalIcon,
   FlowIcon,
+  SearchIcon,
   SendIcon,
   SpinnerIcon,
 } from "./Icons.tsx";
@@ -134,6 +136,25 @@ export function FleetView({
   onActivity,
 }: Props) {
   const [hostFilter, setHostFilter] = useState<string>("all");
+  const [fleetSearch, setFleetSearch] = useState<string>("");
+  const [collapsedDevices, setCollapsedDevices] = useState<Record<string, boolean>>(() => {
+    try {
+      const raw = localStorage.getItem("tui_bridge_fleet_collapsed_devices");
+      if (!raw) return {};
+      const parsed = JSON.parse(raw) as unknown;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        const out: Record<string, boolean> = {};
+        for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+          if (typeof v === "boolean") out[k] = v;
+        }
+        return out;
+      }
+    } catch {
+      // ignore
+    }
+    return {};
+  });
+  const [expandedDeviceList, setExpandedDeviceList] = useState<Record<string, boolean>>({});
   const [expandedId, setExpandedId] = useState<string | null>(selectedAgentId);
   const [expandedFlowSubs, setExpandedFlowSubs] = useState<Record<string, boolean>>({});
   const [expandedFlowGroups, setExpandedFlowGroups] = useState<Record<string, boolean>>({});
@@ -141,11 +162,11 @@ export function FleetView({
   const [flowGroupBy, setFlowGroupBy] = useState<FlowGroupBy>(() => {
     try {
       const saved = localStorage.getItem("tui_bridge_flows_group_by");
-      if (saved === "machine" || saved === "project") return saved;
+      if (saved === "flat" || saved === "project") return saved;
     } catch {
       // ignore
     }
-    return "machine";
+    return "flat";
   });
   const [flowScopeOverride, setFlowScopeOverride] = useState<FlowScope | null>(() => {
     try {
@@ -157,6 +178,14 @@ export function FleetView({
     return null;
   });
   const [showRecent, setShowRecent] = useState(false);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem("tui_bridge_fleet_collapsed_devices", JSON.stringify(collapsedDevices));
+    } catch {
+      // ignore
+    }
+  }, [collapsedDevices]);
 
   useEffect(() => {
     try {
@@ -227,11 +256,24 @@ export function FleetView({
     return map;
   }, [threads]);
 
+  const allLeadAgents = useMemo(() => agents.filter((a) => !a.parentId), [agents]);
+
   const leadAgents = useMemo(() => {
-    return agents
-      .filter((a) => !a.parentId)
-      .filter((a) => hostFilter === "all" || a.host === hostFilter);
-  }, [agents, hostFilter]);
+    const q = fleetSearch.trim().toLowerCase();
+    return allLeadAgents
+      .filter((a) => hostFilter === "all" || a.host.toLowerCase() === hostFilter.toLowerCase())
+      .filter((a) => {
+        if (!q || mode !== "fleet") return true;
+        return (
+          a.name.toLowerCase().includes(q) ||
+          a.host.toLowerCase().includes(q) ||
+          a.kindLabel.toLowerCase().includes(q) ||
+          (a.workspace || "").toLowerCase().includes(q) ||
+          (a.usageModel || "").toLowerCase().includes(q) ||
+          (a.activity || "").toLowerCase().includes(q)
+        );
+      });
+  }, [allLeadAgents, hostFilter, fleetSearch, mode]);
 
   const agentNeedsAction = useCallback(
     (a: AgentItem) => {
@@ -296,7 +338,7 @@ export function FleetView({
   const flowLayout = useMemo(
     () =>
       computeFlowsLayout({
-        leadAgents,
+        leadAgents: allLeadAgents,
         machines,
         hubHost,
         groupBy: flowGroupBy,
@@ -313,7 +355,7 @@ export function FleetView({
         rowYStart: flowRowYStart,
       }),
     [
-      leadAgents,
+      allLeadAgents,
       machines,
       hubHost,
       flowGroupBy,
@@ -1018,10 +1060,10 @@ export function FleetView({
     const machineW = flowMachineW;
     const machineY = 152;
     const machineH = 54;
-    const rowY = flowRowYStart;
+    const rowY = flowLayout.sessionRowY;
     const rootCenterX = rootX + rootW / 2;
     const rootBottomY = rootY + rootH;
-    const bus1Y = rootBottomY + 22;
+    const bus1Y = rootBottomY + 24;
     const machineBottomY = machineY + machineH;
     const bus2Y = machineBottomY + 22;
 
@@ -1126,10 +1168,7 @@ export function FleetView({
         agent.status === "review" && agent.activity === "Waiting for your response"
           ? "Turn complete · ready for next prompt"
           : agent.activity;
-      const footerLeft =
-        flowGroupBy === "project"
-          ? `${agent.host} · ${agent.usageModel || agent.kind}`
-          : agent.usageModel || agent.kindLabel;
+      const footerLeft = `${agent.host} · ${agent.usageModel || agent.kind}`;
 
       return (
         <div
@@ -1365,12 +1404,15 @@ export function FleetView({
           <header className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border)] px-4 py-2.5">
             <div className="flex flex-wrap items-center gap-2">
               <FlowIcon size={15} className="text-[var(--fg-muted)]" />
-              <span className="text-[13.5px] font-semibold text-[var(--fg)]">Live Agent Flows</span>
+              <span className="text-[13.5px] font-semibold text-[var(--fg)]">Agent Flows</span>
               <span className="tb-badge mono">
-                {leadAgents.length} live · {machines.filter((m) => m.online).length}/{machines.length} online
+                {allLeadAgents.length} {allLeadAgents.length === 1 ? "flow" : "flows"}
               </span>
               {flowLayout.autoScopedToActive && (
                 <span className="text-[11px] text-[var(--fg-subtle)]">showing active</span>
+              )}
+              {flowLayout.autoGroupedByProject && (
+                <span className="text-[11px] text-[var(--fg-subtle)]">grouped by project</span>
               )}
             </div>
 
@@ -1403,12 +1445,12 @@ export function FleetView({
                 })}
               </div>
 
-              {/* Group-by selector: By Machine / By Project */}
+              {/* Group-by selector: All flows (direct) / By project */}
               <div className="inline-flex items-center rounded-lg border border-[var(--border)] bg-[var(--bg)] p-0.5 text-[11.5px]">
                 {(
                   [
-                    { id: "machine" as const, label: "By Machine" },
-                    { id: "project" as const, label: "By Project" },
+                    { id: "flat" as const, label: "All flows" },
+                    { id: "project" as const, label: "By project" },
                   ] as const
                 ).map((item) => {
                   const active = flowGroupBy === item.id;
@@ -1429,10 +1471,6 @@ export function FleetView({
                   );
                 })}
               </div>
-
-              <button type="button" className="tb-btn tb-btn-sm" onClick={() => onSwitchMode("fleet")}>
-                List view
-              </button>
             </div>
           </header>
 
@@ -1490,130 +1528,174 @@ export function FleetView({
                 }}
                 className="relative will-change-transform"
               >
-                {/* SVG Orthogonal Connector Layer: Hub -> Groups -> Sessions (horizontal fan-out or vertical spine elbow) */}
+                {/* SVG Orthogonal Connector Layer: Direct Hub -> Flows, OR Hub -> Projects -> Flows */}
                 <svg
                   width={canvasW}
                   height={rowY + 24}
                   className="pointer-events-none absolute left-0 top-0"
                 >
-                  {/* Tier 0 -> Tier 1: Hub to each active Group (+ optional collapsed summary group) */}
-                  {[...flowLayout.groups]
-                    .sort((a, b) => {
-                      const rank = (g: (typeof flowLayout.groups)[number]) =>
-                        g.needsCount > 0 ? 2 : g.workingCount > 0 ? 1 : 0;
-                      return rank(a) - rank(b);
-                    })
-                    .map((group) => {
-                      const hasNeeds = group.needsCount > 0;
-                      const hasWorking = group.workingCount > 0;
-                      const strokeColor = hasNeeds
-                        ? "var(--warn)"
-                        : hasWorking
-                          ? "var(--accent)"
-                          : "var(--border-strong)";
-                      const strokeOpacity = hasNeeds || hasWorking ? 0.85 : 0.45;
-                      const strokeWidth = hasNeeds || hasWorking ? 1.6 : 1.2;
-                      const d = `M ${rootCenterX} ${rootBottomY} L ${rootCenterX} ${bus1Y} L ${group.machineCenterX} ${bus1Y} L ${group.machineCenterX} ${machineY}`;
-                      return (
-                        <g key={`hub-${group.key}`}>
+                  {flowLayout.directSessionsMode ? (
+                    flowLayout.groups.flatMap((group) =>
+                      [...group.sessions]
+                        .sort((a, b) => {
+                          const rank = (ag: AgentItem) =>
+                            agentNeedsAction(ag) ? 2 : ag.status === "working" ? 1 : 0;
+                          return rank(a.agent) - rank(b.agent);
+                        })
+                        .map(({ agent, centerX }) => {
+                          const meta = statusMeta(agent);
+                          const isNeeds = agentNeedsAction(agent);
+                          const isWorking = agent.status === "working";
+                          const strokeColor = isNeeds
+                            ? "var(--warn)"
+                            : isWorking
+                              ? meta.edgeColor
+                              : "var(--border-strong)";
+                          const strokeOpacity = isNeeds || isWorking ? 0.85 : 0.45;
+                          const strokeWidth = isNeeds || isWorking ? 1.6 : 1.2;
+                          const d = `M ${rootCenterX} ${rootBottomY} L ${rootCenterX} ${bus1Y} L ${centerX} ${bus1Y} L ${centerX} ${rowY}`;
+                          return (
+                            <g key={`direct-${agent.id}`}>
+                              <path
+                                d={d}
+                                fill="none"
+                                stroke={strokeColor}
+                                strokeOpacity={strokeOpacity}
+                                strokeWidth={strokeWidth}
+                                strokeDasharray={isNeeds ? "5 4" : undefined}
+                              />
+                              <circle
+                                cx={centerX}
+                                cy={rowY}
+                                r={3.5}
+                                fill={isNeeds ? "var(--warn)" : isWorking ? meta.edgeColor : "var(--fg-subtle)"}
+                              />
+                            </g>
+                          );
+                        }),
+                    )
+                  ) : (
+                    <>
+                      {/* Tier 0 -> Tier 1: Hub to each Project group (+ optional collapsed summary group) */}
+                      {[...flowLayout.groups]
+                        .sort((a, b) => {
+                          const rank = (g: (typeof flowLayout.groups)[number]) =>
+                            g.needsCount > 0 ? 2 : g.workingCount > 0 ? 1 : 0;
+                          return rank(a) - rank(b);
+                        })
+                        .map((group) => {
+                          const hasNeeds = group.needsCount > 0;
+                          const hasWorking = group.workingCount > 0;
+                          const strokeColor = hasNeeds
+                            ? "var(--warn)"
+                            : hasWorking
+                              ? "var(--accent)"
+                              : "var(--border-strong)";
+                          const strokeOpacity = hasNeeds || hasWorking ? 0.85 : 0.45;
+                          const strokeWidth = hasNeeds || hasWorking ? 1.6 : 1.2;
+                          const d = `M ${rootCenterX} ${rootBottomY} L ${rootCenterX} ${bus1Y} L ${group.machineCenterX} ${bus1Y} L ${group.machineCenterX} ${machineY}`;
+                          return (
+                            <g key={`hub-${group.key}`}>
+                              <path
+                                d={d}
+                                fill="none"
+                                stroke={strokeColor}
+                                strokeOpacity={strokeOpacity}
+                                strokeWidth={strokeWidth}
+                                strokeDasharray={hasNeeds ? "5 4" : undefined}
+                              />
+                              <circle
+                                cx={group.machineCenterX}
+                                cy={machineY}
+                                r={3.5}
+                                fill={hasNeeds ? "var(--warn)" : hasWorking ? "var(--accent)" : "var(--fg-subtle)"}
+                              />
+                            </g>
+                          );
+                        })}
+
+                      {flowLayout.collapsedGroupsSummary && (
+                        <g key="hub-collapsed-groups">
                           <path
-                            d={d}
+                            d={`M ${rootCenterX} ${rootBottomY} L ${rootCenterX} ${bus1Y} L ${flowLayout.collapsedGroupsSummary.machineCenterX} ${bus1Y} L ${flowLayout.collapsedGroupsSummary.machineCenterX} ${machineY}`}
                             fill="none"
-                            stroke={strokeColor}
-                            strokeOpacity={strokeOpacity}
-                            strokeWidth={strokeWidth}
-                            strokeDasharray={hasNeeds ? "5 4" : undefined}
+                            stroke="var(--border-strong)"
+                            strokeOpacity={0.45}
+                            strokeWidth={1.2}
                           />
                           <circle
-                            cx={group.machineCenterX}
+                            cx={flowLayout.collapsedGroupsSummary.machineCenterX}
                             cy={machineY}
                             r={3.5}
-                            fill={hasNeeds ? "var(--warn)" : hasWorking ? "var(--accent)" : "var(--fg-subtle)"}
+                            fill="var(--fg-subtle)"
                           />
                         </g>
-                      );
-                    })}
+                      )}
 
-                  {flowLayout.collapsedGroupsSummary && (
-                    <g key="hub-collapsed-groups">
-                      <path
-                        d={`M ${rootCenterX} ${rootBottomY} L ${rootCenterX} ${bus1Y} L ${flowLayout.collapsedGroupsSummary.machineCenterX} ${bus1Y} L ${flowLayout.collapsedGroupsSummary.machineCenterX} ${machineY}`}
-                        fill="none"
-                        stroke="var(--border-strong)"
-                        strokeOpacity={0.45}
-                        strokeWidth={1.2}
-                      />
-                      <circle
-                        cx={flowLayout.collapsedGroupsSummary.machineCenterX}
-                        cy={machineY}
-                        r={3.5}
-                        fill="var(--fg-subtle)"
-                      />
-                    </g>
-                  )}
-
-                  {/* Tier 1 -> Tier 2: Horizontal fan-out OR single clean elbow into vertical left spine */}
-                  {flowLayout.groups.flatMap((group) => {
-                    if (group.layoutMode === "vertical") {
-                      const spineX = group.groupLeft + 10;
-                      const hasNeeds = group.needsCount > 0;
-                      const hasWorking = group.workingCount > 0;
-                      const strokeColor = hasNeeds
-                        ? "var(--warn)"
-                        : hasWorking
-                          ? "var(--accent)"
-                          : "var(--border-strong)";
-                      const strokeOpacity = hasNeeds || hasWorking ? 0.8 : 0.45;
-                      const elbowY = machineBottomY + 18;
-                      return [
-                        <path
-                          key={`v-elbow-${group.key}`}
-                          d={`M ${group.machineCenterX} ${machineBottomY} L ${group.machineCenterX} ${elbowY} L ${spineX} ${elbowY} L ${spineX} ${rowY}`}
-                          fill="none"
-                          stroke={strokeColor}
-                          strokeOpacity={strokeOpacity}
-                          strokeWidth={1.4}
-                        />,
-                      ];
-                    }
-                    return [...group.sessions]
-                      .sort((a, b) => {
-                        const rank = (ag: AgentItem) =>
-                          agentNeedsAction(ag) ? 2 : ag.status === "working" ? 1 : 0;
-                        return rank(a.agent) - rank(b.agent);
-                      })
-                      .map(({ agent, centerX }) => {
-                        const meta = statusMeta(agent);
-                        const isNeeds = agentNeedsAction(agent);
-                        const isWorking = agent.status === "working";
-                        const strokeColor = isNeeds
-                          ? "var(--warn)"
-                          : isWorking
-                            ? meta.edgeColor
-                            : "var(--border-strong)";
-                        const strokeOpacity = isNeeds || isWorking ? 0.85 : 0.45;
-                        const strokeWidth = isNeeds || isWorking ? 1.6 : 1.2;
-                        const d = `M ${group.machineCenterX} ${machineBottomY} L ${group.machineCenterX} ${bus2Y} L ${centerX} ${bus2Y} L ${centerX} ${rowY}`;
-                        return (
-                          <g key={`sess-${agent.id}`}>
+                      {/* Tier 1 -> Tier 2: Horizontal fan-out OR single clean elbow into vertical left spine */}
+                      {flowLayout.groups.flatMap((group) => {
+                        if (group.layoutMode === "vertical") {
+                          const spineX = group.groupLeft + 10;
+                          const hasNeeds = group.needsCount > 0;
+                          const hasWorking = group.workingCount > 0;
+                          const strokeColor = hasNeeds
+                            ? "var(--warn)"
+                            : hasWorking
+                              ? "var(--accent)"
+                              : "var(--border-strong)";
+                          const strokeOpacity = hasNeeds || hasWorking ? 0.8 : 0.45;
+                          const elbowY = machineBottomY + 18;
+                          return [
                             <path
-                              d={d}
+                              key={`v-elbow-${group.key}`}
+                              d={`M ${group.machineCenterX} ${machineBottomY} L ${group.machineCenterX} ${elbowY} L ${spineX} ${elbowY} L ${spineX} ${rowY}`}
                               fill="none"
                               stroke={strokeColor}
                               strokeOpacity={strokeOpacity}
-                              strokeWidth={strokeWidth}
-                              strokeDasharray={isNeeds ? "5 4" : undefined}
-                            />
-                            <circle
-                              cx={centerX}
-                              cy={rowY}
-                              r={3.5}
-                              fill={isNeeds ? "var(--warn)" : isWorking ? meta.edgeColor : "var(--fg-subtle)"}
-                            />
-                          </g>
-                        );
-                      });
-                  })}
+                              strokeWidth={1.4}
+                            />,
+                          ];
+                        }
+                        return [...group.sessions]
+                          .sort((a, b) => {
+                            const rank = (ag: AgentItem) =>
+                              agentNeedsAction(ag) ? 2 : ag.status === "working" ? 1 : 0;
+                            return rank(a.agent) - rank(b.agent);
+                          })
+                          .map(({ agent, centerX }) => {
+                            const meta = statusMeta(agent);
+                            const isNeeds = agentNeedsAction(agent);
+                            const isWorking = agent.status === "working";
+                            const strokeColor = isNeeds
+                              ? "var(--warn)"
+                              : isWorking
+                                ? meta.edgeColor
+                                : "var(--border-strong)";
+                            const strokeOpacity = isNeeds || isWorking ? 0.85 : 0.45;
+                            const strokeWidth = isNeeds || isWorking ? 1.6 : 1.2;
+                            const d = `M ${group.machineCenterX} ${machineBottomY} L ${group.machineCenterX} ${bus2Y} L ${centerX} ${bus2Y} L ${centerX} ${rowY}`;
+                            return (
+                              <g key={`sess-${agent.id}`}>
+                                <path
+                                  d={d}
+                                  fill="none"
+                                  stroke={strokeColor}
+                                  strokeOpacity={strokeOpacity}
+                                  strokeWidth={strokeWidth}
+                                  strokeDasharray={isNeeds ? "5 4" : undefined}
+                                />
+                                <circle
+                                  cx={centerX}
+                                  cy={rowY}
+                                  r={3.5}
+                                  fill={isNeeds ? "var(--warn)" : isWorking ? meta.edgeColor : "var(--fg-subtle)"}
+                                />
+                              </g>
+                            );
+                          });
+                      })}
+                    </>
+                  )}
                 </svg>
 
                 {/* Root Hub Orchestrator Card */}
@@ -1629,73 +1711,74 @@ export function FleetView({
                     </span>
                   </div>
                   <div className="mt-1 text-[12px] text-[var(--fg-muted)]">
-                    Routing {machines.filter((m) => m.online).length} machines · {leadAgents.length} sessions
+                    Orchestrating {allLeadAgents.length} {allLeadAgents.length === 1 ? "flow" : "flows"}
+                    {agents.length > allLeadAgents.length
+                      ? ` · ${agents.length - allLeadAgents.length} live sub-agents`
+                      : ""}
                   </div>
-                  <div className="mono mt-2 flex flex-wrap items-center gap-2.5 text-[11px] text-[var(--fg-subtle)]">
-                    {machines.map((m) => (
-                      <span key={m.id} className="inline-flex items-center gap-1">
-                        <span className={`tb-dot ${m.online ? "tb-dot-ok" : "tb-dot-muted"}`} />
-                        {m.hostname}
-                      </span>
-                    ))}
+                  <div className="mono mt-2 flex flex-wrap items-center gap-2 text-[11px] text-[var(--fg-subtle)]">
+                    <span>{allLeadAgents.filter((a) => a.status === "working").length} working</span>
+                    <span>·</span>
+                    <span>{allLeadAgents.filter(agentNeedsAction).length} waiting</span>
                   </div>
                 </div>
 
-                {/* Tier 1: Active Machine / Project Group Cards */}
-                {flowLayout.groups.map((group) => (
-                  <button
-                    key={`group-${group.key}`}
-                    type="button"
-                    onClick={() => {
-                      const first = group.sessions[0]?.agent;
-                      if (first) onSelectAgent(first.id);
-                    }}
-                    title={`Focus ${group.label}`}
-                    style={{
-                      left: group.machineCenterX - machineW / 2,
-                      top: machineY,
-                      width: machineW,
-                      height: machineH,
-                    }}
-                    className={`tb-card absolute flex cursor-pointer items-center justify-between gap-2 rounded-[12px] px-3.5 py-2.5 text-left shadow-[0_6px_18px_rgba(0,0,0,0.22)] transition hover:border-[var(--border-strong)] ${
-                      group.needsCount > 0 ? "border-[var(--warn-border)]" : ""
-                    }`}
-                  >
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-1.5">
-                        <span
-                          className={`tb-dot shrink-0 ${
-                            group.needsCount > 0
-                              ? "tb-dot-warn"
-                              : group.workingCount > 0
-                                ? "tb-dot-accent"
-                                : group.online
-                                  ? "tb-dot-ok"
-                                  : "tb-dot-muted"
-                          }`}
-                        />
-                        <span className="mono truncate text-[12.5px] font-semibold text-[var(--fg)]">
-                          {group.label}
-                        </span>
+                {/* Tier 1: Project Group Cards (only in Project / large-swarm mode) */}
+                {!flowLayout.directSessionsMode &&
+                  flowLayout.groups.map((group) => (
+                    <button
+                      key={`group-${group.key}`}
+                      type="button"
+                      onClick={() => {
+                        const first = group.sessions[0]?.agent;
+                        if (first) onSelectAgent(first.id);
+                      }}
+                      title={`Focus ${group.label}`}
+                      style={{
+                        left: group.machineCenterX - machineW / 2,
+                        top: machineY,
+                        width: machineW,
+                        height: machineH,
+                      }}
+                      className={`tb-card absolute flex cursor-pointer items-center justify-between gap-2 rounded-[12px] px-3.5 py-2.5 text-left shadow-[0_6px_18px_rgba(0,0,0,0.22)] transition hover:border-[var(--border-strong)] ${
+                        group.needsCount > 0 ? "border-[var(--warn-border)]" : ""
+                      }`}
+                    >
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1.5">
+                          <span
+                            className={`tb-dot shrink-0 ${
+                              group.needsCount > 0
+                                ? "tb-dot-warn"
+                                : group.workingCount > 0
+                                  ? "tb-dot-accent"
+                                  : group.online
+                                    ? "tb-dot-ok"
+                                    : "tb-dot-muted"
+                            }`}
+                          />
+                          <span className="mono truncate text-[12.5px] font-semibold text-[var(--fg)]">
+                            {group.label}
+                          </span>
+                        </div>
+                        <div className="mt-0.5 truncate text-[11px] text-[var(--fg-muted)]">{group.subtitle}</div>
                       </div>
-                      <div className="mt-0.5 truncate text-[11px] text-[var(--fg-muted)]">{group.subtitle}</div>
-                    </div>
-                    {group.needsCount > 0 ? (
-                      <span className="tb-badge tb-badge-warn shrink-0 text-[10px]">
-                        {group.needsCount} waiting
-                      </span>
-                    ) : group.workingCount > 0 ? (
-                      <span className="tb-badge tb-badge-accent shrink-0 text-[10px]">
-                        {group.workingCount} active
-                      </span>
-                    ) : (
-                      <span className="tb-badge shrink-0 text-[10px]">Ready</span>
-                    )}
-                  </button>
-                ))}
+                      {group.needsCount > 0 ? (
+                        <span className="tb-badge tb-badge-warn shrink-0 text-[10px]">
+                          {group.needsCount} waiting
+                        </span>
+                      ) : group.workingCount > 0 ? (
+                        <span className="tb-badge tb-badge-accent shrink-0 text-[10px]">
+                          {group.workingCount} active
+                        </span>
+                      ) : (
+                        <span className="tb-badge shrink-0 text-[10px]">Ready</span>
+                      )}
+                    </button>
+                  ))}
 
-                {/* Optional Collapsed Groups Summary Card (when >6 projects/machines exist) */}
-                {flowLayout.collapsedGroupsSummary && (
+                {/* Optional Collapsed Groups Summary Card (when >6 projects exist) */}
+                {!flowLayout.directSessionsMode && flowLayout.collapsedGroupsSummary && (
                   <div
                     data-canvas-control="true"
                     style={{
@@ -1706,8 +1789,7 @@ export function FleetView({
                     className="tb-card absolute rounded-[12px] border-dashed px-3.5 py-3 shadow-[0_6px_18px_rgba(0,0,0,0.2)]"
                   >
                     <div className="text-[12.5px] font-semibold text-[var(--fg)]">
-                      +{flowLayout.collapsedGroupsSummary.hiddenGroupCount} more{" "}
-                      {flowGroupBy === "project" ? "projects" : "machines"}
+                      +{flowLayout.collapsedGroupsSummary.hiddenGroupCount} more projects
                     </div>
                     <div className="mt-0.5 text-[11.5px] text-[var(--fg-muted)]">
                       {flowLayout.collapsedGroupsSummary.hiddenSessionCount} sessions
@@ -1955,8 +2037,8 @@ export function FleetView({
     );
   }
 
-  /* FLEET STACKED-CARD LIST + DOCKED MONITOR */
-  const renderAgentCard = (agent: AgentItem) => {
+  /* FLEET = DEVICES & INVENTORY (grouped by device, showing what's running on each machine) */
+  const renderAgentCard = (agent: AgentItem, showHostBadge = false) => {
     const isSel = selected?.id === agent.id;
     const subAgents = childMap.get(agent.id) ?? [];
     const graphSubs = agent.graph ?? [];
@@ -1978,12 +2060,12 @@ export function FleetView({
             onSelectAgent(agent.id);
             setExpandedId((prev) => (prev === agent.id ? null : agent.id));
           }}
-          className="flex w-full flex-col gap-2 p-4 text-left"
+          className="flex w-full cursor-pointer flex-col gap-2 p-3.5 text-left"
         >
           <div className="flex items-start justify-between gap-3">
             <div className="min-w-0">
-              <div className="truncate text-[14px] font-semibold text-[var(--fg)]">{agent.name}</div>
-              <div className="mt-0.5 text-[12.5px] text-[var(--fg-muted)]">{agent.activity}</div>
+              <div className="truncate text-[13.5px] font-semibold text-[var(--fg)]">{agent.name}</div>
+              <div className="mt-0.5 text-[12px] text-[var(--fg-muted)]">{agent.activity}</div>
             </div>
             <span className={`${meta.badgeClass} shrink-0`}>
               {agent.status === "working" && <SpinnerIcon size={11} />}
@@ -1991,11 +2073,12 @@ export function FleetView({
             </span>
           </div>
 
-          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border)] pt-2.5 text-[11.5px] text-[var(--fg-muted)]">
-            <div className="flex flex-wrap items-center gap-2">
-              <span className="tb-badge mono">{agent.host}</span>
+          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border)] pt-2 text-[11.5px] text-[var(--fg-muted)]">
+            <div className="flex flex-wrap items-center gap-1.5">
+              {showHostBadge && <span className="tb-badge mono">{agent.host}</span>}
               <span className="tb-badge">{agent.kindLabel}</span>
-              {agent.usageModel && <span className="mono">{agent.usageModel}</span>}
+              {agent.workspace && <span className="tb-badge mono">{agent.workspace}</span>}
+              {agent.usageModel && <span className="mono text-[11px]">{agent.usageModel}</span>}
               {linked && <span className="tb-badge tb-badge-accent">Linked thread</span>}
             </div>
             <div className="mono flex items-center gap-3">
@@ -2015,36 +2098,127 @@ export function FleetView({
                 key={sub.id}
                 type="button"
                 onClick={() => onSelectAgent(sub.id)}
-                className="flex items-center justify-between rounded-md border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-left text-[12px] hover:border-[var(--border-strong)]"
+                className="flex cursor-pointer items-center justify-between rounded-md border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-left text-[12px] hover:border-[var(--border-strong)]"
               >
-                <span className="inline-flex items-center gap-2">
-                  <span className={`tb-dot ${sub.status === "working" ? "tb-dot-accent" : "tb-dot-ok"}`} />
-                  <span className="font-medium text-[var(--fg)]">{sub.name}</span>
+                <span className="inline-flex min-w-0 items-center gap-2">
+                  <span className={`tb-dot shrink-0 ${sub.status === "working" ? "tb-dot-accent" : "tb-dot-ok"}`} />
+                  <span className="truncate font-medium text-[var(--fg)]">{sub.name}</span>
                 </span>
-                <span className="mono text-[11px] text-[var(--fg-muted)]">{sub.statusLabel}</span>
+                <span className="mono shrink-0 text-[11px] text-[var(--fg-muted)]">{sub.statusLabel}</span>
               </button>
             ))}
             {subAgents.length === 0 &&
-              graphSubs.map((g) => (
-                <div
-                  key={g.id}
-                  className="flex items-center justify-between rounded-md border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-[12px]"
-                >
-                  <span className="inline-flex items-center gap-2">
-                    <CheckCircleIcon
-                      size={13}
-                      className={g.status === "working" ? "text-[var(--accent)]" : "text-[var(--ok)]"}
-                    />
-                    <span className="font-medium text-[var(--fg)]">{g.label}</span>
-                  </span>
-                  <span className="mono text-[11px] text-[var(--fg-muted)]">{g.detail || g.status}</span>
-                </div>
-              ))}
+              graphSubs.map((g) => {
+                const knownSub = g.agentId ? [...agents, ...recentAgents].find((a) => a.id === g.agentId) : undefined;
+                return (
+                  <button
+                    key={g.id}
+                    type="button"
+                    onClick={() => {
+                      if (knownSub) onSelectAgent(knownSub.id);
+                      else if (g.jumpUrl) window.open(g.jumpUrl, "_self");
+                      else {
+                        onSelectAgent(agent.id);
+                        if (agent.kind === "t3") setInspectorTab("activity");
+                      }
+                    }}
+                    className="flex cursor-pointer items-center justify-between rounded-md border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-left text-[12px] hover:border-[var(--border-strong)]"
+                  >
+                    <span className="inline-flex min-w-0 items-center gap-2">
+                      <CheckCircleIcon
+                        size={13}
+                        className={g.status === "working" ? "shrink-0 text-[var(--accent)]" : "shrink-0 text-[var(--ok)]"}
+                      />
+                      <span className="truncate font-medium text-[var(--fg)]">{g.label}</span>
+                    </span>
+                    <span className="mono inline-flex shrink-0 items-center gap-1 text-[11px] text-[var(--fg-muted)]">
+                      <span>{g.detail || g.status}</span>
+                      {g.jumpUrl && !knownSub && <ExternalIcon size={10} />}
+                    </span>
+                  </button>
+                );
+              })}
           </div>
         )}
       </div>
     );
   };
+
+  // Build ordered Device Inventory list (configured machines + cloud/extra hosts that have agents)
+  const hasCloudAgents =
+    allLeadAgents.some((a) => a.host.toLowerCase() === "cloud") ||
+    recentAgents.some((a) => a.host.toLowerCase() === "cloud");
+
+  const deviceBuckets = (() => {
+    const knownHosts = new Map<
+      string,
+      {
+        host: string;
+        role: string;
+        platform: string;
+        online: boolean;
+        isCloud: boolean;
+        agents: AgentItem[];
+      }
+    >();
+
+    for (const m of machines) {
+      knownHosts.set(m.hostname.toLowerCase(), {
+        host: m.hostname,
+        role: m.hostname.toLowerCase() === hubHost.toLowerCase() ? "Hub" : "Spoke",
+        platform: [m.os, m.arch].filter(Boolean).join("/") || "",
+        online: m.online,
+        isCloud: false,
+        agents: [],
+      });
+    }
+
+    for (const a of leadAgents) {
+      const h = (a.host || "local").trim() || "local";
+      const key = h.toLowerCase();
+      if (!knownHosts.has(key)) {
+        knownHosts.set(key, {
+          host: h,
+          role: key === "cloud" ? "Cloud" : "Device",
+          platform: key === "cloud" ? "remote" : "",
+          online: true,
+          isCloud: key === "cloud",
+          agents: [],
+        });
+      }
+      knownHosts.get(key)!.agents.push(a);
+    }
+
+    const rankAgent = (a: AgentItem) => (agentNeedsAction(a) ? 3 : a.status === "working" ? 2 : a.status === "review" ? 1 : 0);
+
+    return [...knownHosts.values()]
+      .filter((d) => hostFilter === "all" || d.host.toLowerCase() === hostFilter.toLowerCase())
+      .filter((d) => !fleetSearch.trim() || d.agents.length > 0 || d.host.toLowerCase().includes(fleetSearch.trim().toLowerCase()))
+      .map((d) => ({
+        ...d,
+        agents: [...d.agents].sort((a, b) => rankAgent(b) - rankAgent(a) || b.sinceMs - a.sinceMs),
+        waitingCount: d.agents.filter(agentNeedsAction).length,
+        workingCount: d.agents.filter((a) => !agentNeedsAction(a) && a.status === "working").length,
+      }))
+      .sort((a, b) => {
+        if (a.isCloud !== b.isCloud) return a.isCloud ? 1 : -1;
+        const aHub = a.host.toLowerCase() === hubHost.toLowerCase();
+        const bHub = b.host.toLowerCase() === hubHost.toLowerCase();
+        if (aHub !== bHub) return aHub ? -1 : 1;
+        return a.host.localeCompare(b.host);
+      });
+  })();
+
+  const fleetSearchQ = fleetSearch.trim().toLowerCase();
+  const visibleRecent = filteredRecent.filter((a) => {
+    if (!fleetSearchQ) return true;
+    return (
+      a.name.toLowerCase().includes(fleetSearchQ) ||
+      a.host.toLowerCase().includes(fleetSearchQ) ||
+      a.kindLabel.toLowerCase().includes(fleetSearchQ) ||
+      (a.workspace || "").toLowerCase().includes(fleetSearchQ)
+    );
+  });
 
   return (
     <div className="grid min-h-0 flex-1 grid-cols-1 gap-2 lg:grid-cols-[minmax(0,1fr)_360px]">
@@ -2056,7 +2230,7 @@ export function FleetView({
               onClick={() => setHostFilter("all")}
               className={`tb-btn tb-btn-sm ${hostFilter === "all" ? "tb-btn-primary" : ""}`}
             >
-              All machines ({machines.length})
+              All devices ({machines.length + (hasCloudAgents ? 1 : 0)})
             </button>
             {machines.map((m) => (
               <button
@@ -2069,64 +2243,163 @@ export function FleetView({
                 <span className="mono">{m.hostname}</span>
               </button>
             ))}
+            {hasCloudAgents && (
+              <button
+                type="button"
+                onClick={() => setHostFilter("cloud")}
+                className={`tb-btn tb-btn-sm ${hostFilter === "cloud" ? "tb-btn-primary" : ""}`}
+              >
+                <span className="tb-dot tb-dot-ok" />
+                <span className="mono">cloud</span>
+              </button>
+            )}
           </div>
 
-          <button type="button" className="tb-btn tb-btn-sm" onClick={() => onSwitchMode("flows")}>
-            <FlowIcon size={13} />
-            <span>Flow graph</span>
-          </button>
+          <div className="relative w-full sm:w-56">
+            <SearchIcon
+              size={13}
+              className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-[var(--fg-subtle)]"
+            />
+            <input
+              type="search"
+              value={fleetSearch}
+              onChange={(e) => setFleetSearch(e.target.value)}
+              placeholder="Filter devices & sessions…"
+              className="tb-input h-7 pl-8 text-[12px]"
+            />
+          </div>
         </header>
 
         <div className="min-h-0 flex-1 overflow-y-auto p-5">
-          <div className="flex flex-col gap-5">
+          <div className="flex flex-col gap-4">
             {waiting.length > 0 && (
               <div className="flex flex-col gap-2.5">
-                <div className="flex items-center justify-between text-[12px] font-semibold text-[var(--fg-muted)]">
-                  <span>Approval needed</span>
+                <div className="flex items-center justify-between text-[12px] font-semibold text-[var(--fg)]">
+                  <span className="inline-flex items-center gap-1.5">
+                    <span className="tb-dot tb-dot-warn" />
+                    Approval needed
+                  </span>
                   <span className="tb-badge tb-badge-warn mono">{waiting.length}</span>
                 </div>
-                {waiting.map(renderAgentCard)}
+                {waiting.map((a) => renderAgentCard(a, true))}
               </div>
             )}
 
-            {running.length > 0 && (
-              <div className="flex flex-col gap-2.5">
-                <div className="flex items-center justify-between text-[12px] font-semibold text-[var(--fg-muted)]">
-                  <span>Working</span>
-                  <span className="tb-badge tb-badge-accent mono">{running.length}</span>
+            {deviceBuckets.map((device) => {
+              const explicit = collapsedDevices[device.host];
+              const isCollapsed =
+                typeof explicit === "boolean"
+                  ? explicit
+                  : device.agents.length === 0 && hostFilter === "all" && !fleetSearchQ;
+              const showAllOnDevice = Boolean(expandedDeviceList[device.host]) || Boolean(fleetSearchQ);
+              const deviceVisibleAgents = showAllOnDevice ? device.agents : device.agents.slice(0, 12);
+              const deviceHiddenCount = Math.max(0, device.agents.length - deviceVisibleAgents.length);
+
+              return (
+                <div
+                  key={device.host}
+                  className="overflow-hidden rounded-[12px] border border-[var(--border)] bg-[var(--surface)]/60"
+                >
+                  <button
+                    type="button"
+                    aria-expanded={!isCollapsed}
+                    onClick={() =>
+                      setCollapsedDevices((prev) => ({ ...prev, [device.host]: !isCollapsed }))
+                    }
+                    className="flex w-full cursor-pointer items-center justify-between gap-2 bg-[var(--surface-2)]/70 px-4 py-2.5 text-left transition hover:bg-[var(--surface-hover)]"
+                  >
+                    <span className="inline-flex min-w-0 items-center gap-2">
+                      <ChevronDownIcon
+                        size={13}
+                        className={`shrink-0 text-[var(--fg-muted)] transition-transform ${
+                          isCollapsed ? "-rotate-90" : ""
+                        }`}
+                      />
+                      <span
+                        className={`tb-dot shrink-0 ${
+                          device.waitingCount > 0
+                            ? "tb-dot-warn"
+                            : device.workingCount > 0
+                              ? "tb-dot-accent"
+                              : device.online
+                                ? "tb-dot-ok"
+                                : "tb-dot-muted"
+                        }`}
+                      />
+                      <span className="mono truncate text-[13px] font-semibold text-[var(--fg)]">
+                        {device.host}
+                      </span>
+                      <span className="tb-badge text-[10.5px]">{device.role}</span>
+                      {device.platform && (
+                        <span className="mono hidden text-[11px] text-[var(--fg-subtle)] sm:inline">
+                          {device.platform}
+                        </span>
+                      )}
+                    </span>
+
+                    <span className="flex shrink-0 items-center gap-1.5">
+                      {device.waitingCount > 0 && (
+                        <span className="tb-badge tb-badge-warn mono text-[10.5px]">
+                          {device.waitingCount} waiting
+                        </span>
+                      )}
+                      {device.workingCount > 0 && (
+                        <span className="tb-badge tb-badge-accent mono text-[10.5px]">
+                          {device.workingCount} working
+                        </span>
+                      )}
+                      <span className="tb-badge mono text-[10.5px]">
+                        {device.agents.length} {device.agents.length === 1 ? "session" : "sessions"}
+                      </span>
+                    </span>
+                  </button>
+
+                  {!isCollapsed && (
+                    <div className="border-t border-[var(--border)] p-3">
+                      {device.agents.length === 0 ? (
+                        <div className="px-2 py-2 text-[12px] text-[var(--fg-subtle)]">
+                          {device.online ? "Online · no active sessions" : "Offline"}
+                        </div>
+                      ) : (
+                        <div className="flex flex-col gap-2.5">
+                          {deviceVisibleAgents.map((a) => renderAgentCard(a, false))}
+                          {deviceHiddenCount > 0 && (
+                            <button
+                              type="button"
+                              className="tb-btn tb-btn-sm self-start"
+                              onClick={() =>
+                                setExpandedDeviceList((prev) => ({ ...prev, [device.host]: true }))
+                              }
+                            >
+                              Show all {device.agents.length} sessions on {device.host} (+{deviceHiddenCount})
+                            </button>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  )}
                 </div>
-                {running.map(renderAgentCard)}
-              </div>
-            )}
+              );
+            })}
 
-            {readyIdle.length > 0 && (
-              <div className="flex flex-col gap-2.5">
-                <div className="flex items-center justify-between text-[12px] font-semibold text-[var(--fg-muted)]">
-                  <span>Ready &amp; idle</span>
-                  <span className="tb-badge mono">{readyIdle.length}</span>
-                </div>
-                {readyIdle.map(renderAgentCard)}
-              </div>
-            )}
-
-            {waiting.length === 0 && running.length === 0 && readyIdle.length === 0 && (
+            {deviceBuckets.length === 0 && (
               <div className="tb-card p-8 text-center text-[13px] text-[var(--fg-muted)]">
-                No active agents{hostFilter !== "all" ? ` on ${hostFilter}` : ""}.
+                No matching devices or sessions.
               </div>
             )}
 
-            {filteredRecent.length > 0 && (
+            {visibleRecent.length > 0 && (
               <div className="border-t border-[var(--border)] pt-3">
                 <button
                   type="button"
                   onClick={() => setShowRecent((v) => !v)}
                   className="tb-btn tb-btn-sm"
                 >
-                  Recent sessions ({filteredRecent.length}) {showRecent ? "▾" : "▸"}
+                  Recent sessions ({visibleRecent.length}) {showRecent ? "▾" : "▸"}
                 </button>
                 {showRecent && (
                   <div className="mt-3 flex flex-col gap-2.5">
-                    {filteredRecent.slice(0, 10).map(renderAgentCard)}
+                    {visibleRecent.slice(0, 15).map((a) => renderAgentCard(a, true))}
                   </div>
                 )}
               </div>
