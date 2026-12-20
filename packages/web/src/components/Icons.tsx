@@ -1,4 +1,5 @@
 import React from "react";
+import { ProviderBadge, resolveProviderId, type ProviderMatchInput } from "./ProviderIcon.tsx";
 
 interface IconProps {
   className?: string;
@@ -232,11 +233,23 @@ export function ActorAvatar({
   name,
   isSelf = false,
   size = 26,
+  hint,
 }: {
   name: string;
   isSelf?: boolean;
   size?: number;
+  hint?: ProviderMatchInput;
 }) {
+  if (!isSelf) {
+    const provider = resolveProviderId({ ...hint, actor: name });
+    if (provider) {
+      const customTone =
+        provider === "bot"
+          ? AVATAR_TONES[hashName(name.toLowerCase()) % AVATAR_TONES.length]!
+          : undefined;
+      return <ProviderBadge provider={provider} size={size} customTone={customTone} title={name} />;
+    }
+  }
   const tone = isSelf
     ? { bg: "var(--fg)", fg: "var(--shell)" }
     : AVATAR_TONES[hashName(name.toLowerCase()) % AVATAR_TONES.length]!;

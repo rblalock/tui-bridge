@@ -980,6 +980,18 @@ export function BoardView({
     const preview =
       (t.status === "completed" && t.resultSummary?.trim()) || cleanPreviewSnippet(t.latestMessage?.body);
     const sender = t.latestMessage?.author || t.author;
+    const isSelfSender = sender.toLowerCase() === humanActor.toLowerCase();
+    const rowSessionId = t.labels["t3_thread"] || t.labels["session_id"];
+    const rowAgent =
+      !isSelfSender && rowSessionId
+        ? agents.find((a) => a.jump?.sessionId === rowSessionId || a.id.endsWith(`:${rowSessionId}`))
+        : undefined;
+    const senderHint =
+      !isSelfSender && (sender.toLowerCase() === "t3" || sender.toLowerCase().startsWith("t3-")) && rowAgent
+        ? { model: rowAgent.usageModel, kind: rowAgent.kind, kindLabel: rowAgent.kindLabel }
+        : t.labels["provider"]
+          ? { detail: t.labels["provider"] }
+          : undefined;
 
     return (
       <button
@@ -995,7 +1007,7 @@ export function BoardView({
         }`}
       >
         <div className="mt-0.5">
-          <ActorAvatar name={sender} isSelf={sender.toLowerCase() === humanActor.toLowerCase()} size={28} />
+          <ActorAvatar name={sender} isSelf={isSelfSender} size={28} hint={senderHint} />
         </div>
         <div className="min-w-0 flex-1">
           <div className="flex items-center justify-between gap-2">
@@ -1565,7 +1577,22 @@ export function BoardView({
                         >
                           <div className="flex items-center justify-between gap-3">
                             <div className="flex min-w-0 items-center gap-2.5">
-                              <ActorAvatar name={isSelf ? humanActor : msg.author} isSelf={isSelf} size={28} />
+                              <ActorAvatar
+                                name={isSelf ? humanActor : msg.author}
+                                isSelf={isSelf}
+                                size={28}
+                                hint={
+                                  !isSelf &&
+                                  linkedAgent &&
+                                  (msg.author.toLowerCase() === "t3" || msg.author.toLowerCase().startsWith("t3-"))
+                                    ? {
+                                        model: linkedAgent.usageModel,
+                                        kind: linkedAgent.kind,
+                                        kindLabel: linkedAgent.kindLabel,
+                                      }
+                                    : undefined
+                                }
+                              />
                               <div className="min-w-0 leading-tight">
                                 <div className="truncate text-[13px] font-semibold text-[var(--fg)]">
                                   {isSelf ? "You" : msg.author}

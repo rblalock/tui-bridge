@@ -19,6 +19,7 @@ import {
   SendIcon,
   SpinnerIcon,
 } from "./Icons.tsx";
+import { PROVIDER_META, ProviderBadge, ProviderGlyph, resolveProviderId } from "./ProviderIcon.tsx";
 import { MarkdownProse } from "./MarkdownProse.tsx";
 
 interface Props {
@@ -583,13 +584,24 @@ export function FleetView({
         <>
           <div className="border-b border-[var(--border)] px-4 py-3">
             <div className="flex items-start justify-between gap-2">
-              <div className="min-w-0">
-                <div className="truncate text-[14px] font-semibold text-[var(--fg)]">
-                  {selected.name}
-                </div>
-                <div className="mono mt-0.5 truncate text-[11.5px] text-[var(--fg-muted)]">
-                  {selected.kindLabel} · {selected.host}
-                  {selected.usageModel ? ` · ${selected.usageModel}` : ""}
+              <div className="flex min-w-0 items-start gap-2.5">
+                {(() => {
+                  const p = resolveProviderId({
+                    model: selected.usageModel,
+                    kind: selected.kind,
+                    kindLabel: selected.kindLabel,
+                    actor: selected.name,
+                  });
+                  return p ? <ProviderBadge provider={p} size={28} /> : null;
+                })()}
+                <div className="min-w-0">
+                  <div className="truncate text-[14px] font-semibold text-[var(--fg)]">
+                    {selected.name}
+                  </div>
+                  <div className="mono mt-0.5 truncate text-[11.5px] text-[var(--fg-muted)]">
+                    {selected.kindLabel} · {selected.host}
+                    {selected.usageModel ? ` · ${selected.usageModel}` : ""}
+                  </div>
                 </div>
               </div>
               <span className={statusMeta(selected).badgeClass}>{statusMeta(selected).label}</span>
@@ -1136,6 +1148,7 @@ export function FleetView({
             label: string;
             status: string;
             active: boolean;
+            detail?: string;
             agentId?: string;
             jumpUrl?: string;
           };
@@ -1152,6 +1165,7 @@ export function FleetView({
           label: g.label,
           status: g.status,
           active: g.status === "working" || g.status === "blocked",
+          detail: g.detail,
           agentId: g.agentId,
           jumpUrl: g.jumpUrl,
         })),
@@ -1169,6 +1183,12 @@ export function FleetView({
           ? "Turn complete · ready for next prompt"
           : agent.activity;
       const footerLeft = `${agent.host} · ${agent.usageModel || agent.kind}`;
+      const agentProvider = resolveProviderId({
+        model: agent.usageModel,
+        kind: agent.kind,
+        kindLabel: agent.kindLabel,
+        actor: agent.name,
+      });
 
       return (
         <div
@@ -1196,7 +1216,10 @@ export function FleetView({
             }`}
           >
             <div className="flex items-center justify-between gap-2">
-              <span className="truncate text-[14px] font-semibold text-[var(--fg)]">{agent.name}</span>
+              <span className="inline-flex min-w-0 items-center gap-2">
+                {agentProvider && <ProviderBadge provider={agentProvider} size={22} />}
+                <span className="truncate text-[14px] font-semibold text-[var(--fg)]">{agent.name}</span>
+              </span>
               <span className={`${meta.badgeClass} shrink-0 text-[10.5px]`}>
                 {agent.status === "working" && <SpinnerIcon size={10} />}
                 {meta.label}
@@ -1271,6 +1294,12 @@ export function FleetView({
                     const sub = entry.agent;
                     const crossHost =
                       sub.host && agent.host && sub.host.toLowerCase() !== agent.host.toLowerCase();
+                    const subLiveProvider = resolveProviderId({
+                      model: sub.usageModel,
+                      kind: sub.kind,
+                      kindLabel: sub.kindLabel,
+                      actor: sub.name,
+                    });
                     return (
                       <div key={sub.id}>
                         <button
@@ -1290,6 +1319,11 @@ export function FleetView({
                                     : "tb-dot-ok"
                               }`}
                             />
+                            {subLiveProvider && (
+                              <span style={{ color: PROVIDER_META[subLiveProvider].fg }} className="shrink-0">
+                                <ProviderGlyph provider={subLiveProvider} size={12} />
+                              </span>
+                            )}
                             <span className="truncate font-medium text-[var(--fg)]">{sub.name}</span>
                           </span>
                           <span className="mono flex shrink-0 items-center gap-1.5 text-[10.5px] text-[var(--fg-muted)]">
@@ -1334,6 +1368,12 @@ export function FleetView({
                     : undefined;
                   const canSelectSub = Boolean(knownSubAgent);
                   const canJumpSub = Boolean(entry.jumpUrl);
+                  const subGraphProvider = resolveProviderId({
+                    model: knownSubAgent?.usageModel,
+                    kind: knownSubAgent?.kind,
+                    detail: entry.detail,
+                    actor: entry.label,
+                  });
                   return (
                     <button
                       key={entry.id}
@@ -1369,6 +1409,11 @@ export function FleetView({
                                 : "tb-dot-ok"
                           }`}
                         />
+                        {subGraphProvider && (
+                          <span style={{ color: PROVIDER_META[subGraphProvider].fg }} className="shrink-0">
+                            <ProviderGlyph provider={subGraphProvider} size={12} />
+                          </span>
+                        )}
                         <span className="truncate text-[var(--fg)]">{entry.label}</span>
                       </span>
                       <span className="mono inline-flex shrink-0 items-center gap-1 text-[10.5px] text-[var(--fg-subtle)]">
@@ -2063,9 +2108,20 @@ export function FleetView({
           className="flex w-full cursor-pointer flex-col gap-2 p-3.5 text-left"
         >
           <div className="flex items-start justify-between gap-3">
-            <div className="min-w-0">
-              <div className="truncate text-[13.5px] font-semibold text-[var(--fg)]">{agent.name}</div>
-              <div className="mt-0.5 text-[12px] text-[var(--fg-muted)]">{agent.activity}</div>
+            <div className="flex min-w-0 items-start gap-2.5">
+              {(() => {
+                const p = resolveProviderId({
+                  model: agent.usageModel,
+                  kind: agent.kind,
+                  kindLabel: agent.kindLabel,
+                  actor: agent.name,
+                });
+                return p ? <ProviderBadge provider={p} size={26} /> : null;
+              })()}
+              <div className="min-w-0">
+                <div className="truncate text-[13.5px] font-semibold text-[var(--fg)]">{agent.name}</div>
+                <div className="mt-0.5 text-[12px] text-[var(--fg-muted)]">{agent.activity}</div>
+              </div>
             </div>
             <span className={`${meta.badgeClass} shrink-0`}>
               {agent.status === "working" && <SpinnerIcon size={11} />}
