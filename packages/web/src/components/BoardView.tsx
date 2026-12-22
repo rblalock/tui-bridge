@@ -230,6 +230,19 @@ export function BoardView({
   const forceScrollBottomRef = useRef<boolean>(false);
   const isNearBottomRef = useRef<boolean>(true);
 
+  // Compact Board-only change signature so server-backed views (All / Completed / Search) stay live on WebSocket updates
+  const boardSnapshotSignature = useMemo(() => {
+    let maxUpdated = 0;
+    let msgTotal = 0;
+    let statusHash = 0;
+    for (const t of snapshotThreads) {
+      if (t.updatedAt > maxUpdated) maxUpdated = t.updatedAt;
+      msgTotal += t.messageCount ?? 0;
+      statusHash = (statusHash * 31 + t.status.charCodeAt(0) + (t.status.charCodeAt(1) || 0)) >>> 0;
+    }
+    return `${snapshotThreads.length}:${maxUpdated}:${msgTotal}:${statusHash}:${detailThread?.id ?? ""}:${detailThread?.status ?? ""}:${detailThread?.updatedAt ?? 0}`;
+  }, [snapshotThreads, detailThread?.id, detailThread?.status, detailThread?.updatedAt]);
+
   // Server-side FTS5 search whenever query or non-default filters are active
   useEffect(() => {
     const raw = filterText.trim();
@@ -271,7 +284,7 @@ export function BoardView({
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [filterText, statusPreset, kindPreset, channelFilter]);
+  }, [filterText, statusPreset, kindPreset, channelFilter, boardSnapshotSignature]);
 
   const hasExplicitFilter = Boolean(
     filterText.trim() || channelFilter || statusPreset !== "active" || kindPreset !== "all",
@@ -279,7 +292,24 @@ export function BoardView({
   const effectiveLens: InboxLens = hasExplicitFilter ? "all" : lens;
 
   const filteredThreads = useMemo(() => {
-    const base = searchResults ?? snapshotThreads;
+    let base: BoardThread[];
+    if (searchResults) {
+      // Overlay fresher live snapshot / detail state immediately so settled or newly-replied threads never look stale
+      const freshById = new Map<string, BoardThread>();
+      for (const t of snapshotThreads) freshById.set(t.id, t);
+      if (detailThread) {
+        const cur = freshById.get(detailThread.id);
+        if (!cur || detailThread.updatedAt >= cur.updatedAt) {
+          freshById.set(detailThread.id, detailThread);
+        }
+      }
+      base = searchResults.map((t) => {
+        const fresh = freshById.get(t.id);
+        return fresh && (fresh.updatedAt > t.updatedAt || fresh.status !== t.status) ? fresh : t;
+      });
+    } else {
+      base = snapshotThreads;
+    }
     return base
       .filter((t) => {
         if (channelFilter && t.channel.toLowerCase() !== channelFilter.toLowerCase()) return false;
@@ -291,7 +321,7 @@ export function BoardView({
         return true;
       })
       .sort((a, b) => b.updatedAt - a.updatedAt);
-  }, [searchResults, snapshotThreads, channelFilter, kindPreset, statusPreset]);
+  }, [searchResults, snapshotThreads, detailThread, channelFilter, kindPreset, statusPreset]);
 
   const recentVerified = useMemo(() => {
     return snapshotThreads
