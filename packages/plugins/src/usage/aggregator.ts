@@ -24,8 +24,242 @@ interface T3Bucket {
   };
   costUsd?: number;
   costSource?: string;
+  records?: number;
   recordCount?: number;
+  sessions?: number;
   sessionCount?: number;
+}
+
+interface ScanFileEntry {
+  p?: string;
+  r?: Array<unknown[]>;
+}
+
+interface ModelRateEntry {
+  input_cost_per_token?: number;
+  cache_read_input_token_cost?: number;
+  cache_creation_input_token_cost?: number;
+  output_cost_per_token?: number;
+}
+
+interface ScanBackfillCache {
+  fingerprint: string;
+  buckets: T3Bucket[];
+  latestMtimeMs: number;
+}
+
+let cachedScanBackfill: ScanBackfillCache | null = null;
+
+/** Format a Unix ms timestamp as YYYY-MM-DD in the given IANA timezone (defaulting to local machine timezone). */
+export function formatLocalDay(ms: number, timeZone?: string): string {
+  try {
+    return new Intl.DateTimeFormat("en-CA", {
+      timeZone: timeZone || undefined,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+    }).format(new Date(ms));
+  } catch {
+    const d = new Date(ms);
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+  }
+}
+
+function lookupModelRate(rates: Record<string, ModelRateEntry>, provider: string, model: string): ModelRateEntry | null {
+  if (!model) return null;
+  if (rates[model]) return rates[model]!;
+  const p = provider.toLowerCase();
+  const prefixes =
+    p.includes("claude")
+      ? ["anthropic/"]
+      : p.includes("codex") || p.includes("openai")
+        ? ["openai/"]
+        : p.includes("gemini") || p.includes("antigravity")
+          ? ["gemini/", "vertex_ai/"]
+          : p.includes("grok")
+            ? ["xai/"]
+            : [];
+  for (const pref of prefixes) {
+    if (rates[`${pref}${model}`]) return rates[`${pref}${model}`]!;
+  }
+  return null;
+}
+
+export function priceBucketTokens(
+  rates: Record<string, ModelRateEntry>,
+  provider: string,
+  model: string,
+  input: number,
+  cacheRead: number,
+  cacheWrite: number,
+  output: number,
+): number {
+  const rate = lookupModelRate(rates, provider, model);
+  if (!rate) return 0;
+  const inCost = input * (rate.input_cost_per_token ?? 0);
+  const crCost = cacheRead * (rate.cache_read_input_token_cost ?? (rate.input_cost_per_token ?? 0) * 0.1);
+  const cwCost = cacheWrite * (rate.cache_creation_input_token_cost ?? (rate.input_cost_per_token ?? 0) * 1.25);
+  const outCost = output * (rate.output_cost_per_token ?? 0);
+  const total = inCost + crCost + cwCost + outCost;
+  return Number.isFinite(total) && total > 0 ? total : 0;
+}
+
+function readT3ScanBackfillBuckets(
+  userdataDir: string,
+  timeZone: string,
+  nowMs: number,
+): { buckets: T3Bucket[]; latestMtimeMs: number } {
+  const scanFile = join(userdataDir, "usage-scan-cache-v21.json");
+  if (!existsSync(scanFile)) return { buckets: [], latestMtimeMs: 0 };
+  const changesFile = `${scanFile}.changes`;
+  const ratesFile = join(userdataDir, "usage-model-rates.json");
+
+  try {
+    const scanSt = statSync(scanFile);
+    const changesSt = existsSync(changesFile) ? statSync(changesFile) : null;
+    const ratesSt = existsSync(ratesFile) ? statSync(ratesFile) : null;
+    const latestMtimeMs = Math.max(scanSt.mtimeMs, changesSt?.mtimeMs ?? 0);
+    const todayKey = formatLocalDay(nowMs, timeZone);
+    const fp = `${scanSt.size}:${scanSt.mtimeMs}|${changesSt?.size ?? 0}:${changesSt?.mtimeMs ?? 0}|${ratesSt?.size ?? 0}:${ratesSt?.mtimeMs ?? 0}|${timeZone}|${todayKey}`;
+    if (cachedScanBackfill && cachedScanBackfill.fingerprint === fp) {
+      return { buckets: cachedScanBackfill.buckets, latestMtimeMs: cachedScanBackfill.latestMtimeMs };
+    }
+
+    const scan = JSON.parse(readFileSync(scanFile, "utf8")) as {
+      files?: Record<string, ScanFileEntry | null>;
+      models?: Record<string, string>;
+    };
+    const files: Record<string, ScanFileEntry | null> = { ...(scan.files ?? {}) };
+    const models: Record<string, string> = { ...(scan.models ?? {}) };
+
+    if (changesSt) {
+      const lines = readFileSync(changesFile, "utf8").split(/\r?\n/);
+      for (const line of lines) {
+        const trimmed = line.trim();
+        if (!trimmed) continue;
+        try {
+          const delta = JSON.parse(trimmed) as {
+            files?: Record<string, ScanFileEntry | null>;
+            models?: Record<string, string>;
+          };
+          if (delta.models) Object.assign(models, delta.models);
+          if (delta.files) {
+            for (const [k, v] of Object.entries(delta.files)) {
+              if (v === null) delete files[k];
+              else files[k] = v;
+            }
+          }
+        } catch {
+          // ignore partial trailing line
+        }
+      }
+    }
+
+    let rates: Record<string, ModelRateEntry> = {};
+    if (ratesSt) {
+      try {
+        const parsedRates = JSON.parse(readFileSync(ratesFile, "utf8")) as {
+          document?: Record<string, ModelRateEntry>;
+        };
+        if (parsedRates.document && typeof parsedRates.document === "object") {
+          rates = parsedRates.document;
+        }
+      } catch {
+        // ignore rates parse error
+      }
+    }
+
+    // Only aggregate the last 92 days so startup scan stays fast
+    const cutoffMs = nowMs - 92 * 86400_000;
+    const seenKeys = new Set<string>();
+    const agg = new Map<
+      string,
+      {
+        day: string;
+        provider: string;
+        model: string;
+        uncached: number;
+        cached: number;
+        cacheWrite: number;
+        output: number;
+        records: number;
+        sessions: Set<string>;
+      }
+    >();
+
+    for (const [filePath, entry] of Object.entries(files)) {
+      if (!entry || !Array.isArray(entry.r) || !entry.p) continue;
+      const provider = String(entry.p);
+      for (const r of entry.r) {
+        if (!Array.isArray(r) || r.length < 7) continue;
+        const ts = Number(r[0] ?? 0);
+        if (!Number.isFinite(ts) || ts < cutoffMs) continue;
+        const dedupeRaw = r[8];
+        if (typeof dedupeRaw === "string" && dedupeRaw) {
+          const dedupeKey = `${provider}:${dedupeRaw}`;
+          if (seenKeys.has(dedupeKey)) continue;
+          seenKeys.add(dedupeKey);
+        }
+        const model = models[String(r[1] ?? "")] || "unknown";
+        const day = formatLocalDay(ts, timeZone);
+        const key = `${day}|${provider}|${model}`;
+        let acc = agg.get(key);
+        if (!acc) {
+          acc = {
+            day,
+            provider,
+            model,
+            uncached: 0,
+            cached: 0,
+            cacheWrite: 0,
+            output: 0,
+            records: 0,
+            sessions: new Set<string>(),
+          };
+          agg.set(key, acc);
+        }
+        acc.uncached += Number(r[3] ?? 0);
+        acc.cached += Number(r[4] ?? 0);
+        acc.cacheWrite += Number(r[5] ?? 0);
+        acc.output += Number(r[6] ?? 0);
+        acc.records += 1;
+        acc.sessions.add(r[2] !== undefined && r[2] !== null ? String(r[2]) : filePath);
+      }
+    }
+
+    const buckets: T3Bucket[] = [];
+    for (const acc of agg.values()) {
+      const costUsd = priceBucketTokens(
+        rates,
+        acc.provider,
+        acc.model,
+        acc.uncached,
+        acc.cached,
+        acc.cacheWrite,
+        acc.output,
+      );
+      buckets.push({
+        day: acc.day,
+        provider: acc.provider,
+        model: acc.model,
+        totals: {
+          uncachedInputTokens: acc.uncached,
+          cachedInputTokens: acc.cached,
+          cacheCreationTokens: acc.cacheWrite,
+          outputTokens: acc.output,
+        },
+        costUsd,
+        costSource: costUsd > 0 ? "modelPriced" : "unpriced",
+        records: acc.records,
+        sessions: acc.sessions.size || 1,
+      });
+    }
+
+    cachedScanBackfill = { fingerprint: fp, buckets, latestMtimeMs };
+    return { buckets, latestMtimeMs };
+  } catch {
+    return { buckets: [], latestMtimeMs: 0 };
+  }
 }
 
 interface PlanQuota {
@@ -69,55 +303,122 @@ function formatResetCountdown(resetMs: number | undefined, nowMs: number): strin
   return `resets ${m}m`;
 }
 
-function readT3SummaryBuckets(): { buckets: T3Bucket[]; source: UsageSourceStatus } {
+function readT3SummaryBuckets(nowMs: number): {
+  buckets: T3Bucket[];
+  timeZone: string;
+  source: UsageSourceStatus;
+} {
   const home = process.env["T3CODE_HOME"] || join(homedir(), ".t3");
-  const file = join(home, "userdata", "usage-summary-cache-v1.json");
-  if (!existsSync(file)) {
+  const userdataDir = join(home, "userdata");
+  const file = join(userdataDir, "usage-summary-cache-v1.json");
+  let timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+
+  const byKey = new Map<string, { readAtMs: number; bucket: T3Bucket }>();
+  const summaryCoveredDays = new Set<string>();
+  let latestReadAtMs = 0;
+  let hasSummaryFile = existsSync(file);
+
+  if (hasSummaryFile) {
+    try {
+      const st = statSync(file);
+      latestReadAtMs = st.mtimeMs;
+      const data = JSON.parse(readFileSync(file, "utf8")) as {
+        entries?: Array<{
+          summary?: {
+            readAt?: string;
+            timeZone?: string;
+            sinceDay?: string;
+            untilDay?: string;
+            buckets?: T3Bucket[];
+          };
+        }>;
+      };
+      const entries = Array.isArray(data.entries) ? data.entries : [];
+      for (const entry of entries) {
+        const s = entry.summary;
+        if (!s) continue;
+        if (s.timeZone) timeZone = s.timeZone;
+        const parsedAt = s.readAt ? Date.parse(s.readAt) : st.mtimeMs;
+        const readAtMs = Number.isFinite(parsedAt) ? parsedAt : st.mtimeMs;
+        if (readAtMs > latestReadAtMs) latestReadAtMs = readAtMs;
+
+        // Track every calendar day covered by this T3 summary range so backfill only fills uncovered older days
+        if (s.sinceDay && s.untilDay) {
+          const start = Date.parse(`${s.sinceDay}T12:00:00Z`);
+          const end = Date.parse(`${s.untilDay}T12:00:00Z`);
+          if (Number.isFinite(start) && Number.isFinite(end) && end >= start && end - start <= 120 * 86400_000) {
+            for (let t = start; t <= end; t += 86400_000) {
+              summaryCoveredDays.add(new Date(t).toISOString().slice(0, 10));
+            }
+          }
+        }
+
+        if (!Array.isArray(s.buckets)) continue;
+        for (const b of s.buckets) {
+          if (!b.day) continue;
+          summaryCoveredDays.add(b.day);
+          const k = `${b.day}|${(b.provider || "").toLowerCase()}|${b.model || ""}`;
+          const prev = byKey.get(k);
+          if (!prev || readAtMs >= prev.readAtMs) {
+            byKey.set(k, { readAtMs, bucket: b });
+          }
+        }
+      }
+    } catch (err) {
+      return {
+        buckets: [],
+        timeZone,
+        source: {
+          id: "t3-summary",
+          label: "T3 transcripts",
+          status: "error",
+          detail: err instanceof Error ? err.message : String(err),
+        },
+      };
+    }
+  }
+
+  // Backfill older days (for 30d/90d) and refresh today if scan-cache .changes is newer than summary-cache
+  const scan = readT3ScanBackfillBuckets(userdataDir, timeZone, nowMs);
+  const todayLocal = formatLocalDay(nowMs, timeZone);
+  const scanFresherThanSummary = scan.latestMtimeMs > latestReadAtMs + 5_000;
+  let backfilledCount = 0;
+
+  for (const sb of scan.buckets) {
+    if (!sb.day) continue;
+    const isCovered = summaryCoveredDays.has(sb.day);
+    const shouldRefreshToday = sb.day === todayLocal && scanFresherThanSummary;
+    if (isCovered && !shouldRefreshToday) continue;
+    const k = `${sb.day}|${(sb.provider || "").toLowerCase()}|${sb.model || ""}`;
+    if (!byKey.has(k) || shouldRefreshToday) {
+      byKey.set(k, { readAtMs: scan.latestMtimeMs, bucket: sb });
+      backfilledCount += 1;
+    }
+  }
+
+  const merged = [...byKey.values()].map((v) => v.bucket);
+  if (!hasSummaryFile && merged.length === 0) {
     return {
       buckets: [],
+      timeZone,
       source: { id: "t3-summary", label: "T3 transcripts", status: "missing", detail: "No T3 usage cache found" },
     };
   }
-  try {
-    const st = statSync(file);
-    const data = JSON.parse(readFileSync(file, "utf8")) as {
-      entries?: Array<{ summary?: { readAt?: string; buckets?: T3Bucket[] } }>;
-    };
-    const entries = Array.isArray(data.entries) ? data.entries : [];
-    // Pick the entry with the most buckets (typically the 90-day daily view)
-    let best: T3Bucket[] = [];
-    let readAtMs = st.mtimeMs;
-    for (const entry of entries) {
-      const b = entry.summary?.buckets;
-      if (Array.isArray(b) && b.length >= best.length) {
-        best = b;
-        if (entry.summary?.readAt) {
-          const parsed = Date.parse(entry.summary.readAt);
-          if (Number.isFinite(parsed)) readAtMs = parsed;
-        }
-      }
-    }
-    return {
-      buckets: best,
-      source: {
-        id: "t3-summary",
-        label: "T3 transcripts",
-        status: "ok",
-        updatedAt: readAtMs,
-        detail: `${best.length} daily buckets`,
-      },
-    };
-  } catch (err) {
-    return {
-      buckets: [],
-      source: {
-        id: "t3-summary",
-        label: "T3 transcripts",
-        status: "error",
-        detail: err instanceof Error ? err.message : String(err),
-      },
-    };
-  }
+
+  return {
+    buckets: merged,
+    timeZone,
+    source: {
+      id: "t3-summary",
+      label: "T3 transcripts",
+      status: "ok",
+      updatedAt: Math.max(latestReadAtMs, scan.latestMtimeMs) || nowMs,
+      detail:
+        backfilledCount > 0
+          ? `${merged.length} daily buckets (+${backfilledCount} scan-cache)`
+          : `${merged.length} daily buckets`,
+    },
+  };
 }
 
 async function readClaudeQuota(cacheDir: string, nowMs: number): Promise<{ quota: PlanQuota | null; source: UsageSourceStatus }> {
@@ -373,17 +674,22 @@ function readDevinPlanQuota(): { quota: PlanQuota | null; source: UsageSourceSta
   };
 }
 
-function buildWindow(
+export function buildWindow(
   key: UsageWindowKey,
   buckets: T3Bucket[],
   quotas: Map<string, PlanQuota>,
   nowMs: number,
+  timeZone?: string,
 ): UsageWindowSummary {
   const days = WINDOW_DAYS[key];
   const dayKeys: string[] = [];
+  const seenDays = new Set<string>();
   for (let i = days - 1; i >= 0; i--) {
-    const d = new Date(nowMs - i * 86400_000);
-    dayKeys.push(d.toISOString().slice(0, 10));
+    const dk = formatLocalDay(nowMs - i * 86400_000, timeZone);
+    if (!seenDays.has(dk)) {
+      seenDays.add(dk);
+      dayKeys.push(dk);
+    }
   }
   const daySet = new Set(dayKeys);
   const dailyMap = new Map<string, number>();
@@ -423,7 +729,7 @@ function buildWindow(
     const pInfo = providerDisplay(String(b.provider || "other"));
     const cost = typeof b.costUsd === "number" && Number.isFinite(b.costUsd) ? b.costUsd : 0;
     const isReported = b.costSource === "reported" || b.costSource === "providerReported";
-    const sess = Number(b.sessionCount ?? b.recordCount ?? 1);
+    const sess = Number(b.sessions ?? b.sessionCount ?? b.records ?? b.recordCount ?? 1);
 
     totalTokens += tokens;
     totalSessions += sess;
@@ -535,7 +841,7 @@ export const usageAggregatorPlugin = definePlugin({
 
   async collect(ctx) {
     const now = ctx.nowMs();
-    const t3 = readT3SummaryBuckets();
+    const t3 = readT3SummaryBuckets(now);
     const [claude, codex, devin] = await Promise.all([
       readClaudeQuota(ctx.cacheDir, now),
       Promise.resolve(readCodexQuota(now)),
@@ -548,10 +854,10 @@ export const usageAggregatorPlugin = definePlugin({
     }
 
     const windows: Record<UsageWindowKey, UsageWindowSummary> = {
-      "24h": buildWindow("24h", t3.buckets, quotas, now),
-      "7d": buildWindow("7d", t3.buckets, quotas, now),
-      "30d": buildWindow("30d", t3.buckets, quotas, now),
-      "90d": buildWindow("90d", t3.buckets, quotas, now),
+      "24h": buildWindow("24h", t3.buckets, quotas, now, t3.timeZone),
+      "7d": buildWindow("7d", t3.buckets, quotas, now, t3.timeZone),
+      "30d": buildWindow("30d", t3.buckets, quotas, now, t3.timeZone),
+      "90d": buildWindow("90d", t3.buckets, quotas, now, t3.timeZone),
     };
 
     const usage: UsageSnapshot = {

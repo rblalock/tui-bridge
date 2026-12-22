@@ -1872,7 +1872,12 @@ function mergeUsageSnapshots(
     bw.dailyLabels.forEach((lbl, idx) => dailyMap.set(lbl, bw.dailyTokens[idx] ?? 0));
 
     const provMap = new Map<string, (typeof bw.providers)[number]>();
-    for (const p of bw.providers) provMap.set(p.id, { ...p });
+    for (const p of bw.providers) {
+      provMap.set(p.id, {
+        ...p,
+        models: p.models ? p.models.map((m) => ({ ...m })) : [],
+      });
+    }
 
     let totalTokens = bw.totalTokens;
     let sessions = bw.sessions;
@@ -1891,13 +1896,37 @@ function mergeUsageSnapshots(
       for (const p of ow.providers) {
         const cur = provMap.get(p.id);
         if (!cur) {
-          provMap.set(p.id, { ...p });
+          provMap.set(p.id, {
+            ...p,
+            models: p.models ? p.models.map((m) => ({ ...m })) : [],
+          });
         } else {
-          // Sum machine-local transcript tokens/costs; keep freshest account-wide quota pct (never sum quotas!)
+          // Sum machine-local transcript tokens/costs/models; keep freshest account-wide quota pct (never sum quotas!)
           cur.tokens += p.tokens;
+          cur.inputTokens = (cur.inputTokens ?? 0) + (p.inputTokens ?? 0);
+          cur.outputTokens = (cur.outputTokens ?? 0) + (p.outputTokens ?? 0);
+          cur.cacheReadTokens = (cur.cacheReadTokens ?? 0) + (p.cacheReadTokens ?? 0);
+          cur.cacheWriteTokens = (cur.cacheWriteTokens ?? 0) + (p.cacheWriteTokens ?? 0);
           cur.sessions += p.sessions;
           cur.estimatedCostUsd = (cur.estimatedCostUsd ?? 0) + (p.estimatedCostUsd ?? 0) || null;
           cur.reportedCostUsd = (cur.reportedCostUsd ?? 0) + (p.reportedCostUsd ?? 0) || null;
+          if (p.models && p.models.length > 0) {
+            const mMap = new Map<string, { model: string; tokens: number; costUsd: number | null }>();
+            for (const m of cur.models ?? []) {
+              mMap.set(m.model, { model: m.model, tokens: m.tokens, costUsd: m.costUsd ?? null });
+            }
+            for (const m of p.models) {
+              const ex = mMap.get(m.model);
+              if (!ex) {
+                mMap.set(m.model, { model: m.model, tokens: m.tokens, costUsd: m.costUsd ?? null });
+              } else {
+                ex.tokens += m.tokens;
+                const sumCost = (ex.costUsd ?? 0) + (m.costUsd ?? 0);
+                ex.costUsd = sumCost > 0 ? sumCost : null;
+              }
+            }
+            cur.models = [...mMap.values()].sort((a, b) => b.tokens - a.tokens).slice(0, 6);
+          }
           if (cur.quotaUsedPct === null || cur.quotaUsedPct === undefined) {
             cur.quotaUsedPct = p.quotaUsedPct;
             cur.quotaLabel = p.quotaLabel;
