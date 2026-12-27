@@ -163,6 +163,7 @@ export class BridgeDaemon {
   >();
   private spokeClient?: WebSocket;
   private spokeReconnectTimer?: NodeJS.Timeout;
+  private spokePingTimer?: NodeJS.Timeout;
   private stopped = false;
 
   constructor(config: BridgeConfig) {
@@ -194,11 +195,15 @@ export class BridgeDaemon {
         if (ws.readyState === WebSocket.OPEN) ws.send(wsPayload);
       }
       if (this.spokeClient && this.spokeClient.readyState === WebSocket.OPEN) {
-        const msg: SpokeWireMessage = {
-          type: "snapshot",
-          snapshot: this.store.getLocalNodeSnapshot(),
-        };
-        this.spokeClient.send(JSON.stringify(msg));
+        if (this.spokeClient.bufferedAmount > 4_000_000) {
+          this.spokeClient.terminate();
+        } else {
+          const msg: SpokeWireMessage = {
+            type: "snapshot",
+            snapshot: this.store.getLocalNodeSnapshot(),
+          };
+          this.spokeClient.send(JSON.stringify(msg));
+        }
       }
     });
 
@@ -216,6 +221,7 @@ export class BridgeDaemon {
   async stop(): Promise<void> {
     this.stopped = true;
     if (this.spokeReconnectTimer) clearTimeout(this.spokeReconnectTimer);
+    if (this.spokePingTimer) clearInterval(this.spokePingTimer);
     this.spokeClient?.terminate();
     this.mcp?.stop();
     this.store?.stop();
@@ -678,10 +684,31 @@ export class BridgeDaemon {
   private handleSpokeWs(ws: WebSocket): void {
     let spokeHost = "";
     let spokeMachineId = "";
+    let lastActivityMs = Date.now();
+    let cleanedUp = false;
 
     ws.send(JSON.stringify({ type: "welcome", hubHost: this.store.hostname, at: Date.now() } satisfies HubWireMessage));
 
+    const hubPingTimer = setInterval(() => {
+      if (this.stopped || ws.readyState !== WebSocket.OPEN) return;
+      if (Date.now() - lastActivityMs > 90_000) {
+        ws.terminate();
+        return;
+      }
+      try {
+        ws.ping();
+      } catch {
+        ws.terminate();
+      }
+    }, 30_000);
+    hubPingTimer.unref?.();
+
+    ws.on("pong", () => {
+      lastActivityMs = Date.now();
+    });
+
     ws.on("message", (raw) => {
+      lastActivityMs = Date.now();
       let msg: SpokeWireMessage;
       try {
         msg = JSON.parse(String(raw)) as SpokeWireMessage;
@@ -710,10 +737,14 @@ export class BridgeDaemon {
     });
 
     const cleanup = () => {
+      if (cleanedUp) return;
+      cleanedUp = true;
+      clearInterval(hubPingTimer);
+      const isCurrentSocket = !spokeHost || this.spokeSockets.get(spokeHost)?.ws === ws;
       if (spokeHost && this.spokeSockets.get(spokeHost)?.ws === ws) {
         this.spokeSockets.delete(spokeHost);
       }
-      if (spokeMachineId) {
+      if (spokeMachineId && isCurrentSocket) {
         this.store.markRemoteNodeOffline(spokeMachineId);
       }
     };
@@ -745,23 +776,56 @@ export class BridgeDaemon {
 
   private connectToHub(attempt = 0): void {
     if (this.stopped || !this.config.hubUrl) return;
+    if (this.spokeReconnectTimer) {
+      clearTimeout(this.spokeReconnectTimer);
+      this.spokeReconnectTimer = undefined;
+    }
+    if (this.spokePingTimer) {
+      clearInterval(this.spokePingTimer);
+      this.spokePingTimer = undefined;
+    }
     const base = this.config.hubUrl.replace(/\/$/, "");
     const wsUrl = base.replace(/^http:/i, "ws:").replace(/^https:/i, "wss:") + "/ws/spoke";
     const headers: Record<string, string> = {};
     if (this.config.authToken) headers["Authorization"] = `Bearer ${this.config.authToken}`;
 
-    const ws = new WebSocket(wsUrl, { headers });
+    const ws = new WebSocket(wsUrl, { headers, handshakeTimeout: 10_000 });
     this.spokeClient = ws;
+    let lastHeardAt = Date.now();
+    let closed = false;
 
     ws.on("open", () => {
+      if (this.spokeClient !== ws) return;
       attempt = 0;
+      lastHeardAt = Date.now();
       this.store.setHubConnected(true);
       const local = this.store.getLocalNodeSnapshot();
       ws.send(JSON.stringify({ type: "hello", machine: local.machine } satisfies SpokeWireMessage));
       ws.send(JSON.stringify({ type: "snapshot", snapshot: local } satisfies SpokeWireMessage));
+
+      // Heartbeat watchdog: detect half-open TCP / zombie sockets after Hub reboots or OS sleep/wake
+      this.spokePingTimer = setInterval(() => {
+        if (this.stopped || this.spokeClient !== ws || ws.readyState !== WebSocket.OPEN) return;
+        if (Date.now() - lastHeardAt > 45_000) {
+          ws.terminate();
+          return;
+        }
+        try {
+          ws.ping();
+          ws.send(JSON.stringify({ type: "ping", at: Date.now() } satisfies SpokeWireMessage));
+        } catch {
+          ws.terminate();
+        }
+      }, 20_000);
+      this.spokePingTimer.unref?.();
+    });
+
+    ws.on("pong", () => {
+      lastHeardAt = Date.now();
     });
 
     ws.on("message", async (raw) => {
+      lastHeardAt = Date.now();
       let msg: HubWireMessage;
       try {
         msg = JSON.parse(String(raw)) as HubWireMessage;
@@ -783,6 +847,13 @@ export class BridgeDaemon {
     });
 
     const scheduleReconnect = () => {
+      if (closed) return;
+      closed = true;
+      if (this.spokeClient !== ws) return;
+      if (this.spokePingTimer) {
+        clearInterval(this.spokePingTimer);
+        this.spokePingTimer = undefined;
+      }
       this.store.setHubConnected(false);
       if (this.stopped) return;
       const delay = Math.min(30_000, 1500 * Math.pow(1.6, Math.min(attempt, 8)));
