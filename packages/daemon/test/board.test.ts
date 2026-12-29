@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 import { DatabaseSync } from "node:sqlite";
-import type { AgentItem, BridgeConfig } from "@tui-bridge/sdk";
+import { parseBoardFilterQuery, type AgentItem, type BridgeConfig } from "@tui-bridge/sdk";
 import {
   BoardEngine,
   BoardProgressMirror,
@@ -21,6 +21,7 @@ import {
   normalizeWorkspaceSlug,
   redactSecrets,
   signStandardWebhook,
+  type XorBoardStreamOptions,
   type XorSqlTransport,
 } from "../src/index.ts";
 
@@ -3493,6 +3494,248 @@ describe("@tui-bridge/daemon Coordination Board", () => {
       } finally {
         clockBoard.stop();
       }
+    } finally {
+      mcp.stop();
+      store.stop();
+    }
+  });
+
+  it("Board Hub v2: wakes immediately via /v1/board/stream, refreshes owners on owners.updated, and falls back on close", async () => {
+    const base = makeInMemoryXorTransport();
+    const streamRef: { opts: XorBoardStreamOptions | null } = { opts: null };
+    let streamClosedCount = 0;
+    let streamOpen = false;
+    let remoteOwners: Record<string, string> = { billing: "devin-billing-gm" };
+
+    const transport: XorSqlTransport = {
+      ...base.transport,
+      async boardReadOp(_project, _db, op) {
+        if (op === "board_owners_list") {
+          return { ok: true, data: { owners: { ...remoteOwners } } };
+        }
+        return { ok: false, code: "unknown_action", error: `Unknown op ${op}` };
+      },
+      async boardOp(_project, _db, op, params) {
+        if (op === "board_owners_set") {
+          const next = params["owners"]
+            ? { ...(params["owners"] as Record<string, string>) }
+            : { ...remoteOwners };
+          if (params["set"] && typeof params["set"] === "object") {
+            for (const [k, v] of Object.entries(params["set"] as Record<string, string>)) {
+              if (v) next[k] = v;
+              else delete next[k];
+            }
+          }
+          if (Array.isArray(params["unset"])) {
+            for (const k of params["unset"] as string[]) delete next[k];
+          }
+          remoteOwners = next;
+          return { ok: true, data: { owners: { ...remoteOwners } } };
+        }
+        return { ok: false, code: "unknown_action", error: `Unknown op ${op}` };
+      },
+      openBoardStream(opts) {
+        streamRef.opts = opts;
+        streamOpen = true;
+        return {
+          close() {
+            streamOpen = false;
+            streamClosedCount += 1;
+          },
+          isOpen() {
+            return streamOpen;
+          },
+        };
+      },
+    };
+
+    const board = new BoardEngine({
+      config: { dbPath: ":memory:", backend: "xor", humanActor: "alice", syncIntervalMs: 60_000 },
+      xorTransport: transport,
+    });
+    await board.start();
+    try {
+      assert.equal(board.getSyncStatus().backendActive, "xor");
+      assert.ok(streamRef.opts, "openBoardStream should be called once XOR backend initializes");
+      assert.deepEqual(board.getOwners(), { billing: "devin-billing-gm" });
+
+      // Simulate stream hello -> xorStreamConnected flips true
+      streamRef.opts.onHello?.({ cursor: 0, project: "board", database: "default" });
+      assert.equal(board.getSyncStatus().xorStreamConnected, true);
+      assert.equal(board.getSnapshot().xorStreamConnected, true);
+
+      // Insert a remote thread + message + event directly into XOR remote DB (simulating another cloud agent)
+      const now = Date.now();
+      base.remoteDb
+        .prepare(
+          `INSERT INTO board_threads (id, channel, title, kind, status, author, assignee, claimed_by, lease_until_ms, priority, labels_json, depends_on_json, external_ref, result_summary, created_at, updated_at)
+           VALUES ('thr_remote_ws_1', 'tasks', 'Remote stream task', 'task', 'ready', 'cloud-agent', 'devin-billing-gm', '', NULL, 20, '{"product":"billing"}', '[]', '', '', ?, ?)`,
+        )
+        .run(now, now);
+      base.remoteDb
+        .prepare(
+          `INSERT INTO board_messages (id, thread_id, author, body, data_json, no_sync, created_at)
+           VALUES ('msg_remote_ws_0001', 'thr_remote_ws_1', 'cloud-agent', 'Created over XOR', '{}', 0, ?)`,
+        )
+        .run(now);
+      const evInfo = base.remoteDb
+        .prepare(
+          `INSERT INTO board_events (type, channel, thread_id, message_id, actor, payload_json, created_at)
+           VALUES ('task.created', 'tasks', 'thr_remote_ws_1', 'msg_remote_ws_0001', 'cloud-agent', '{}', ?)`,
+        )
+        .run(now);
+      const remoteCursor = Number(evInfo.lastInsertRowid);
+
+      // Emit stream event -> triggers coalesced pull without waiting for HTTP poll timer
+      streamRef.opts.onEvent?.({
+        cursor: remoteCursor,
+        event_type: "task.created",
+        channel: "tasks",
+        thread_id: "thr_remote_ws_1",
+        message_id: "msg_remote_ws_0001",
+        actor: "cloud-agent",
+        created_at: now,
+      });
+
+      // Wait briefly for 80ms debounce + async pull
+      for (let i = 0; i < 20; i++) {
+        if (board.getThread("thr_remote_ws_1")) break;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      const pulled = board.getThread("thr_remote_ws_1");
+      assert.ok(pulled, "Thread should be pulled immediately after stream event");
+      assert.equal(pulled.thread.product, "billing");
+
+      // Emit owners.updated -> refreshes Owner Map from XOR
+      remoteOwners = { billing: "devin-billing-gm", web: "t3-web-app" };
+      streamRef.opts.onEvent?.({
+        cursor: remoteCursor + 1,
+        event_type: "owners.updated",
+        channel: "general",
+        actor: "alice",
+      });
+      for (let i = 0; i < 20; i++) {
+        if (board.getOwners()["web"] === "t3-web-app") break;
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      assert.deepEqual(board.getOwners(), { billing: "devin-billing-gm", web: "t3-web-app" });
+
+      // Simulate stream disconnect -> xorStreamConnected drops to false cleanly
+      streamRef.opts.onClose?.({ code: 1006, reason: "network drop" });
+      assert.equal(board.getSyncStatus().xorStreamConnected, false);
+
+      // Verify clean stop() tears down stream without errors
+      assert.equal(streamClosedCount, 0);
+    } finally {
+      board.stop();
+      base.remoteDb.close();
+    }
+  });
+
+  it("Board Hub v2: supports first-class product field, Owner Map auto-routing, query parser, and MCP tools", async () => {
+    const parsed = parseBoardFilterQuery("product:billing|payments #tasks status:ready invoice");
+    assert.equal(parsed.channel, "tasks");
+    assert.equal(parsed.status, "ready");
+    assert.equal(parsed.labels?.["product"], "billing|payments");
+    assert.equal(parsed.q, "invoice");
+
+    const cfg: BridgeConfig = {
+      machineName: "hub-box",
+      role: "hub",
+      port: 0,
+      bindHost: "127.0.0.1",
+      socketPath: "/tmp/tui-bridge-test-product-owners.sock",
+      hubUrl: "",
+      authToken: "",
+      mcp: { enabled: true, allowActions: ["*"] },
+      plugins: { disabled: [], userDirs: [], config: {} },
+      ui: { tabs: [], placement: {}, themes: {} },
+      board: {
+        enabled: true,
+        backend: "sqlite",
+        dbPath: ":memory:",
+        xorProject: "board",
+        xorDb: "default",
+        syncIntervalMs: 60_000,
+        defaultLeaseSec: 900,
+        humanActor: "alice",
+      },
+    };
+    const store = new BridgeStore(cfg, []);
+    await store.start();
+    const mcp = new BridgeMcpServer(store);
+    try {
+      // Read-only MCP caller cannot mutate owners
+      const denied = await mcp.callTool("board_owners_set", { set: { billing: "devin-billing" } }, { readOnlyOnly: true });
+      assert.equal(denied.ok, false);
+
+      // Set Owner Map via MCP
+      const setRes = await mcp.callTool("board_owners_set", {
+        set: { billing: "devin-billing", search: "codex-search" },
+        actor: "alice",
+      });
+      assert.equal(setRes.ok, true);
+      assert.deepEqual((setRes.data as { owners: Record<string, string> }).owners, {
+        billing: "devin-billing",
+        search: "codex-search",
+      });
+
+      const listRes = await mcp.callTool("board_owners_list", {});
+      assert.equal(listRes.ok, true);
+      assert.deepEqual((listRes.data as { owners: Record<string, string> }).owners, {
+        billing: "devin-billing",
+        search: "codex-search",
+      });
+
+      // Posting an unassigned task with product auto-routes to Owner Map owner
+      const tBilling = store.board!.createThread({
+        channel: "tasks",
+        title: "Fix invoice tax rounding",
+        kind: "task",
+        author: "alice",
+        product: "billing",
+      });
+      assert.equal(tBilling.thread.product, "billing");
+      assert.equal(tBilling.thread.labels["product"], "billing");
+      assert.equal(tBilling.thread.assignee, "devin-billing");
+
+      // Posting an unassigned task with an unmapped product stays unassigned & claimable by product filter
+      const tDocs = store.board!.createThread({
+        channel: "tasks",
+        title: "Update API quickstart",
+        kind: "task",
+        author: "alice",
+        product: "docs",
+      });
+      assert.equal(tDocs.thread.product, "docs");
+      assert.equal(tDocs.thread.assignee, "");
+
+      // Filter searchThreads by product & products
+      const byBilling = store.board!.searchThreads({ product: "billing" });
+      assert.equal(byBilling.total, 1);
+      assert.equal(byBilling.threads[0]!.id, tBilling.thread.id);
+
+      const byMulti = store.board!.searchThreads({ products: ["billing", "docs"] });
+      assert.equal(byMulti.total, 2);
+
+      // Filter getInbox by product
+      const inboxDocs = store.board!.getInbox({ actor: "worker-docs", product: "docs" });
+      assert.equal(inboxDocs.counts.ready, 1);
+      assert.equal(inboxDocs.ready[0]!.product, "docs");
+      assert.equal(inboxDocs.ready[0]!.id, tDocs.thread.id);
+
+      // Claim by product filter
+      const claimRes = store.board!.claimTask({ actor: "worker-docs", product: "docs" });
+      assert.equal(claimRes.ok, true);
+      assert.equal(claimRes.thread?.id, tDocs.thread.id);
+      assert.equal(claimRes.thread?.product, "docs");
+
+      // Unset owner via MCP
+      const unsetRes = await mcp.callTool("board_owners_set", { unset: ["search"], actor: "alice" });
+      assert.equal(unsetRes.ok, true);
+      assert.deepEqual((unsetRes.data as { owners: Record<string, string> }).owners, {
+        billing: "devin-billing",
+      });
     } finally {
       mcp.stop();
       store.stop();

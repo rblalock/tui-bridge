@@ -540,6 +540,13 @@ export class BridgeDaemon {
       const sp = url.searchParams;
       const limit = Math.max(1, Math.min(200, Number(sp.get("limit") ?? "60") || 60));
       const offset = Math.max(0, Number(sp.get("offset") ?? "0") || 0);
+      const rawProducts = sp.get("products");
+      const products = rawProducts
+        ? rawProducts
+            .split(",")
+            .map((s) => s.trim())
+            .filter(Boolean)
+        : undefined;
       const resSearch = this.store.board.searchThreads({
         channel: sp.get("channel") || undefined,
         kind: (sp.get("kind") as "task" | "proposal" | "discussion" | null) || undefined,
@@ -547,6 +554,8 @@ export class BridgeDaemon {
         assignee: sp.get("assignee") || undefined,
         author: sp.get("author") || undefined,
         participant: sp.get("participant") || undefined,
+        product: sp.get("product") || undefined,
+        products,
         q: sp.get("q") || undefined,
         limit,
         offset,

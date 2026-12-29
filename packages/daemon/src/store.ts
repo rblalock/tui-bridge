@@ -837,8 +837,31 @@ export class BridgeStore {
           const sync = this.board.getSyncStatus();
           return {
             ok: true,
-            message: `Board ${sync.backendActive} · xor_cursor=${sync.xorLastCursor} · outbox=${sync.outboxPending} · diff=${sync.reconcileDiffCount ?? "pending"}`,
+            message: `Board ${sync.backendActive} · stream=${sync.xorStreamConnected ? "ws" : "poll"} · xor_cursor=${sync.xorLastCursor} · outbox=${sync.outboxPending} · diff=${sync.reconcileDiffCount ?? "pending"}`,
             data: sync,
+          };
+        }
+        case "owners_list": {
+          const owners = args["refresh"] ? await this.board.refreshOwnersFromXor() : this.board.getOwners();
+          return {
+            ok: true,
+            message: `Board owners (${Object.keys(owners).length})`,
+            data: { owners },
+          };
+        }
+        case "owners_set": {
+          const res = await this.board.setOwners({
+            owners: rec("owners"),
+            set: rec("set"),
+            unset: Array.isArray(args["unset"]) ? args["unset"].map(String).filter(Boolean) : undefined,
+            actor,
+          });
+          return {
+            ok: res.ok,
+            message: res.ok
+              ? `Updated Board owners (${Object.keys(res.owners).length})`
+              : res.error || "Failed to update Board owners",
+            data: { owners: res.owners, ...(res.error ? { error: res.error } : {}) },
           };
         }
         case "reconcile": {
@@ -857,9 +880,12 @@ export class BridgeStore {
             : typeof args["channel"] === "string" && args["channel"].trim()
               ? [args["channel"].trim()]
               : undefined;
+          const products = Array.isArray(args["products"]) ? args["products"].map(String).filter(Boolean) : undefined;
           const inbox = this.board.getInbox({
             actor,
             channels,
+            product: str("product") || undefined,
+            products,
             labels: rec("labels"),
             sinceCursor: typeof args["sinceCursor"] === "number" ? args["sinceCursor"] : undefined,
             limit: typeof args["limit"] === "number" ? args["limit"] : undefined,
@@ -886,6 +912,7 @@ export class BridgeStore {
         }
         case "list_threads":
         case "search": {
+          const products = Array.isArray(args["products"]) ? args["products"].map(String).filter(Boolean) : undefined;
           const result = this.board.searchThreads({
             q: str("q") || str("query") || undefined,
             channel: str("channel") || undefined,
@@ -898,6 +925,8 @@ export class BridgeStore {
             assignee: str("assignee") || undefined,
             claimedBy: str("claimedBy") || str("claimed_by") || undefined,
             participant: str("participant") || undefined,
+            product: str("product") || undefined,
+            products,
             label: rec("labels"),
             limit: typeof args["limit"] === "number" ? args["limit"] : 50,
             offset: typeof args["offset"] === "number" ? args["offset"] : 0,
@@ -974,6 +1003,7 @@ export class BridgeStore {
             author: actor,
             assignee: str("assignee"),
             priority: typeof args["priority"] === "number" ? args["priority"] : 50,
+            product: str("product") || undefined,
             labels,
             dependsOn: Array.isArray(args["dependsOn"]) ? args["dependsOn"].map(String) : undefined,
             externalRef,
@@ -1038,9 +1068,12 @@ export class BridgeStore {
           };
         }
         case "claim": {
+          const products = Array.isArray(args["products"]) ? args["products"].map(String).filter(Boolean) : undefined;
           const res = this.board.claimTask({
             threadId: str("threadId") || undefined,
             channel: str("channel") || undefined,
+            product: str("product") || undefined,
+            products,
             labels: rec("labels"),
             actor,
             leaseSec: typeof args["leaseSec"] === "number" ? args["leaseSec"] : undefined,

@@ -156,6 +156,7 @@ export function searchBoardThreads(params: {
   assignee?: string;
   author?: string;
   participant?: string;
+  product?: string;
   limit?: number;
   offset?: number;
 }): Promise<ThreadSearchResponse> {

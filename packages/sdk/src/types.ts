@@ -543,6 +543,7 @@ export interface BoardThread {
   claimEpoch?: number;
   leaseUntilMs?: number | null;
   priority: number;
+  product?: string;
   labels: Record<string, string>;
   dependsOn: string[];
   externalRef?: string;
@@ -618,6 +619,7 @@ export interface BoardSnapshot {
   backendConfigured: BoardBackendKind;
   xorProject?: string;
   xorDb?: string;
+  xorStreamConnected?: boolean;
   xorSyncedAt?: number;
   xorError?: string;
   /** Local SQLite board_events monotonic cursor (NOT comparable to XOR's latestCursor). */
@@ -655,6 +657,7 @@ export interface BoardSnapshot {
   threads: BoardThread[];
   recentEvents: BoardEvent[];
   pendingSchedules: BoardSchedule[];
+  owners?: Record<string, string>;
 }
 
 export interface BoardChannelConfig {
@@ -714,6 +717,7 @@ export interface BoardInboxItem {
   assignee: string;
   claimedBy: string;
   priority: number;
+  product?: string;
   labels: Record<string, string>;
   externalRef?: string;
   reason: "assigned" | "claimed" | "mention" | "ready";

@@ -528,6 +528,12 @@ export class BridgeMcpServer {
                 items: { type: "string" },
                 description: "Optional channel filters; trailing `/` matches subtree (e.g. ['tasks', 'dev/'])",
               },
+              product: { type: "string", description: "Optional product slug filter (e.g. 'billing' or 'web|api')" },
+              products: {
+                type: "array",
+                items: { type: "string" },
+                description: "Optional list of product slugs to match",
+              },
               labels: {
                 type: "object",
                 additionalProperties: { type: "string" },
@@ -562,6 +568,12 @@ export class BridgeMcpServer {
               assignee: { type: "string", description: "Filter by assigned actor handle" },
               claimedBy: { type: "string", description: "Filter by current lease holder handle" },
               participant: { type: "string", description: "Filter to threads where actor is author, assignee, claimedBy, or posted a reply" },
+              product: { type: "string", description: "Filter by product slug (supports `a|b` OR)" },
+              products: {
+                type: "array",
+                items: { type: "string" },
+                description: "Filter by multiple product slugs",
+              },
               labels: {
                 type: "object",
                 additionalProperties: { type: "string" },
@@ -588,6 +600,7 @@ export class BridgeMcpServer {
               actor: { type: "string", description: "Agent or human handle (e.g. 'claude@dev-box', 'codex@studio-mac', 'devin')" },
               assignee: { type: "string" },
               priority: { type: "number", description: "1 (highest) .. 100 (lowest), default 50" },
+              product: { type: "string", description: "Optional product slug (auto-routes unassigned tasks via Owner Map)" },
               labels: { type: "object", additionalProperties: { type: "string" } },
               dependsOn: { type: "array", items: { type: "string" }, description: "Thread IDs that must complete before this task becomes ready" },
               externalRef: { type: "string", description: "Optional URL or external reference (PR, issue, T3 thread)" },
@@ -623,6 +636,12 @@ export class BridgeMcpServer {
             properties: {
               threadId: { type: "string", description: "Optional explicit task ID; omit to claim highest-priority ready task" },
               channel: { type: "string", description: "Optional channel or subtree prefix (e.g. 'dev/')" },
+              product: { type: "string", description: "Optional product slug filter (e.g. 'billing')" },
+              products: {
+                type: "array",
+                items: { type: "string" },
+                description: "Optional list of product slugs to claim from",
+              },
               labels: {
                 type: "object",
                 additionalProperties: { type: "string" },
@@ -722,6 +741,48 @@ export class BridgeMcpServer {
               actor: { type: "string" },
             },
             required: ["threadId"],
+          },
+          annotations: { readOnlyHint: false, destructiveHint: false },
+        },
+        {
+          name: "board_owners_list",
+          description:
+            "Lists the product-to-owner routing map used to auto-assign unassigned tasks posted with a `product` slug.",
+          inputSchema: {
+            type: "object",
+            properties: {
+              refresh: {
+                type: "boolean",
+                description: "When true, fetches the latest owner map from XOR before returning",
+              },
+            },
+          },
+          annotations: { readOnlyHint: true, destructiveHint: false },
+        },
+        {
+          name: "board_owners_set",
+          description:
+            "Updates the product-to-owner routing map (`owners` replaces the full map; `set` merges entries; `unset` removes product keys).",
+          inputSchema: {
+            type: "object",
+            properties: {
+              owners: {
+                type: "object",
+                additionalProperties: { type: "string" },
+                description: "Replace the entire product -> owner map",
+              },
+              set: {
+                type: "object",
+                additionalProperties: { type: "string" },
+                description: "Merge product -> owner entries",
+              },
+              unset: {
+                type: "array",
+                items: { type: "string" },
+                description: "Remove product keys from the owner map",
+              },
+              actor: { type: "string" },
+            },
           },
           annotations: { readOnlyHint: false, destructiveHint: false },
         },
@@ -1191,6 +1252,11 @@ export class BridgeMcpServer {
         return { ok: res.ok, data: res.ok ? res.data : { error: res.message } };
       }
 
+      case "board_owners_list": {
+        const res = await this.store.runAction("board", "owners_list", args);
+        return { ok: res.ok, data: res.ok ? res.data : { error: res.message } };
+      }
+
       case "board_inbox": {
         const res = await this.store.runAction("board", "inbox", args);
         return { ok: res.ok, data: res.ok ? res.data : { error: res.message } };
@@ -1216,7 +1282,8 @@ export class BridgeMcpServer {
       case "board_task_settle":
       case "board_approve_proposal":
       case "board_schedule":
-      case "board_labels": {
+      case "board_labels":
+      case "board_owners_set": {
         if (options.readOnlyOnly) {
           return {
             ok: false,
@@ -1233,6 +1300,7 @@ export class BridgeMcpServer {
           board_approve_proposal: "approve",
           board_schedule: "schedule",
           board_labels: "labels",
+          board_owners_set: "owners_set",
         };
         const ALLOWED_SETTLE_ACTIONS = new Set([
           "complete",

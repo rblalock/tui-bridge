@@ -35,6 +35,7 @@ const VALID_STATUSES = new Set<string>([
  *   - `by:<actor>` / `with:<actor>` / `participant:<actor>`
  *   - `status:<status>` / `is:<status|kind>`
  *   - `kind:<task|proposal|discussion>`
+ *   - `product:<slug>` (supports `a|b` OR)
  *   - `label:key=val` or `key=val` (supports `a|b` OR and `*` exists)
  * Everything else becomes the free-text full-text search `q`.
  */
@@ -102,6 +103,10 @@ export function parseBoardFilterQuery(raw: string): ParsedBoardFilterQuery {
             out.kind = lower as BoardThreadKind;
             continue;
           }
+        }
+        if (prefix === "product" || prefix === "products") {
+          labels["product"] = val;
+          continue;
         }
         if (prefix === "label" || prefix === "tag") {
           const eq = val.indexOf("=");

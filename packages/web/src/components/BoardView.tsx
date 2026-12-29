@@ -269,6 +269,7 @@ export function BoardView({
         assignee: parsed.assignee,
         author: parsed.author,
         participant: parsed.participant,
+        product: parsed.labels?.["product"],
         limit: 80,
       })
         .then((res) => {
@@ -1246,7 +1247,7 @@ export function BoardView({
                       type="search"
                       value={filterText}
                       onChange={(e) => setFilterText(e.target.value)}
-                      placeholder="#chan, by:actor, or text…"
+                      placeholder="#chan, product:slug, by:actor, or text…"
                       className="tb-input h-8 pl-8 text-[12.5px]"
                     />
                   </div>
@@ -1564,7 +1565,7 @@ export function BoardView({
                       <span className="tb-badge capitalize">{detailThread.status}</span>
                     )}
                     <span className="tb-badge tb-badge-accent">
-                      {detailThread.labels["project"] || `#${detailThread.channel}`}
+                      {detailThread.product || detailThread.labels["project"] || `#${detailThread.channel}`}
                     </span>
                     {detailThread.status === "verifying" && (
                       <span className="tb-badge tb-badge-warn">Verifying proof</span>

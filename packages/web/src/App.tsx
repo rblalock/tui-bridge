@@ -502,6 +502,9 @@ export function App() {
             <div className="mono mt-2 flex flex-col gap-1 text-[11.5px] text-[var(--fg-muted)]">
               <div>Socket: {wsConnected ? "connected" : "reconnecting"}</div>
               <div>Backend: {snapshot?.board?.backendActive ?? "—"}</div>
+              {snapshot?.board?.backendActive === "xor" && (
+                <div>XOR stream: {snapshot.board.xorStreamConnected ? "live" : "polling"}</div>
+              )}
               <div>Outbox: {snapshot?.board?.outboxPending ?? 0}</div>
               <div>Reconcile diff: {snapshot?.board?.reconcileDiffCount ?? 0}</div>
               <div>Last sync: {formatRelativeAge(snapshot?.board?.xorSyncedAt) || "—"}</div>

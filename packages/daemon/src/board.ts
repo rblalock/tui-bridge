@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, unlinkSync, writeSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { WebSocket } from "ws";
 import {
   parseBoardBlocks,
   stateDir,
@@ -36,6 +37,34 @@ export interface XorBoardOpResult {
   fields?: Record<string, unknown>;
 }
 
+export interface XorBoardStreamEvent {
+  cursor: number;
+  event_type: string;
+  channel?: string;
+  thread_id?: string;
+  message_id?: string;
+  actor?: string;
+  payload?: Record<string, unknown>;
+  created_at?: number;
+}
+
+export interface XorBoardStreamOptions {
+  project: string;
+  db: string;
+  since: number;
+  channels?: string[];
+  products?: string[];
+  onHello?: (msg: { cursor: number; project?: string; database?: string; bound_actor?: string }) => void;
+  onEvent?: (ev: XorBoardStreamEvent) => void;
+  onResync?: (msg: { cursor: number }) => void;
+  onClose?: (info: { code?: number; reason?: string; error?: string }) => void;
+}
+
+export interface XorBoardStreamHandle {
+  close(): void;
+  isOpen(): boolean;
+}
+
 export interface XorSqlTransport {
   ensureDatabase(project: string, db: string, purpose: string): Promise<{ ok: boolean; error?: string }>;
   sqlRead(
@@ -50,7 +79,7 @@ export interface XorSqlTransport {
     statements: Array<{ sql: string; params?: unknown[] }>,
   ): Promise<{ ok: boolean; error?: string }>;
   /**
-   * Optional blessed Board op (`POST /v1/sql_write` with `op: "board_post"`, `"board_reply"`, etc.)
+   * Optional blessed Board write op (`POST /v1/sql_write` with `op: "board_post"`, `"board_reply"`, etc.)
    * so XOR's cloud wake/webhook rules evaluate on writes mirrored from TUI/CLI/Herdr/Hub MCP.
    */
   boardOp?(
@@ -59,6 +88,19 @@ export interface XorSqlTransport {
     op: string,
     params: Record<string, unknown>,
   ): Promise<XorBoardOpResult>;
+  /**
+   * Optional blessed Board read op (`POST /v1/sql_read` with `op: "board_owners_list"`, etc.).
+   */
+  boardReadOp?(
+    project: string,
+    db: string,
+    op: string,
+    params?: Record<string, unknown>,
+  ): Promise<XorBoardOpResult>;
+  /**
+   * Optional hibernating Board WebSocket event stream (`GET /v1/board/stream`).
+   */
+  openBoardStream?(opts: XorBoardStreamOptions): XorBoardStreamHandle;
 }
 
 function unwrapXorData(payload: Record<string, unknown>): unknown {
@@ -206,6 +248,157 @@ export function createHttpXorSqlTransport(baseUrl: string, apiKey: string): XorS
           ? (rawFields as Record<string, unknown>)
           : undefined;
       return { ok: true, data, fields };
+    },
+    async boardReadOp(project, db, op, params = {}) {
+      const res = await call("sql_read", {
+        project,
+        database: db,
+        op,
+        ...params,
+      });
+      if (!res.ok) {
+        const err = res.json["error"] as { code?: string; message?: string } | undefined;
+        return { ok: false, code: err?.code, error: res.error };
+      }
+      const rawData = unwrapXorData(res.json);
+      const data =
+        rawData && typeof rawData === "object" && !Array.isArray(rawData)
+          ? (rawData as Record<string, unknown>)
+          : undefined;
+      const rawFields = res.json["fields"];
+      const fields =
+        rawFields && typeof rawFields === "object" && !Array.isArray(rawFields)
+          ? (rawFields as Record<string, unknown>)
+          : undefined;
+      return { ok: true, data, fields };
+    },
+    openBoardStream(opts) {
+      const wsBase = cleanBase.replace(/^https:\/\//i, "wss://").replace(/^http:\/\//i, "ws://");
+      const sp = new URLSearchParams();
+      sp.set("project", opts.project);
+      sp.set("database", opts.db);
+      if (opts.since > 0) sp.set("since", String(Math.floor(opts.since)));
+      if (opts.channels && opts.channels.length > 0) sp.set("channel", opts.channels.join(","));
+      if (opts.products && opts.products.length > 0) sp.set("product", opts.products.join(","));
+      const url = `${wsBase}/v1/board/stream?${sp.toString()}`;
+
+      // Deliberately omit any Origin header (server-to-server Bearer WebSocket auth)
+      const ws = new WebSocket(url, {
+        headers: { Authorization: `Bearer ${apiKey}` },
+        handshakeTimeout: 10_000,
+      });
+
+      let closedManually = false;
+      let closedNotified = false;
+      let lastError: string | undefined;
+      let lastPongAt = Date.now();
+      let pingTimer: NodeJS.Timeout | undefined;
+
+      const clearPing = () => {
+        if (pingTimer) {
+          clearInterval(pingTimer);
+          pingTimer = undefined;
+        }
+      };
+
+      ws.on("open", () => {
+        lastPongAt = Date.now();
+        // Plain-text "ping" -> "pong" handled at Cloudflare edge without waking the Durable Object
+        pingTimer = setInterval(() => {
+          if (closedManually || ws.readyState !== WebSocket.OPEN) return;
+          if (Date.now() - lastPongAt > 75_000) {
+            try {
+              ws.terminate();
+            } catch {
+              // ignore terminate errors
+            }
+            return;
+          }
+          try {
+            ws.send("ping");
+          } catch {
+            // close event will handle reconnect
+          }
+        }, 30_000);
+        pingTimer.unref?.();
+      });
+
+      ws.on("message", (raw) => {
+        lastPongAt = Date.now();
+        if (closedManually) return;
+        const text = typeof raw === "string" ? raw : Buffer.isBuffer(raw) ? raw.toString("utf8") : String(raw);
+        if (text === "pong") return;
+        let msg: Record<string, unknown>;
+        try {
+          msg = JSON.parse(text) as Record<string, unknown>;
+        } catch {
+          return;
+        }
+        const type = String(msg["type"] ?? "");
+        if (type === "pong") return;
+        if (type === "hello") {
+          opts.onHello?.({
+            cursor: Number(msg["cursor"] ?? 0),
+            project: typeof msg["project"] === "string" ? msg["project"] : undefined,
+            database: typeof msg["database"] === "string" ? msg["database"] : undefined,
+            bound_actor: typeof msg["bound_actor"] === "string" ? msg["bound_actor"] : undefined,
+          });
+          return;
+        }
+        if (type === "event") {
+          const payload =
+            msg["payload"] && typeof msg["payload"] === "object" && !Array.isArray(msg["payload"])
+              ? (msg["payload"] as Record<string, unknown>)
+              : undefined;
+          opts.onEvent?.({
+            cursor: Number(msg["cursor"] ?? 0),
+            event_type: String(msg["event_type"] ?? msg["type"] ?? ""),
+            channel: typeof msg["channel"] === "string" ? msg["channel"] : undefined,
+            thread_id: typeof msg["thread_id"] === "string" ? msg["thread_id"] : undefined,
+            message_id: typeof msg["message_id"] === "string" ? msg["message_id"] : undefined,
+            actor: typeof msg["actor"] === "string" ? msg["actor"] : undefined,
+            payload,
+            created_at: typeof msg["created_at"] === "number" ? msg["created_at"] : undefined,
+          });
+          return;
+        }
+        if (type === "resync") {
+          opts.onResync?.({ cursor: Number(msg["cursor"] ?? 0) });
+        }
+      });
+
+      ws.on("error", (err) => {
+        lastError = err instanceof Error ? err.message : String(err);
+      });
+
+      ws.on("close", (code, reasonBuf) => {
+        clearPing();
+        if (closedManually || closedNotified) return;
+        closedNotified = true;
+        const reason = reasonBuf ? reasonBuf.toString("utf8") : undefined;
+        opts.onClose?.({ code, reason: reason || undefined, error: lastError });
+      });
+
+      return {
+        close() {
+          closedManually = true;
+          clearPing();
+          try {
+            if (ws.readyState === WebSocket.CONNECTING || ws.readyState === WebSocket.OPEN) {
+              ws.close(1000, "client shutdown");
+            }
+          } catch {
+            try {
+              ws.terminate();
+            } catch {
+              // ignore
+            }
+          }
+        },
+        isOpen() {
+          return !closedManually && ws.readyState === WebSocket.OPEN;
+        },
+      };
     },
   };
 }
@@ -410,6 +603,40 @@ export function matchesLabelFilter(
   return true;
 }
 
+function normalizeOwnerMap(raw: unknown): Record<string, string> {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    const key = k.trim();
+    const val = typeof v === "string" ? v.trim().replace(/^@+/, "") : "";
+    if (key && val) out[key] = val;
+  }
+  return out;
+}
+
+function mergeProductIntoLabelFilter(
+  label?: Record<string, string>,
+  product?: string,
+  products?: string[],
+): Record<string, string> | undefined {
+  const vals: string[] = [];
+  if (product?.trim()) {
+    for (const part of product.split(",")) {
+      const clean = part.trim();
+      if (clean) vals.push(clean);
+    }
+  }
+  if (products && products.length > 0) {
+    for (const p of products) {
+      const clean = p.trim();
+      if (clean) vals.push(clean);
+    }
+  }
+  if (vals.length === 0) return label;
+  const deduped = [...new Set(vals)];
+  return { ...(label ?? {}), product: deduped.join("|") };
+}
+
 /** Matches a channel against a list of exact names or trailing-slash subtree prefixes (e.g. `"dev/"`). */
 export function matchesChannelPatterns(channel: string, patterns?: readonly string[]): boolean {
   if (!patterns || patterns.length === 0) return true;
@@ -459,6 +686,7 @@ export interface BoardSyncStatus {
   backendConfigured: BoardBackendKind;
   xorProject?: string;
   xorDb?: string;
+  xorStreamConnected: boolean;
   /** Local SQLite board_events AUTOINCREMENT cursor (independent from XOR's cursor; never compare directly). */
   localCursor: number;
   /** Persisted XOR board_events watermark (`xor_last_cursor`); directly comparable to XOR `latestCursor`. */
@@ -485,6 +713,7 @@ export interface CreateThreadInput {
   author: string;
   assignee?: string;
   priority?: number;
+  product?: string;
   labels?: Record<string, string>;
   dependsOn?: string[];
   externalRef?: string;
@@ -494,6 +723,8 @@ export interface CreateThreadInput {
 export interface ClaimTaskInput {
   threadId?: string;
   channel?: string;
+  product?: string;
+  products?: string[];
   labels?: Record<string, string>;
   actor: string;
   leaseSec?: number;
@@ -572,6 +803,8 @@ export interface BoardSearchOptions {
   assignee?: string;
   claimedBy?: string;
   participant?: string;
+  product?: string;
+  products?: string[];
   label?: Record<string, string>;
   limit?: number;
   offset?: number;
@@ -618,6 +851,15 @@ export class BoardEngine {
   private xorError?: string;
   private xorLastCursor = 0;
   private xorLastActivityMs = Date.now();
+  private xorStream: XorBoardStreamHandle | null = null;
+  private xorStreamConnected = false;
+  private xorStreamReconnectTimer?: NodeJS.Timeout;
+  private xorStreamPullTimer?: NodeJS.Timeout;
+  private xorStreamReconnectAttempts = 0;
+  private xorPullInFlight: Promise<{ merged: number; error?: string }> | null = null;
+  private xorPullQueued = false;
+  private xorPullReconcileQueued = false;
+  private boardOwners: Record<string, string> = {};
   private reconcileAt?: number;
   private reconcileDiffCount?: number;
   private reconcileRepaired = 0;
@@ -685,6 +927,7 @@ export class BoardEngine {
       this.db.exec(stmt);
     }
     this.initLocalSyncTables();
+    this.boardOwners = normalizeOwnerMap(safeJsonParse<Record<string, unknown>>(this.getSyncMeta("board_owners"), {}));
     this.initFtsIndex();
     this.seedDefaultChannels();
 
@@ -1281,22 +1524,243 @@ export class BoardEngine {
       // Fast capped exponential backoff while reconnecting after boot/network outage: 5s -> 10s -> 20s -> 30s
       delayMs = Math.min(30_000, 5_000 * Math.pow(2, Math.min(this.xorReconnectAttempts, 3)));
     } else {
-      // Adaptive backoff: 4s when recently active or outbox has pending retries, smoothly backing off when idle
+      // When the hibernating /v1/board/stream WebSocket is connected and no outbox writes are pending,
+      // drop HTTP polling to a 5-minute safety net; otherwise use fast adaptive polling.
       const hasPending = this.getPendingOutboxCount() > 0;
       const idleMs = Date.now() - this.xorLastActivityMs;
       delayMs = hasPending
         ? Math.min(3_000, this.config.syncIntervalMs)
-        : idleMs < 60_000
-          ? Math.min(4_000, this.config.syncIntervalMs)
-          : idleMs < 300_000
-            ? this.config.syncIntervalMs
-            : Math.max(this.config.syncIntervalMs, 30_000);
+        : this.xorStreamConnected
+          ? Math.max(this.config.syncIntervalMs, 300_000)
+          : idleMs < 60_000
+            ? Math.min(4_000, this.config.syncIntervalMs)
+            : idleMs < 300_000
+              ? this.config.syncIntervalMs
+              : Math.max(this.config.syncIntervalMs, 30_000);
     }
     this.xorSyncTimer = setTimeout(() => {
       if (this.stopped) return;
       void this.syncFromXor().finally(() => this.scheduleNextXorSync());
     }, delayMs);
     this.xorSyncTimer.unref?.();
+  }
+
+  private disconnectXorStream(): void {
+    if (this.xorStreamReconnectTimer) {
+      clearTimeout(this.xorStreamReconnectTimer);
+      this.xorStreamReconnectTimer = undefined;
+    }
+    if (this.xorStreamPullTimer) {
+      clearTimeout(this.xorStreamPullTimer);
+      this.xorStreamPullTimer = undefined;
+    }
+    this.xorStreamConnected = false;
+    if (this.xorStream) {
+      try {
+        this.xorStream.close();
+      } catch {
+        // ignore close errors
+      }
+      this.xorStream = null;
+    }
+  }
+
+  private scheduleXorStreamReconnect(): void {
+    if (this.stopped || this.backendActive !== "xor" || !this.xorTransport?.openBoardStream) return;
+    if (this.xorStreamReconnectTimer) clearTimeout(this.xorStreamReconnectTimer);
+    const delayMs = Math.min(30_000, 2_000 * Math.pow(2, Math.min(this.xorStreamReconnectAttempts, 4)));
+    this.xorStreamReconnectAttempts += 1;
+    this.xorStreamReconnectTimer = setTimeout(() => {
+      this.xorStreamReconnectTimer = undefined;
+      if (this.stopped || this.backendActive !== "xor") return;
+      this.connectXorStream();
+    }, delayMs);
+    this.xorStreamReconnectTimer.unref?.();
+  }
+
+  private triggerStreamPull(delayMs = 80, runReconcile = false): void {
+    if (this.stopped || this.backendActive !== "xor") return;
+    if (runReconcile) this.xorPullReconcileQueued = true;
+    const kick = () => {
+      if (this.stopped || this.backendActive !== "xor") return;
+      if (this.xorPullInFlight) {
+        this.xorPullQueued = true;
+        return;
+      }
+      const shouldReconcile = this.xorPullReconcileQueued;
+      this.xorPullReconcileQueued = false;
+      this.xorPullInFlight = this.pullRemoteXorEvents()
+        .then(async (res) => {
+          if (shouldReconcile && !this.stopped) {
+            await this.reconcileWithXor();
+          }
+          return res;
+        })
+        .finally(() => {
+          this.xorPullInFlight = null;
+          if ((this.xorPullQueued || this.xorPullReconcileQueued) && !this.stopped && this.backendActive === "xor") {
+            const nextReconcile = this.xorPullReconcileQueued;
+            this.xorPullQueued = false;
+            this.xorPullReconcileQueued = false;
+            this.triggerStreamPull(0, nextReconcile);
+          }
+        });
+    };
+
+    if (delayMs <= 0) {
+      if (this.xorStreamPullTimer) {
+        clearTimeout(this.xorStreamPullTimer);
+        this.xorStreamPullTimer = undefined;
+      }
+      kick();
+      return;
+    }
+    if (this.xorStreamPullTimer) return;
+    this.xorStreamPullTimer = setTimeout(() => {
+      this.xorStreamPullTimer = undefined;
+      kick();
+    }, delayMs);
+    this.xorStreamPullTimer.unref?.();
+  }
+
+  private connectXorStream(): void {
+    if (this.stopped || this.backendActive !== "xor" || !this.xorTransport?.openBoardStream) return;
+    if (this.xorStream) {
+      try {
+        this.xorStream.close();
+      } catch {
+        // ignore
+      }
+      this.xorStream = null;
+    }
+    if (this.xorStreamReconnectTimer) {
+      clearTimeout(this.xorStreamReconnectTimer);
+      this.xorStreamReconnectTimer = undefined;
+    }
+
+    const handle = this.xorTransport.openBoardStream({
+      project: this.config.xorProject,
+      db: this.config.xorDb,
+      since: this.xorLastCursor,
+      onHello: (msg) => {
+        if (this.stopped || this.xorStream !== handle) return;
+        this.xorStreamConnected = true;
+        this.xorStreamReconnectAttempts = 0;
+        this.xorSyncedAt = Date.now();
+        if (this.getPendingOutboxCount() === 0) this.xorError = undefined;
+        this.scheduleNextXorSync();
+        if (msg.cursor > this.xorLastCursor) {
+          this.triggerStreamPull(0);
+        }
+        this.onChange?.();
+      },
+      onEvent: (ev) => {
+        if (this.stopped || this.xorStream !== handle) return;
+        this.xorSyncedAt = Date.now();
+        this.xorLastActivityMs = Date.now();
+        if (ev.event_type === "owners.updated") {
+          void this.refreshOwnersFromXor();
+        }
+        if (ev.cursor > this.xorLastCursor && !this.ownXorCursors.has(ev.cursor)) {
+          this.triggerStreamPull(80);
+        }
+      },
+      onResync: () => {
+        if (this.stopped || this.xorStream !== handle) return;
+        this.xorSyncedAt = Date.now();
+        this.triggerStreamPull(0, true);
+      },
+      onClose: () => {
+        if (this.stopped || this.xorStream !== handle) return;
+        const wasConnected = this.xorStreamConnected;
+        this.xorStreamConnected = false;
+        this.xorStream = null;
+        this.scheduleNextXorSync();
+        this.scheduleXorStreamReconnect();
+        if (wasConnected) this.onChange?.();
+      },
+    });
+    this.xorStream = handle;
+  }
+
+  getOwners(): Record<string, string> {
+    return { ...this.boardOwners };
+  }
+
+  private persistOwners(owners: Record<string, string>): void {
+    this.boardOwners = normalizeOwnerMap(owners);
+    this.setSyncMeta("board_owners", JSON.stringify(this.boardOwners));
+  }
+
+  private lookupOwnerForProduct(product: string): string {
+    const clean = product.trim().toLowerCase();
+    if (!clean) return "";
+    for (const [k, v] of Object.entries(this.boardOwners)) {
+      if (k.toLowerCase() === clean && v) return v;
+    }
+    return "";
+  }
+
+  async refreshOwnersFromXor(): Promise<Record<string, string>> {
+    if (this.stopped || this.backendActive !== "xor" || !this.xorTransport?.boardReadOp) {
+      return this.getOwners();
+    }
+    try {
+      const res = await this.xorTransport.boardReadOp(this.config.xorProject, this.config.xorDb, "board_owners_list", {});
+      if (res.ok && res.data && typeof res.data["owners"] === "object" && res.data["owners"] !== null) {
+        this.persistOwners(normalizeOwnerMap(res.data["owners"]));
+        this.onChange?.();
+      }
+    } catch {
+      // keep cached local owners on transient read failure
+    }
+    return this.getOwners();
+  }
+
+  async setOwners(input: {
+    owners?: Record<string, string>;
+    set?: Record<string, string>;
+    unset?: string[];
+    actor?: string;
+  }): Promise<{ ok: boolean; owners: Record<string, string>; error?: string }> {
+    const next: Record<string, string> = input.owners ? normalizeOwnerMap(input.owners) : { ...this.boardOwners };
+    if (input.set) {
+      for (const [rawK, rawV] of Object.entries(input.set)) {
+        const k = rawK.trim();
+        const v = String(rawV ?? "").trim().replace(/^@+/, "");
+        if (!k) continue;
+        if (v) next[k] = v;
+        else delete next[k];
+      }
+    }
+    if (input.unset) {
+      const drop = new Set(input.unset.map((u) => u.trim().toLowerCase()).filter(Boolean));
+      for (const k of Object.keys(next)) {
+        if (drop.has(k.toLowerCase())) delete next[k];
+      }
+    }
+
+    if (this.backendActive === "xor" && this.xorTransport?.boardOp) {
+      const params: Record<string, unknown> = {
+        actor: input.actor?.trim() || this.config.humanActor,
+      };
+      if (input.owners !== undefined) params["owners"] = next;
+      if (input.set !== undefined) params["set"] = input.set;
+      if (input.unset !== undefined) params["unset"] = input.unset;
+      const res = await this.xorTransport.boardOp(this.config.xorProject, this.config.xorDb, "board_owners_set", params);
+      if (!res.ok) {
+        return { ok: false, owners: this.getOwners(), error: res.error || "Failed to update XOR owner map" };
+      }
+      if (res.data && typeof res.data["owners"] === "object" && res.data["owners"] !== null) {
+        this.persistOwners(normalizeOwnerMap(res.data["owners"]));
+        this.onChange?.();
+        return { ok: true, owners: this.getOwners() };
+      }
+    }
+
+    this.persistOwners(next);
+    this.onChange?.();
+    return { ok: true, owners: this.getOwners() };
   }
 
   getPendingOutboxCount(): number {
@@ -1311,6 +1775,7 @@ export class BoardEngine {
 
   stop(): void {
     this.stopped = true;
+    this.disconnectXorStream();
     if (this.sweepTimer) clearInterval(this.sweepTimer);
     if (this.xorSyncTimer) clearTimeout(this.xorSyncTimer);
     if (this.reconcileTimer) clearInterval(this.reconcileTimer);
@@ -1368,6 +1833,8 @@ export class BoardEngine {
     await this.reconcileRemoteXorDeletes();
     await this.pullRemoteXorEvents();
     await this.reconcileWithXor();
+    await this.refreshOwnersFromXor();
+    this.connectXorStream();
     return true;
   }
 
@@ -2818,6 +3285,8 @@ export class BoardEngine {
   }
 
   private rowToThread(r: Record<string, unknown>, messageCount?: number, latestMessage?: BoardMessage): BoardThread {
+    const labels = safeJsonParse<Record<string, string>>(r["labels_json"], {});
+    const product = labels["product"]?.trim() || undefined;
     return {
       id: String(r["id"]),
       channel: String(r["channel"]),
@@ -2831,7 +3300,8 @@ export class BoardEngine {
       leaseUntilMs:
         r["lease_until_ms"] === null || r["lease_until_ms"] === undefined ? null : Number(r["lease_until_ms"]),
       priority: Number(r["priority"] ?? 50),
-      labels: safeJsonParse<Record<string, string>>(r["labels_json"], {}),
+      product,
+      labels,
       dependsOn: safeJsonParse<string[]>(r["depends_on_json"], []),
       externalRef: String(r["external_ref"] ?? "") || undefined,
       resultSummary: String(r["result_summary"] ?? "") || undefined,
@@ -2878,7 +3348,8 @@ export class BoardEngine {
     if (kind === "task" && status === "ready" && !this.areDepsCompleted(dependsOn)) {
       status = "blocked";
     }
-    const labels = input.labels ?? {};
+    const product = (input.product ?? input.labels?.["product"] ?? "").trim();
+    const labels: Record<string, string> = { ...(input.labels ?? {}), ...(product ? { product } : {}) };
     const labelsJson = JSON.stringify(labels);
     const depsJson = JSON.stringify(dependsOn);
     const priority = Math.max(1, Math.min(100, Math.round(input.priority ?? 50)));
@@ -2887,7 +3358,11 @@ export class BoardEngine {
     const body = (input.body ?? input.title).trim();
     const data: Record<string, unknown> = { ...(input.data ?? {}), clientMessageId: msgId };
     const dataJson = JSON.stringify(data);
-    const assignee = (input.assignee ?? "").trim();
+    let assignee = (input.assignee ?? "").trim();
+    if (!assignee && kind === "task" && product) {
+      const routed = this.lookupOwnerForProduct(product);
+      if (routed) assignee = routed;
+    }
     const externalRef = (input.externalRef ?? "").trim();
 
     const xorStmts: Array<{ sql: string; params: unknown[] }> = [];
@@ -2938,6 +3413,7 @@ export class BoardEngine {
         actor: author,
         assignee,
         priority,
+        ...(product ? { product } : {}),
         labels,
         depends_on: dependsOn.map((d) => this.resolveThreadId(d)),
         external_ref: externalRef,
@@ -2956,6 +3432,18 @@ export class BoardEngine {
         const remoteMsgId = typeof msgRec?.["id"] === "string" ? msgRec["id"] : undefined;
         if (remoteThreadId) {
           this.rekeyLocalThread(id, remoteThreadId, msgId, remoteMsgId);
+        }
+        const remoteAssignee = typeof threadRec?.["assignee"] === "string" ? threadRec["assignee"].trim() : "";
+        if (!assignee && remoteAssignee && !this.stopped) {
+          const targetId = remoteThreadId || this.resolveThreadId(id);
+          try {
+            this.db
+              .prepare(`UPDATE board_threads SET assignee = ? WHERE id = ? AND assignee = ''`)
+              .run(remoteAssignee, targetId);
+            this.reindexThreadFts(targetId);
+          } catch {
+            // ignore
+          }
         }
       },
       { localThreadId: id, localMsgId: msgId, idempotencyKey: msgId },
@@ -2983,6 +3471,7 @@ export class BoardEngine {
       claimEpoch: 0,
       leaseUntilMs: null,
       priority,
+      product: product || undefined,
       labels,
       dependsOn,
       externalRef: externalRef || undefined,
@@ -3216,7 +3705,7 @@ export class BoardEngine {
           .all(cleanPrefix, actor) as Record<string, unknown>[];
       }
 
-      const requiredLabels = input.labels;
+      const requiredLabels = mergeProductIntoLabelFilter(input.labels, input.product, input.products);
       candidate = rows.find((r) => {
         const assignee = String(r["assignee"] ?? "");
         if (assignee && assignee !== actor) return false;
@@ -3968,6 +4457,8 @@ export class BoardEngine {
   getInbox(input: {
     actor: string;
     channels?: string[];
+    product?: string;
+    products?: string[];
     labels?: Record<string, string>;
     sinceCursor?: number;
     limit?: number;
@@ -3979,6 +4470,7 @@ export class BoardEngine {
     const sinceCursor = Math.max(0, Math.floor(input.sinceCursor ?? 0));
     const limit = Math.max(1, Math.min(50, input.limit ?? 20));
     const cursor = this.getLatestCursor();
+    const effectiveLabels = mergeProductIntoLabelFilter(input.labels, input.product, input.products);
 
     const activeThreads = this.listThreads({ status: "active", limit: 150 });
     const assigned: BoardInboxItem[] = [];
@@ -3995,6 +4487,7 @@ export class BoardEngine {
       assignee: t.assignee,
       claimedBy: t.claimedBy,
       priority: t.priority,
+      product: t.product,
       labels: t.labels,
       externalRef: t.externalRef,
       reason,
@@ -4003,6 +4496,10 @@ export class BoardEngine {
     });
 
     for (const t of activeThreads) {
+      if (effectiveLabels && !matchesLabelFilter(t.labels, effectiveLabels)) {
+        // Still allow assigned/claimed items unless product filter was explicitly specified
+        if (input.product || (input.products && input.products.length > 0)) continue;
+      }
       const isClaimedByMe = t.claimedBy.toLowerCase() === actorLower && t.status === "claimed";
       const isAssignedToMe = t.assignee.toLowerCase() === actorLower && t.status !== "completed" && t.status !== "canceled";
       if (isClaimedByMe || isAssignedToMe) {
@@ -4017,7 +4514,7 @@ export class BoardEngine {
         t.status === "ready" &&
         !t.assignee &&
         matchesChannelPatterns(t.channel, input.channels) &&
-        matchesLabelFilter(t.labels, input.labels)
+        matchesLabelFilter(t.labels, effectiveLabels)
       ) {
         if (ready.length < limit) {
           ready.push(toItem(t, "ready"));
@@ -4051,6 +4548,9 @@ export class BoardEngine {
       if (!thRow) continue;
       const t = this.rowToThread(thRow);
       if (t.status === "completed" || t.status === "canceled") continue;
+      if ((input.product || (input.products && input.products.length > 0)) && effectiveLabels && !matchesLabelFilter(t.labels, effectiveLabels)) {
+        continue;
+      }
       mentionSeen.add(tid);
       mentions.push(toItem(t, "mention", `${author}: ${body.slice(0, 110)}`));
     }
@@ -4730,7 +5230,8 @@ export class BoardEngine {
     const limit = Math.max(1, Math.min(200, opts.limit ?? 60));
     const offset = Math.max(0, Math.floor(opts.offset ?? 0));
     const clause = where.length > 0 ? `WHERE ${where.join(" AND ")}` : "";
-    const hasLabelFilter = Boolean(opts.label && Object.keys(opts.label).length > 0);
+    const effectiveLabel = mergeProductIntoLabelFilter(opts.label, opts.product, opts.products);
+    const hasLabelFilter = Boolean(effectiveLabel && Object.keys(effectiveLabel).length > 0);
 
     const countStmt = this.db.prepare(`SELECT COUNT(*) AS cnt FROM board_messages WHERE thread_id = ?`);
     const latestStmt = this.db.prepare(
@@ -4768,7 +5269,7 @@ export class BoardEngine {
     const matchedIds: string[] = [];
     for (const c of candidates) {
       const parsedLabels = safeJsonParse<Record<string, string>>(c.labels_json, {});
-      if (matchesLabelFilter(parsedLabels, opts.label)) {
+      if (matchesLabelFilter(parsedLabels, effectiveLabel)) {
         matchedIds.push(String(c.id));
       }
     }
@@ -4869,6 +5370,7 @@ export class BoardEngine {
       backendConfigured: this.config.backend as BoardBackendKind,
       xorProject: this.backendActive === "xor" ? this.config.xorProject : undefined,
       xorDb: this.backendActive === "xor" ? this.config.xorDb : undefined,
+      xorStreamConnected: this.xorStreamConnected,
       localCursor: this.getLatestCursor(),
       xorLastCursor: this.xorLastCursor,
       outboxPending: this.getPendingOutboxCount(),
@@ -4924,6 +5426,7 @@ export class BoardEngine {
       backendConfigured: this.config.backend as BoardBackendKind,
       xorProject: this.backendActive === "xor" ? this.config.xorProject : undefined,
       xorDb: this.backendActive === "xor" ? this.config.xorDb : undefined,
+      xorStreamConnected: this.xorStreamConnected,
       xorSyncedAt: this.xorSyncedAt,
       xorError: this.xorError,
       cursor: this.getLatestCursor(),
@@ -4950,6 +5453,7 @@ export class BoardEngine {
       threads: this.listThreads({ limit: 80 }),
       recentEvents,
       pendingSchedules,
+      owners: this.getOwners(),
     };
   }
 
