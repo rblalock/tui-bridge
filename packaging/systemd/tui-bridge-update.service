@@ -1,0 +1,9 @@
+[Unit]
+Description=TUI Bridge Spoke Auto-Update
+After=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=__REPO__
+Environment=PATH=__HOME__/.local/share/mise/shims:__HOME__/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/usr/bin/env bash __REPO__/scripts/auto-update.sh

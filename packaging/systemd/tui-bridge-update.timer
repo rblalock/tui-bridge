@@ -1,0 +1,12 @@
+[Unit]
+Description=Run TUI Bridge Spoke Auto-Update every 30 minutes
+
+[Timer]
+# Use wall-clock OnCalendar rather than OnBootSec+OnUnitActiveSec so late logins
+# or reboots cannot leave the user timer stuck in `active (elapsed)` / `Trigger: n/a`.
+OnCalendar=*:0/30
+RandomizedDelaySec=60s
+Persistent=true
+
+[Install]
+WantedBy=timers.target
