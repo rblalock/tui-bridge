@@ -223,6 +223,8 @@ describe("@tui-bridge/plugins Capy integration", () => {
       assert.equal(working.usageCost, "$1.25");
       assert.equal(working.graph?.length, 1);
       assert.equal(working.graph![0]!.label, "1.1 · Write webhook signature tests");
+      assert.equal(working.parentId, "capy:captain:cap_01LEAD");
+      assert.equal(working.parentName, "Release Captain");
       assert.match(working.lastTurnSummary || "", /Updated webhook verifier/);
 
       const captain = agents.find((a) => a.id === "capy:captain:cap_01LEAD");

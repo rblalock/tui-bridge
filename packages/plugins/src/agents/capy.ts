@@ -522,6 +522,25 @@ export const capyPlugin = definePlugin({
       }),
     );
 
+    // Fetch Captain crews first so crew threads link back to their owning Captain in Flows
+    const crewByCaptain = new Map<string, CapyThreadRecord[]>();
+    const parentByThreadId = new Map<string, { captainId: string; captainTitle: string }>();
+    await Promise.all(
+      captains.slice(0, 10).map(async (captain) => {
+        const crewRes = await capyFetch<{ items?: CapyThreadRecord[] }>(
+          ctx.config,
+          `/api/v1/captains/${encodeURIComponent(captain.id)}/crew`,
+          { timeoutMs: 5000 },
+        );
+        const crew = crewRes.ok && Array.isArray(crewRes.data?.items) ? crewRes.data!.items : [];
+        crewByCaptain.set(captain.id, crew);
+        const captainTitle = String(captain.title || "Capy Captain").trim().slice(0, 80);
+        for (const member of crew) {
+          if (member?.id) parentByThreadId.set(member.id, { captainId: captain.id, captainTitle });
+        }
+      }),
+    );
+
     for (const thread of sortedThreads.slice(0, 35)) {
       const workspace = (thread.projectId && projectsById.get(thread.projectId)) || "Capy";
       const { item, isLive } = mapCapyThreadToAgent({
@@ -532,32 +551,29 @@ export const capyPlugin = definePlugin({
         subagents: subagentByThread.get(thread.id) ?? [],
         tail: tailByThread.get(thread.id) ?? null,
       });
+      const parent = parentByThreadId.get(thread.id);
+      if (parent) {
+        item.parentId = `capy:captain:${parent.captainId}`;
+        item.parentName = parent.captainTitle;
+      }
       if (isLive) live.push(item);
       else if (now - item.sinceMs <= RECENT_MS) recent.push(item);
     }
 
-    // Captains + crew
-    await Promise.all(
-      captains.slice(0, 10).map(async (captain) => {
-        const workspace = (captain.projectId && projectsById.get(captain.projectId)) || "Capy";
-        const crewRes = await capyFetch<{ items?: CapyThreadRecord[] }>(
-          ctx.config,
-          `/api/v1/captains/${encodeURIComponent(captain.id)}/crew`,
-          { timeoutMs: 5000 },
-        );
-        const crew = crewRes.ok && Array.isArray(crewRes.data?.items) ? crewRes.data!.items : [];
-        const { item, isLive } = mapCapyThreadToAgent({
-          thread: captain,
-          workspace,
-          now,
-          config: ctx.config,
-          isCaptain: true,
-          crew,
-        });
-        if (isLive) live.push(item);
-        else if (now - item.sinceMs <= RECENT_MS) recent.push(item);
-      }),
-    );
+    for (const captain of captains.slice(0, 10)) {
+      const workspace = (captain.projectId && projectsById.get(captain.projectId)) || "Capy";
+      const crew = crewByCaptain.get(captain.id) ?? [];
+      const { item, isLive } = mapCapyThreadToAgent({
+        thread: captain,
+        workspace,
+        now,
+        config: ctx.config,
+        isCaptain: true,
+        crew,
+      });
+      if (isLive) live.push(item);
+      else if (now - item.sinceMs <= RECENT_MS) recent.push(item);
+    }
 
     live.sort((a, b) => b.sinceMs - a.sinceMs);
     recent.sort((a, b) => b.sinceMs - a.sinceMs);
