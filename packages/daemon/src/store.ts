@@ -17,6 +17,7 @@ import {
   type CustomWidget,
   type HostSection,
   type MachineInfo,
+  type MachineMetaPatch,
   type NodeSnapshot,
   type PluginActionResult,
   type PluginCollectResult,
@@ -104,7 +105,7 @@ export class BridgeStore {
   private readonly listeners = new Set<(snap: BridgeSnapshot) => void>();
   private hubConnected = false;
   private remoteDispatcher?: RemoteActionDispatcher;
-  private machineMeta: Partial<Pick<MachineInfo, "cpuPct" | "memPct" | "batteryPct" | "tailscaleIp" | "tailscaleName">> = {};
+  private machineMeta: MachineMetaPatch = {};
   private readonly resolvedCacheDir: string;
   private readonly resolvedStateDir: string;
   private cachedBridgeVersion?: { info: BridgeVersionInfo; fetchedAt: number };
@@ -624,13 +625,9 @@ export class BridgeStore {
       os: platform(),
       arch: arch(),
       role: this.config.role,
-      tailscaleIp: this.machineMeta.tailscaleIp,
-      tailscaleName: this.machineMeta.tailscaleName,
+      ...this.machineMeta,
       online: true,
       lastSeenMs: Date.now(),
-      cpuPct: this.machineMeta.cpuPct,
-      memPct: this.machineMeta.memPct,
-      batteryPct: this.machineMeta.batteryPct,
       agentCount: agents.length,
       attentionCount: attention.length,
       bridge: this.getLocalBridgeVersionInfo(),

@@ -1720,7 +1720,7 @@ export const UsagePanelPrimitive = definePrimitive<
         const w = Math.max(4, rect.columns - 4);
         const maxY = rect.y + rect.rows - 1;
 
-        writeOnPanel(frame, x, rect.y + 1, 10, "USAGE", pal.white, bg, { bold: true });
+        writeOnPanel(frame, x, rect.y + 1, 10, "USAGE", props.focused ? pal.teal : pal.white, bg, { bold: true });
 
         // Directly clickable 24H / 7D / 30D / 90D pills
         for (const chip of usageChipPositions(rect)) {

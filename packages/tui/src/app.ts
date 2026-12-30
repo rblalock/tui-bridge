@@ -2,6 +2,7 @@ import {
   buildChoiceReplyPayload,
   buildPlanReplyPayload,
   formatAge,
+  formatDuration,
   parseBoardBlocks,
   parseBoardFilterQuery,
   type AgentItem,
@@ -12,6 +13,7 @@ import {
   type BoardThread,
   type BridgeSnapshot,
   type HostRow,
+  type MachineInfo,
   type PluginActionRef,
   type PluginActionResult,
   type UiConfig,
@@ -73,11 +75,13 @@ import {
   writeSplitOnPanel,
 } from "./surface.ts";
 import {
+  allocateVerticalCards,
   collectTabWidgets,
   computeUnifiedTabLayout,
   type ResolvedTab,
   type ResolvedTabLayout,
   resolveTabs,
+  type TabWidget,
 } from "./tabs.ts";
 import { bridgeTheme, statusColorNum, toneColorNum, tuiThemeFor } from "./theme.ts";
 
@@ -96,6 +100,7 @@ export interface BridgeUiState {
   usageWindow: UsageWindowKey;
   theme: BridgeThemeName;
   selectedHost: string;
+  deskSelectedHost: string;
   selectedAgentIndex: number;
   activeWorkLaneIndex: number;
   showSubAgents: boolean;
@@ -143,6 +148,7 @@ export function createInitialUiState(
     usageWindow: uiConfig?.usageWindow ?? "7d",
     theme: autoTheme,
     selectedHost: "",
+    deskSelectedHost: "",
     selectedAgentIndex: 0,
     activeWorkLaneIndex: 0,
     showSubAgents: uiConfig?.showSubAgents ?? false,
@@ -345,6 +351,466 @@ export function createBridgeView(
     return list.filter((a) => a.host === state.selectedHost || a.host === "cloud");
   }
 
+  interface DeskDeepDivePlan {
+    machines: MachineInfo[];
+    selectedHost: string;
+    selectedIndex: number;
+    tableScroll: number;
+    visibleRows: number;
+    tableRect: Rect;
+    hostBarRect: Rect | null;
+    items: Array<{ widget: TabWidget; rect: Rect; index: number; inHostLane?: boolean }>;
+  }
+
+  function isDeskFleetMode(tab: ResolvedTab): boolean {
+    return tab.kind === "desk" && (!tab.plugins || tab.plugins.length === 0);
+  }
+
+  function getOrderedDeskMachines(snap: BridgeSnapshot): MachineInfo[] {
+    const byName = new Map<string, MachineInfo>();
+    for (const m of snap.machines) {
+      byName.set(m.hostname, m);
+    }
+    for (const sec of snap.hostSections) {
+      if (sec.host && !byName.has(sec.host)) {
+        byName.set(sec.host, {
+          id: `host:${sec.host}`,
+          hostname: sec.host,
+          os: "",
+          arch: "",
+          role: sec.host === snap.localHostname ? "hub" : "spoke",
+          online: true,
+          lastSeenMs: snap.generatedAt,
+          agentCount: 0,
+          attentionCount: 0,
+        });
+      }
+    }
+    return [...byName.values()].sort((a, b) => {
+      if (a.role === "hub" && b.role !== "hub") return -1;
+      if (b.role === "hub" && a.role !== "hub") return 1;
+      return a.hostname.localeCompare(b.hostname);
+    });
+  }
+
+  function resolveDeskSelectedHost(snap: BridgeSnapshot, machines: readonly MachineInfo[]): { host: string; index: number } {
+    if (machines.length === 0) return { host: snap.localHostname, index: 0 };
+    if (state.selectedHost) {
+      const idx = machines.findIndex((m) => m.hostname === state.selectedHost);
+      if (idx >= 0) return { host: machines[idx]!.hostname, index: idx };
+    }
+    if (state.deskSelectedHost) {
+      const idx = machines.findIndex((m) => m.hostname === state.deskSelectedHost);
+      if (idx >= 0) return { host: machines[idx]!.hostname, index: idx };
+    }
+    state.deskSelectedHost = machines[0]!.hostname;
+    return { host: machines[0]!.hostname, index: 0 };
+  }
+
+  function stepDeskHost(snap: BridgeSnapshot, delta: number): boolean {
+    const machines = getOrderedDeskMachines(snap);
+    if (machines.length <= 1) return false;
+    const { index } = resolveDeskSelectedHost(snap, machines);
+    const nextIdx = Math.max(0, Math.min(machines.length - 1, index + delta));
+    state.deskSelectedHost = machines[nextIdx]!.hostname;
+    if (state.selectedHost) state.selectedHost = "";
+    return nextIdx !== index;
+  }
+
+  function buildDeskDeepDivePlan(rect: Rect, tab: ResolvedTab, snap: BridgeSnapshot, tier: LayoutTier): DeskDeepDivePlan {
+    const machines = getOrderedDeskMachines(snap);
+    const { host: selectedHost, index: selectedIndex } = resolveDeskSelectedHost(snap, machines);
+
+    const maxTableRows = Math.max(6, Math.floor(rect.rows * 0.42));
+    const desiredTableRows = Math.max(6, machines.length + 4);
+    const tableRows = Math.min(desiredTableRows, maxTableRows, Math.max(5, rect.rows - 6));
+    const visibleRows = Math.max(1, tableRows - 4);
+    const tableScroll = Math.max(
+      0,
+      Math.min(
+        Math.max(0, machines.length - visibleRows),
+        selectedIndex >= visibleRows ? selectedIndex - visibleRows + 1 : 0,
+      ),
+    );
+
+    const [tableRect, lowerRect] =
+      rect.rows >= 12 ? split2(rect, "rows", [tableRows, -1], 1) : [rect, { x: rect.x, y: rect.y + rect.rows, columns: rect.columns, rows: 0 }];
+
+    let hostBarRect: Rect | null = null;
+    let detailRect = lowerRect;
+    if (lowerRect.rows >= 8) {
+      const [bar, rest] = split2(lowerRect, "rows", [1, -1], 0);
+      hostBarRect = bar;
+      detailRect = rest;
+    }
+
+    const { widgets } = collectTabWidgets(tab, activeTabs(snap), snap, uiConfig, selectedHost);
+    // Keep the deep-dive pure signal: skip completely idle Herdr cards with 0 live terminals and 0 remote rows
+    const hostWidgets = widgets.filter((w) => {
+      if (w.kind !== "section") return true;
+      const sec = w.section;
+      if (sec.pluginId === "desk-herdr" && (sec.rows?.length ?? 0) === 0 && sec.subtitle === "0 live") {
+        return false;
+      }
+      return true;
+    });
+
+    const items: Array<{ widget: TabWidget; rect: Rect; index: number; inHostLane?: boolean }> = [];
+    if (detailRect.rows >= 4 && hostWidgets.length > 0) {
+      const maxCols = tier === "compact" ? 1 : tier === "standard" ? 2 : 3;
+      const colCount = Math.min(maxCols, hostWidgets.length);
+      const colRects = split(
+        detailRect,
+        "columns",
+        Array.from({ length: colCount }, () => -1),
+        1,
+      );
+      const buckets: Array<Array<{ widget: TabWidget; index: number }>> = Array.from(
+        { length: colCount },
+        () => [],
+      );
+
+      // Pin SYSTEM to column 0, TOP MEMORY to column 1 (when >=2 cols), and stack services in the rightmost column
+      hostWidgets.forEach((widget, idx) => {
+        if (colCount === 1) {
+          buckets[0]!.push({ widget, index: idx });
+        } else if (widget.kind === "section" && widget.section.id.startsWith("system:")) {
+          buckets[0]!.push({ widget, index: idx });
+        } else if (widget.kind === "section" && widget.section.id.startsWith("memory:")) {
+          buckets[1]!.push({ widget, index: idx });
+        } else if (colCount === 3) {
+          const targetCol = buckets[1]!.length === 0 ? 1 : 2;
+          buckets[targetCol]!.push({ widget, index: idx });
+        } else {
+          buckets[1]!.push({ widget, index: idx });
+        }
+      });
+
+      // Avoid leaving col 0 empty if a host has no system section yet
+      if (buckets[0]!.length === 0 && colCount > 1) {
+        const donor = buckets.find((b) => b.length > 0);
+        if (donor) buckets[0]!.push(donor.shift()!);
+      }
+
+      buckets.forEach((entries, ci) => {
+        if (entries.length > 0) {
+          items.push(...allocateVerticalCards(colRects[ci]!, entries, true));
+        }
+      });
+    }
+
+    return {
+      machines,
+      selectedHost,
+      selectedIndex,
+      tableScroll,
+      visibleRows,
+      tableRect,
+      hostBarRect,
+      items,
+    };
+  }
+
+  function paintDeskDeepDivePixels(frame: Frame, plan: DeskDeepDivePlan): void {
+    const pal = surface.palette;
+    surface.panel(plan.tableRect);
+    if (plan.machines.length > 0 && plan.tableRect.rows >= 4) {
+      const rel = plan.selectedIndex - plan.tableScroll;
+      if (rel >= 0 && rel < plan.visibleRows) {
+        const rowY = plan.tableRect.y + 3 + rel;
+        if (rowY < plan.tableRect.y + plan.tableRect.rows - 1) {
+          surface.pill(plan.tableRect.x + 1, rowY, Math.max(2, plan.tableRect.columns - 2), pal.raised);
+        }
+      }
+    }
+    for (const entry of plan.items) {
+      if (entry.widget.kind === "section") {
+        paintDeskSectionPixels(surface, entry.rect, entry.widget.section, frame);
+      } else {
+        surface.panel(entry.rect);
+      }
+    }
+  }
+
+  function drawDeskDeepDiveText(frame: Frame, plan: DeskDeepDivePlan, snap: BridgeSnapshot, pal: SurfacePalette): void {
+    const { tableRect, machines, selectedHost, tableScroll, visibleRows } = plan;
+    const x = tableRect.x + 2;
+    const w = Math.max(10, tableRect.columns - 4);
+    const maxY = tableRect.y + tableRect.rows - 1;
+
+    const onlineCount = machines.filter((m) => m.online).length;
+    writeSplitOnPanel(
+      frame,
+      x,
+      tableRect.y + 1,
+      w,
+      "FLEET RESOURCES",
+      `${onlineCount}/${machines.length} online · ↑↓ select host`,
+      pal.white,
+      pal.faint,
+      pal.panel,
+      { leftBold: true },
+    );
+
+    // Responsive fixed-width right-aligned columns
+    const showUptime = w >= 116;
+    const showAgents = w >= 102;
+    const showLink = w >= 86;
+    const showBatTmp = w >= 68;
+    const showRamGb = w >= 80;
+
+    const colUp = showUptime ? 9 : 0;
+    const colAg = showAgents ? 6 : 0;
+    const colLink = showLink ? 14 : 0;
+    const colBat = showBatTmp ? 12 : 0;
+    const colDisk = 7;
+    const colRam = showRamGb ? 14 : 7;
+    const colCpu = 7;
+    const hostW = Math.max(12, w - (colUp + colAg + colLink + colBat + colDisk + colRam + colCpu));
+
+    const padR = (s: string, width: number) => {
+      const clipped = truncate(s, Math.max(1, width - 1));
+      return clipped.padStart(width);
+    };
+
+    if (tableRect.y + 2 < maxY) {
+      let cx = x;
+      writeOnPanel(frame, cx, tableRect.y + 2, hostW, "HOST", pal.faint, pal.panel);
+      cx += hostW;
+      writeOnPanel(frame, cx, tableRect.y + 2, colCpu, padR("CPU", colCpu), pal.faint, pal.panel);
+      cx += colCpu;
+      writeOnPanel(frame, cx, tableRect.y + 2, colRam, padR("RAM", colRam), pal.faint, pal.panel);
+      cx += colRam;
+      writeOnPanel(frame, cx, tableRect.y + 2, colDisk, padR("DISK", colDisk), pal.faint, pal.panel);
+      cx += colDisk;
+      if (showBatTmp) {
+        writeOnPanel(frame, cx, tableRect.y + 2, colBat, padR("TMP/BAT", colBat), pal.faint, pal.panel);
+        cx += colBat;
+      }
+      if (showLink) {
+        writeOnPanel(frame, cx, tableRect.y + 2, colLink, padR("LINK", colLink), pal.faint, pal.panel);
+        cx += colLink;
+      }
+      if (showAgents) {
+        writeOnPanel(frame, cx, tableRect.y + 2, colAg, padR("AGTS", colAg), pal.faint, pal.panel);
+        cx += colAg;
+      }
+      if (showUptime) {
+        writeOnPanel(frame, cx, tableRect.y + 2, colUp, padR("UPTIME", colUp), pal.faint, pal.panel);
+      }
+    }
+
+    const slice = machines.slice(tableScroll, tableScroll + visibleRows);
+    slice.forEach((m, i) => {
+      const rowY = tableRect.y + 3 + i;
+      if (rowY >= maxY) return;
+      const isSelected = m.hostname === selectedHost;
+      const rowBg = isSelected ? pal.raised : pal.panel;
+
+      let cx = x;
+      const prefix = isSelected ? "▸ " : "  ";
+      text(frame, cx, rowY, prefix, inkOn(isSelected ? pal.teal : pal.faint, rowBg, { bold: isSelected }));
+      text(frame, cx + 2, rowY, "● ", inkOn(m.online ? pal.green : pal.red, rowBg));
+      const roleSuffix = m.role === "hub" ? " ★" : "";
+      const nameBudget = Math.max(4, hostW - 4);
+      writeOnPanel(
+        frame,
+        cx + 4,
+        rowY,
+        nameBudget,
+        `${m.hostname}${roleSuffix}`,
+        isSelected ? pal.white : m.online ? pal.text : pal.faint,
+        rowBg,
+        { bold: isSelected },
+      );
+      cx += hostW;
+
+      const cpuVal = typeof m.cpuPct === "number" ? `${m.cpuPct}%` : "—";
+      const cpuCol =
+        typeof m.cpuPct === "number"
+          ? m.cpuPct >= 85
+            ? pal.red
+            : m.cpuPct >= 65
+              ? pal.amber
+              : pal.text
+          : pal.faint;
+      writeOnPanel(frame, cx, rowY, colCpu, padR(cpuVal, colCpu), cpuCol, rowBg);
+      cx += colCpu;
+
+      const ramVal =
+        typeof m.memPct === "number"
+          ? showRamGb && typeof m.memUsedGb === "number" && typeof m.memTotalGb === "number"
+            ? `${m.memUsedGb.toFixed(0)}/${m.memTotalGb.toFixed(0)}G ${m.memPct}%`
+            : `${m.memPct}%`
+          : "—";
+      const ramCol =
+        typeof m.memPct === "number"
+          ? m.memPct >= 88
+            ? pal.red
+            : m.memPct >= 75
+              ? pal.amber
+              : pal.text
+          : pal.faint;
+      writeOnPanel(frame, cx, rowY, colRam, padR(ramVal, colRam), ramCol, rowBg);
+      cx += colRam;
+
+      const diskVal = typeof m.diskPct === "number" ? `${m.diskPct}%` : "—";
+      const diskCol =
+        typeof m.diskPct === "number"
+          ? m.diskPct >= 90
+            ? pal.red
+            : m.diskPct >= 78
+              ? pal.amber
+              : pal.text
+          : pal.faint;
+      writeOnPanel(frame, cx, rowY, colDisk, padR(diskVal, colDisk), diskCol, rowBg);
+      cx += colDisk;
+
+      if (showBatTmp) {
+        const parts: string[] = [];
+        if (typeof m.cpuTempC === "number") parts.push(`${m.cpuTempC}°C`);
+        if (typeof m.batteryPct === "number") parts.push(`${m.batteryPct}%${m.batteryCharging ? "+" : ""}`);
+        else if (typeof m.gpuPct === "number") parts.push(`G:${m.gpuPct}%`);
+        const batTmpStr = parts.length > 0 ? parts.join(" ") : "—";
+        const batCol =
+          (typeof m.cpuTempC === "number" && m.cpuTempC >= 85) ||
+          (typeof m.batteryPct === "number" && m.batteryPct <= 15 && !m.batteryCharging)
+            ? pal.red
+            : (typeof m.batteryPct === "number" && m.batteryPct <= 30)
+              ? pal.amber
+              : parts.length > 0
+                ? pal.muted
+                : pal.faint;
+        writeOnPanel(frame, cx, rowY, colBat, padR(batTmpStr, colBat), batCol, rowBg);
+        cx += colBat;
+      }
+
+      if (showLink) {
+        const linkVal = m.netLink || (m.tailscaleIp ? "TS" : "—");
+        const linkCol =
+          m.netLink === "Offline"
+            ? pal.red
+            : typeof m.netSignalPct === "number"
+              ? m.netSignalPct <= 35
+                ? pal.red
+                : m.netSignalPct <= 60
+                  ? pal.amber
+                  : pal.teal
+              : m.netLink
+                ? pal.muted
+                : pal.faint;
+        writeOnPanel(frame, cx, rowY, colLink, padR(linkVal, colLink), linkCol, rowBg);
+        cx += colLink;
+      }
+
+      if (showAgents) {
+        const liveAgents = snap.agents.filter((a) => a.host === m.hostname).length || m.agentCount;
+        writeOnPanel(
+          frame,
+          cx,
+          rowY,
+          colAg,
+          padR(liveAgents > 0 ? String(liveAgents) : "0", colAg),
+          liveAgents > 0 ? pal.teal : pal.faint,
+          rowBg,
+          { bold: liveAgents > 0 },
+        );
+        cx += colAg;
+      }
+
+      if (showUptime) {
+        const upVal = typeof m.uptimeSec === "number" ? formatDuration(m.uptimeSec) : "—";
+        writeOnPanel(frame, cx, rowY, colUp, padR(upVal, colUp), pal.muted, rowBg);
+      }
+
+      clickRegions.push({
+        rect: { x: tableRect.x + 1, y: rowY, columns: Math.max(4, tableRect.columns - 2), rows: 1 },
+        onClick: () => {
+          state.deskSelectedHost = m.hostname;
+          if (state.selectedHost) state.selectedHost = "";
+        },
+      });
+    });
+
+    // Selected host banner directly above Deep-Dive cards
+    const selectedMachine = machines[plan.selectedIndex];
+    if (plan.hostBarRect && selectedMachine) {
+      const hr = plan.hostBarRect;
+      const dotColor = selectedMachine.online ? pal.teal : pal.red;
+      const metaParts = [
+        selectedMachine.role,
+        selectedMachine.os ? `${selectedMachine.os}/${selectedMachine.arch}` : "",
+        selectedMachine.tailscaleIp || "",
+        selectedMachine.netLink || "",
+        selectedMachine.netRateLabel || "",
+        selectedMachine.bridge?.commit ? `@${selectedMachine.bridge.commit}` : "",
+      ].filter(Boolean);
+      const leftLabel = selectedMachine.hostname;
+      const rightLabel = metaParts.join(" · ");
+      const availW = Math.max(6, hr.columns - 2);
+      const rightW = Math.min(Math.max(0, availW - widthOf(leftLabel) - 4), widthOf(rightLabel));
+      text(frame, hr.x + 1, hr.y, "● ", inkOn(dotColor, pal.bg, { bold: true }));
+      text(
+        frame,
+        hr.x + 3,
+        hr.y,
+        truncate(leftLabel, Math.max(4, availW - rightW - 3)),
+        inkOn(pal.white, pal.bg, { bold: true }),
+      );
+      if (rightW > 0) {
+        text(
+          frame,
+          hr.x + hr.columns - rightW - 1,
+          hr.y,
+          truncate(rightLabel, rightW),
+          inkOn(pal.muted, pal.bg),
+        );
+      }
+    }
+
+    // Selected host deep-dive cards
+    for (const entry of plan.items) {
+      if (entry.widget.kind === "section") {
+        const sec = entry.widget.section;
+        DeskSectionPrimitive.Root(
+          frame,
+          {
+            id: `desk-${sec.id}`,
+            label: `${sec.title} (${sec.host})`,
+            section: sec,
+            pal,
+            omitHostSuffix: true,
+            onRowAction: (act) => actions.runAction(act),
+            onInspectRow: (row) => {
+              const cloned: HostRow = row.detail
+                ? { ...row, detail: { ...row.detail } }
+                : { ...row };
+              state.inspectedRow = cloned;
+              state.inspectedRowScroll = 0;
+              const loadAct = cloned.detail?.loadAction;
+              if (loadAct && callbacks.onAction) {
+                void Promise.resolve(callbacks.onAction(loadAct)).then((res) => {
+                  if (state.inspectedRow !== cloned || !cloned.detail) return;
+                  if (res.ok && res.data && typeof res.data === "object") {
+                    const d = res.data as Record<string, unknown>;
+                    if (typeof d["body"] === "string") cloned.detail.body = d["body"];
+                    if (typeof d["subtitle"] === "string") cloned.detail.subtitle = d["subtitle"];
+                    if (typeof d["copyText"] === "string") cloned.detail.copyText = d["copyText"];
+                    if (typeof d["url"] === "string") cloned.detail.url = d["url"];
+                  } else if (!res.ok) {
+                    cloned.detail.body = `${cloned.detail.body}\n\n✕ ${res.message}`;
+                  }
+                  setToast(res.ok ? `Loaded · ${truncate(cloned.detail.title, 32)}` : `✕ ${res.message}`);
+                });
+              }
+            },
+          },
+          (root) => DeskSectionPrimitive.Panel(root, entry.rect),
+        );
+      }
+    }
+  }
+
   function buildTabPlan(rect: Rect, tab: ResolvedTab, snap: BridgeSnapshot, tier: LayoutTier): ResolvedTabLayout {
     const { widgets, collapsedLanes } = collectTabWidgets(tab, activeTabs(snap), snap, uiConfig, state.selectedHost);
     const plan = computeUnifiedTabLayout(
@@ -373,7 +839,9 @@ export function createBridgeView(
     scrollRegions = [];
 
     const activeTab = currentTabSpec();
-    const isWidgetTab = activeTab.kind === "work" || activeTab.kind === "desk" || activeTab.kind === "custom";
+    const isDeskFleet = isDeskFleetMode(activeTab);
+    const isWidgetTab = !isDeskFleet && (activeTab.kind === "work" || activeTab.kind === "desk" || activeTab.kind === "custom");
+    const deskPlan = isDeskFleet ? buildDeskDeepDivePlan(bodyRect, activeTab, snap, tier) : null;
     const tabPlan = isWidgetTab ? buildTabPlan(bodyRect, activeTab, snap, tier) : null;
 
     // ── PASS 1: Pixel-baked dark/light surface ──
@@ -413,6 +881,8 @@ export function createBridgeView(
         surface.panel(listR);
         surface.panel(detailR);
       }
+    } else if (isDeskFleet && deskPlan) {
+      paintDeskDeepDivePixels(frame, deskPlan);
     } else if (isWidgetTab && tabPlan) {
       usageHover = paintUnifiedTabPixels(frame, bodyRect, tabPlan, snap);
     } else if (activeTab.kind === "plugins") {
@@ -452,13 +922,15 @@ export function createBridgeView(
       drawCmdText(frame, bodyRect, snap, tier, pal);
     } else if (activeTab.kind === "board") {
       drawBoardText(frame, bodyRect, snap, tier, pal);
+    } else if (isDeskFleet && deskPlan) {
+      drawDeskDeepDiveText(frame, deskPlan, snap, pal);
     } else if (isWidgetTab && tabPlan) {
       drawUnifiedTabText(frame, bodyRect, activeTab, tabPlan, snap, pal, usageHover);
     } else if (activeTab.kind === "plugins") {
       drawPluginsText(frame, bodyRect, snap, tier, pal);
     }
 
-    drawFooter(frame, footerRect, tier, pal, tabPlan);
+    drawFooter(frame, footerRect, tier, pal, tabPlan, deskPlan);
 
     if (state.inspectorAgent) {
       const ag = state.inspectorAgent;
@@ -1025,7 +1497,7 @@ export function createBridgeView(
       w,
       lane.title,
       lane.subtitle ?? "",
-      pal.white,
+      focused ? pal.teal : pal.white,
       pal.faint,
       bg,
       { leftBold: true },
@@ -3141,6 +3613,7 @@ export function createBridgeView(
     tier: LayoutTier,
     pal: SurfacePalette,
     tabPlan: ResolvedTabLayout | null = null,
+    deskPlan: DeskDeepDivePlan | null = null,
   ): void {
     const paged = tabPlan?.paged ?? false;
     const isHostPaged = paged && (tabPlan?.hostHeaders.length ?? 0) > 0;
@@ -3150,19 +3623,28 @@ export function createBridgeView(
     const left = toastFresh
       ? state.toast
       : tier === "compact"
-        ? paged
-          ? `${tabSpan} · [/] scroll · / search · q quit`
-          : `${tabSpan} · v view · / search · ? help · q quit`
+        ? deskPlan
+          ? `${tabSpan} · ↑↓ host · / search · q quit`
+          : paged
+            ? `${tabSpan} · [/] scroll · / search · q quit`
+            : `${tabSpan} · v view · / search · ? help · q quit`
         : state.tab === "cmd"
           ? `${tabSpan}   v lanes/split/cards   / search   t theme   m host   r sync   ? help   q quit`
           : state.tab === "board"
             ? `${tabSpan}   [/] chan   f filter   j/k thread   r reply   y copy id   a approve   n task   p post   x done   q quit`
-            : paged
-            ? `${tabSpan}   [/] or h/l scroll ${isHostPaged ? "hosts" : "lanes"}   / search   t theme   m host   r sync   ? help   q quit`
-            : `${tabSpan}   / search   t theme   m host   r sync   ? help   q quit`;
+            : deskPlan
+              ? `${tabSpan}   ↑↓ or j/k host   / search   t theme   r sync   ? help   q quit`
+              : paged
+                ? `${tabSpan}   [/] or h/l scroll ${isHostPaged ? "hosts" : "lanes"}   / search   t theme   m host   r sync   ? help   q quit`
+                : `${tabSpan}   / search   t theme   m host   r sync   ? help   q quit`;
 
     let rightReserved = 0;
-    if (paged && tabPlan && rect.columns >= 36) {
+    if (deskPlan && deskPlan.machines.length > 0 && rect.columns >= 36) {
+      const rightLabel = ` ${deskPlan.selectedIndex + 1}/${deskPlan.machines.length} hosts · ${deskPlan.selectedHost} `;
+      const rw = Math.min(Math.floor(rect.columns * 0.45), widthOf(rightLabel));
+      rightReserved = rw + 2;
+      writeOnPanel(frame, rect.x + rect.columns - rw - 1, rect.y, rw, rightLabel, pal.muted, pal.bg);
+    } else if (paged && tabPlan && rect.columns >= 36) {
       const startNum = tabPlan.visibleStart + 1;
       const endNum = Math.min(tabPlan.totalSlots, tabPlan.visibleStart + tabPlan.visibleCount);
       const unit = isHostPaged ? "hosts" : "lanes";
@@ -3608,10 +4090,16 @@ export function createBridgeView(
           if (currentTabSpec().kind === "board") {
             return stepBoardThread(snap, 1);
           }
+          if (isDeskFleetMode(currentTabSpec())) {
+            return stepDeskHost(snap, 1);
+          }
           return false;
         case "k":
           if (currentTabSpec().kind === "board") {
             return stepBoardThread(snap, -1);
+          }
+          if (isDeskFleetMode(currentTabSpec())) {
+            return stepDeskHost(snap, -1);
           }
           return false;
         case "J":
@@ -3648,6 +4136,9 @@ export function createBridgeView(
           if (currentTabSpec().kind === "board") {
             return stepBoardFilter(snap, -1);
           }
+          if (isDeskFleetMode(currentTabSpec())) {
+            return stepDeskHost(snap, -1);
+          }
           if (currentTabSpec().kind !== "cmd" && currentTabSpec().kind !== "plugins") {
             actions.selectWorkLane(Math.max(0, state.activeWorkLaneIndex - 1));
             return true;
@@ -3657,6 +4148,9 @@ export function createBridgeView(
           if (state.tab === "cmd") return actions.setCmdMode("lanes");
           if (currentTabSpec().kind === "board") {
             return stepBoardFilter(snap, 1);
+          }
+          if (isDeskFleetMode(currentTabSpec())) {
+            return stepDeskHost(snap, 1);
           }
           if (currentTabSpec().kind !== "plugins") {
             actions.selectWorkLane(state.activeWorkLaneIndex + 1);
@@ -3756,6 +4250,9 @@ export function createBridgeView(
           if (currentTabSpec().kind === "board") {
             return stepBoardFilter(snap, -1);
           }
+          if (isDeskFleetMode(currentTabSpec())) {
+            return stepDeskHost(snap, -1);
+          }
           if (currentTabSpec().kind !== "cmd" && currentTabSpec().kind !== "plugins") {
             actions.selectWorkLane(Math.max(0, state.activeWorkLaneIndex - 1));
             return true;
@@ -3764,6 +4261,9 @@ export function createBridgeView(
         case "]":
           if (currentTabSpec().kind === "board") {
             return stepBoardFilter(snap, 1);
+          }
+          if (isDeskFleetMode(currentTabSpec())) {
+            return stepDeskHost(snap, 1);
           }
           if (currentTabSpec().kind !== "cmd" && currentTabSpec().kind !== "plugins") {
             actions.selectWorkLane(state.activeWorkLaneIndex + 1);
@@ -3819,6 +4319,15 @@ export function createBridgeView(
       if (key.name === "pageup") {
         state.boardDetailScroll = Math.max(0, state.boardDetailScroll - 6);
         return true;
+      }
+    }
+
+    if (isDeskFleetMode(currentTabSpec())) {
+      if (key.name === "down" || key.name === "right" || key.name === "pagedown") {
+        return stepDeskHost(snap, 1);
+      }
+      if (key.name === "up" || key.name === "left" || key.name === "pageup") {
+        return stepDeskHost(snap, -1);
       }
     }
 

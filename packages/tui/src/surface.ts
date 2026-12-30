@@ -341,12 +341,6 @@ export class PixelSurface {
     this.block(right - 1, top, right, top + 1, pal.bg);
     this.block(left, bottom - 1, left + 1, bottom, pal.bg);
     this.block(right - 1, bottom - 1, right, bottom, pal.bg);
-
-    if (options.topAccent !== undefined && rect.columns > 4) {
-      this.block(left + 1, top, right - 1, top + 1, options.topAccent);
-    } else if (options.focused && rect.columns > 4) {
-      this.block(left + 1, top, right - 1, top + 1, mixColor(bg, pal.blue, 0.55));
-    }
   }
 
   pill(x: number, rowY: number, width: number, color?: number): void {

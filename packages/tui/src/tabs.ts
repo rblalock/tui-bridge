@@ -361,7 +361,7 @@ function isExpandableWidget(widget: TabWidget): boolean {
  * Allocates vertical heights to stacked cards inside a single column based on each card's
  * content needs so compact 2-line cards stay sleek while rich SYSTEM/NETWORK cards breathe.
  */
-function allocateVerticalCards(
+export function allocateVerticalCards(
   colRect: Rect,
   entries: Array<{ widget: TabWidget; index: number }>,
   inHostLane: boolean,

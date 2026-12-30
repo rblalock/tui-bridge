@@ -351,11 +351,50 @@ export interface MachineInfo {
   lastSeenMs: number;
   cpuPct?: number;
   memPct?: number;
+  memUsedGb?: number;
+  memTotalGb?: number;
+  diskPct?: number;
+  diskUsedGb?: number;
+  diskTotalGb?: number;
+  cpuTempC?: number | null;
+  gpuPct?: number | null;
+  gpuTempC?: number | null;
   batteryPct?: number | null;
+  batteryCharging?: boolean;
+  load1?: number;
+  uptimeSec?: number;
+  netLink?: string;
+  netSignalPct?: number | null;
+  netRateLabel?: string;
   agentCount: number;
   attentionCount: number;
   bridge?: BridgeVersionInfo;
 }
+
+export type MachineMetaPatch = Partial<
+  Pick<
+    MachineInfo,
+    | "cpuPct"
+    | "memPct"
+    | "memUsedGb"
+    | "memTotalGb"
+    | "diskPct"
+    | "diskUsedGb"
+    | "diskTotalGb"
+    | "cpuTempC"
+    | "gpuPct"
+    | "gpuTempC"
+    | "batteryPct"
+    | "batteryCharging"
+    | "load1"
+    | "uptimeSec"
+    | "netLink"
+    | "netSignalPct"
+    | "netRateLabel"
+    | "tailscaleIp"
+    | "tailscaleName"
+  >
+>;
 
 export interface PluginHealth {
   id: string;
@@ -384,7 +423,7 @@ export interface PluginCollectResult {
   hostSections?: HostSection[];
   customWidgets?: CustomWidget[];
   attention?: AttentionItem[];
-  machineMeta?: Partial<Pick<MachineInfo, "cpuPct" | "memPct" | "batteryPct" | "tailscaleIp" | "tailscaleName">>;
+  machineMeta?: MachineMetaPatch;
 }
 
 export interface PluginActionResult {

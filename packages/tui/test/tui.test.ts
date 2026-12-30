@@ -805,7 +805,14 @@ foreground = "#171717"
       role: (i === 0 ? "hub" : "spoke") as "hub" | "spoke",
       online: true,
       lastSeenMs: Date.now(),
-      agentCount: 0,
+      cpuPct: 10 + i * 5,
+      memPct: 30 + i * 8,
+      memUsedGb: 8 + i * 4,
+      memTotalGb: 32,
+      diskPct: 40 + i * 5,
+      netLink: i === 0 ? "LAN" : `Wi-Fi ${90 - i * 5}%`,
+      uptimeSec: 3600 * (i + 1),
+      agentCount: i === 0 ? 3 : 0,
       attentionCount: 0,
     }));
     const hostSections = hostNames.flatMap((h) => [
@@ -817,14 +824,23 @@ foreground = "#171717"
         subtitle: "LOAD 1.0",
         priority: 10,
         meters: [{ label: "CPU", fraction: 0.25, valueText: "25%", tone: "accent" as const }],
-        rows: [{ id: `p1:${h}`, primary: "node", right: "5%" }],
+        rows: [{ id: `p1:${h}`, primary: `proc-${h}`, right: "5%" }],
+      },
+      {
+        id: `memory:${h}`,
+        pluginId: "desk-system",
+        host: h,
+        title: "TOP MEMORY",
+        subtitle: "16 / 32 GB",
+        priority: 12,
+        rows: [{ id: `m1:${h}`, primary: `mem-${h}`, right: "4.2 GB · 1.0%" }],
       },
       {
         id: `network:${h}`,
         pluginId: "desk-network",
         host: h,
         title: "NETWORK",
-        priority: 20,
+        priority: 25,
         keyValues: [
           { label: "", value: "Ethernet · en0", layout: "hero" as const },
           { label: "", value: "10.0.0.5", layout: "subline" as const, tone: "muted" as const },
@@ -842,39 +858,45 @@ foreground = "#171717"
     const state = createInitialUiState("obsidian");
     state.tab = "desk";
     const { view, keys } = createBridgeView(() => multiSnap, state);
-    // Wide tier (150 cols -> 3 visible host lanes out of 5 hosts)
+    // Wide tier (150 cols): Fleet Resource Table shows ALL 5 hosts simultaneously + Selected Host Deep-Dive below
     const app = createTestApp({ columns: 150, rows: 32, view, keys, mouse: true });
     app.settle();
 
     const s1 = app.screen().join("\n");
+    assert.match(s1, /FLEET RESOURCES/);
     assert.match(s1, /hub-main/);
     assert.match(s1, /alpha-box/);
     assert.match(s1, /beta-mac/);
-    assert.doesNotMatch(s1, /gamma-mini/);
-    assert.match(s1, /1–3\/5 hosts/);
+    assert.match(s1, /gamma-mini/);
+    assert.match(s1, /zeta-gpu/);
+    assert.match(s1, /proc-hub-main/);
+    assert.match(s1, /mem-hub-main/);
+    assert.match(s1, /1\/5 hosts · hub-main/);
 
-    // Scroll right with `l` -> shows alpha-box, beta-mac, gamma-mini
-    app.press("l");
+    // Move selection down with `j` -> switches deep-dive to alpha-box
+    app.press("j");
     app.settle();
     const s2 = app.screen().join("\n");
-    assert.match(s2, /alpha-box/);
-    assert.match(s2, /gamma-mini/);
-    assert.match(s2, /2–4\/5 hosts/);
+    assert.match(s2, /proc-alpha-box/);
+    assert.match(s2, /mem-alpha-box/);
+    assert.match(s2, /2\/5 hosts · alpha-box/);
 
-    // Scroll right again with `]` -> shows beta-mac, gamma-mini, zeta-gpu
+    // Move selection to last host with `]` presses -> zeta-gpu deep-dive
+    app.press("]");
+    app.press("]");
     app.press("]");
     app.settle();
     const s3 = app.screen().join("\n");
-    assert.match(s3, /zeta-gpu/);
-    assert.match(s3, /3–5\/5 hosts/);
+    assert.match(s3, /proc-zeta-gpu/);
+    assert.match(s3, /5\/5 hosts · zeta-gpu/);
 
-    // Extra right presses stay clamped so a single `h` / `[` scrolls immediately back
+    // Clamped at end, so a single `k` steps cleanly back to gamma-mini
     app.press("]");
-    app.settle();
-    app.press("h");
+    app.press("k");
     app.settle();
     const s4 = app.screen().join("\n");
-    assert.match(s4, /2–4\/5 hosts/);
+    assert.match(s4, /proc-gamma-mini/);
+    assert.match(s4, /4\/5 hosts · gamma-mini/);
   });
 
   it("auto-creates custom tabs from CustomWidget.defaultTab and renders PixelCanvas radar + tide curve", () => {

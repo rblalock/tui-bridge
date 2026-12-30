@@ -21,18 +21,7 @@ export const deskDockerPlugin = definePlugin({
       { timeoutMs: 5000, maxBuffer: 16 * 1024 * 1024 },
     );
     if (!res.ok) {
-      return {
-        hostSections: [
-          {
-            id: `docker:${ctx.host}`,
-            pluginId: "desk-docker",
-            host: ctx.host,
-            title: "DOCKER",
-            priority: 30,
-            error: "Docker daemon unavailable",
-          },
-        ],
-      };
+      return {};
     }
 
     const running: HostRow[] = [];
@@ -54,6 +43,10 @@ export const deskDockerPlugin = definePlugin({
       } else {
         exitedCount++;
       }
+    }
+
+    if (running.length === 0) {
+      return {};
     }
 
     const section: HostSection = {

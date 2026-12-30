@@ -208,63 +208,59 @@ export const deskNetworkPlugin = definePlugin({
       });
     }
 
-    // 4. Tailscale block (clean, untruncated self node)
+    const meters: NonNullable<HostSection["meters"]> = [];
+    if (wifi.kind === "wifi" && wifi.signalPct >= 0) {
+      meters.push({
+        label: "SIGNAL",
+        valueText: `${wifi.signalPct}%${wifi.band ? ` · ${wifi.band}` : ""}`,
+        fraction: wifi.signalPct / 100,
+        tone: wifi.signalPct <= 35 ? "danger" : wifi.signalPct <= 60 ? "warn" : "success",
+      });
+    }
+
+    // 4. Compact single-line Tailscale status (avoid duplicating full peer table per host)
+    const onlinePeers = (ts?.peers ?? []).filter((p) => p.online).length;
     if (ts) {
-      keyValues.push({ label: "", value: "", layout: "divider" });
       keyValues.push({
         label: "TAILSCALE",
-        value: ts.running ? "UP" : "DOWN",
+        value: ts.running
+          ? `${ts.selfIp || "UP"} · ${onlinePeers} peers`
+          : "DOWN",
         tone: ts.running ? "success" : "warn",
-        layout: "heading",
-      });
-      if (ts.running) {
-        keyValues.push({
-          label: "SELF",
-          value: `${ts.selfName} · ${ts.selfIp}`,
-          tone: "normal",
-          layout: "subline",
-        });
-      }
-    }
-
-    const rows: HostRow[] = (ts?.peers ?? []).map((p) => ({
-      id: `ts:${p.name}:${p.ip}`,
-      primary: p.name,
-      right: p.ip || p.os,
-      tone: p.online ? "success" : "muted",
-      hiddenByDefault: !p.online,
-    }));
-
-    const onlineRows = rows.filter((r) => !r.hiddenByDefault);
-    const offlineCount = rows.length - onlineRows.length;
-
-    if (onlineRows.length > 0) {
-      keyValues.push({ label: "", value: "", layout: "divider" });
-      keyValues.push({
-        label: "TAILNET PEERS",
-        value: `${onlineRows.length} online`,
-        tone: "muted",
-        layout: "heading",
+        layout: "row",
       });
     }
+
+    const compactLink =
+      wifi.kind === "wifi"
+        ? wifi.signalPct >= 0
+          ? `Wi-Fi ${wifi.signalPct}%`
+          : wifi.ssid
+            ? `Wi-Fi · ${wifi.ssid}`
+            : "Wi-Fi"
+        : net.ip
+          ? "LAN"
+          : "Offline";
 
     const section: HostSection = {
       id: `network:${ctx.host}`,
       pluginId: "desk-network",
       host: ctx.host,
       title: "NETWORK",
-      priority: 20,
+      subtitle: wifi.kind === "wifi" && wifi.signalPct >= 0 ? `${wifi.signalPct}%` : net.iface || undefined,
+      priority: 25,
+      meters: meters.length > 0 ? meters : undefined,
       keyValues,
-      rows: onlineRows.slice(0, 10),
-      hiddenRowCount: offlineCount > 0 ? offlineCount : undefined,
-      hiddenRowLabel: offlineCount > 0 ? `${offlineCount} offline peers` : undefined,
     };
 
     return {
       hostSections: [section],
-      machineMeta: ts?.running
-        ? { tailscaleIp: ts.selfIp, tailscaleName: ts.selfName }
-        : undefined,
+      machineMeta: {
+        netLink: compactLink,
+        netSignalPct: wifi.signalPct >= 0 ? wifi.signalPct : null,
+        netRateLabel: rates ? `↓${rates.rxLabel} ↑${rates.txLabel}` : undefined,
+        ...(ts?.running ? { tailscaleIp: ts.selfIp, tailscaleName: ts.selfName } : {}),
+      },
     };
   },
 });
