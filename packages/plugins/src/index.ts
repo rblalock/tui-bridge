@@ -1,4 +1,5 @@
 import type { PluginManifest } from "@tui-bridge/sdk";
+import { capyPlugin } from "./agents/capy.ts";
 import { cursorCloudPlugin } from "./agents/cursor-cloud.ts";
 import { devinPlugin } from "./agents/devin.ts";
 import { herdrPlugin } from "./agents/herdr.ts";
@@ -24,6 +25,7 @@ export {
   herdrPlugin,
   rexPlugin,
   t3Plugin,
+  capyPlugin,
   devinPlugin,
   cursorCloudPlugin,
   localSessionsPlugin,
@@ -48,6 +50,7 @@ export function builtinPlugins(): PluginManifest[] {
     herdrPlugin,
     rexPlugin,
     t3Plugin,
+    capyPlugin,
     devinPlugin,
     cursorCloudPlugin,
     localSessionsPlugin,

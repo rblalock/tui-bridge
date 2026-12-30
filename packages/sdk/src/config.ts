@@ -364,7 +364,8 @@ export function loadConfig(explicitPath?: string): BridgeConfig {
       rawKind === "xor_agent" ||
       rawKind === "webhook" ||
       rawKind === "attention" ||
-      rawKind === "spawn"
+      rawKind === "spawn" ||
+      rawKind === "capy"
         ? rawKind
         : null;
     const target = asString(rec["target"]).trim();

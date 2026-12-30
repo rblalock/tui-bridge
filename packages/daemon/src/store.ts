@@ -443,8 +443,10 @@ export class BridgeStore {
     let linked: string | undefined;
     for (const sid of refs) {
       const live = findLiveBySid(sid);
-      const kind = live?.kind || (sid.length === 36 && sid.includes("-") ? "t3" : undefined);
-      const host = live?.host || this.hostname;
+      const kind =
+        live?.kind ||
+        (sid.startsWith("jam_") ? "capy" : sid.length === 36 && sid.includes("-") ? "t3" : undefined);
+      const host = live?.host || (kind === "capy" ? "cloud" : this.hostname);
       this.board.setSessionLink(sid, canonicalThreadId, actor, {
         kind,
         host,
@@ -1431,25 +1433,34 @@ export class BridgeStore {
         });
 
         const spawnTarget = watcher.target.trim();
+        const isCapySpawn = spawnTarget.toLowerCase().startsWith("capy:");
+        const isT3Spawn = spawnTarget.toLowerCase().startsWith("t3:");
         const spawnPrompt = `${text}\n\n(Board thread ${thread.id}, actor=${watcher.name}, claimEpoch=${claimed.claimEpoch}. Use actor="${watcher.name}" and claimEpoch=${claimed.claimEpoch} for board_task_renew / board_task_settle, and submit :::result proof with action="request_verification".)`;
-        const launchPromise = spawnTarget.toLowerCase().startsWith("t3:")
-          ? this.runAction(
-              "agents-t3",
-              "start",
-              {
-                project: watcher.spawnProject || spawnTarget.slice(3).trim() || thread.labels["repo"] || "",
-                title: thread.title,
-                message: spawnPrompt,
-              },
-              watcher.spawnHost,
-            )
-          : this.runAction("agents-herdr", "spawn", {
-              command: spawnTarget.replace(/^herdr:/i, "").trim() || "claude",
-              machine: watcher.spawnHost,
-              task: spawnPrompt,
-              keep: true,
-              labels: { "board.thread": thread.id },
-            });
+        const launchPromise = isCapySpawn
+          ? this.runAction("agents-capy", "start", {
+              project: watcher.spawnProject || spawnTarget.slice(5).trim() || thread.labels["repo"] || "",
+              title: thread.title,
+              message: spawnPrompt,
+              requestId: `board-${thread.id}`,
+            })
+          : isT3Spawn
+            ? this.runAction(
+                "agents-t3",
+                "start",
+                {
+                  project: watcher.spawnProject || spawnTarget.slice(3).trim() || thread.labels["repo"] || "",
+                  title: thread.title,
+                  message: spawnPrompt,
+                },
+                watcher.spawnHost,
+              )
+            : this.runAction("agents-herdr", "spawn", {
+                command: spawnTarget.replace(/^herdr:/i, "").trim() || "claude",
+                machine: watcher.spawnHost,
+                task: spawnPrompt,
+                keep: true,
+                labels: { "board.thread": thread.id },
+              });
         void launchPromise
           .then((r) => {
             this.board?.updateDeliveryReceipt(receiptId, r.ok ? "delivered" : "failed", r.message);
@@ -1466,12 +1477,19 @@ export class BridgeStore {
               if (data.threadId) {
                 this.board?.updateLabels(thread.id, {
                   actor: watcher.name,
-                  set: {
-                    t3_thread: data.threadId,
-                    session_id: data.threadId,
-                    session_kind: "t3",
-                    ...(data.host ? { session_host: data.host } : {}),
-                  },
+                  set: isCapySpawn
+                    ? {
+                        capy_thread: data.threadId,
+                        session_id: data.threadId,
+                        session_kind: "capy",
+                        session_host: "cloud",
+                      }
+                    : {
+                        t3_thread: data.threadId,
+                        session_id: data.threadId,
+                        session_kind: "t3",
+                        ...(data.host ? { session_host: data.host } : {}),
+                      },
                 });
               }
             }
@@ -1486,6 +1504,47 @@ export class BridgeStore {
               force: true,
               summary: `Auto-spawn error (${msg}); returned task to ready.`,
             });
+            this.emitChange();
+          });
+      } else if (watcher.targetKind === "capy") {
+        const rawTarget = watcher.target.trim();
+        const isSpawn = rawTarget.toLowerCase().startsWith("spawn:");
+        const isCaptain = rawTarget.toLowerCase().startsWith("captain:");
+        const capyPromise =
+          isSpawn || isCaptain
+            ? this.runAction("agents-capy", "start", {
+                project: watcher.spawnProject || rawTarget.slice(isCaptain ? 8 : 6).trim() || thread?.labels["repo"] || "",
+                title: title,
+                message: text,
+                captain: isCaptain,
+                requestId: `board-${ev.threadId || ev.cursor}-${watcher.name}`,
+              })
+            : this.runAction("agents-capy", "send", {
+                threadId: rawTarget,
+                text,
+                delivery: "steer",
+              });
+        void capyPromise
+          .then((r) => {
+            this.board?.updateDeliveryReceipt(receiptId, r.ok ? "delivered" : "failed", r.message);
+            if (r.ok && (isSpawn || isCaptain) && ev.threadId) {
+              const data = (r.data ?? {}) as { threadId?: string };
+              if (data.threadId) {
+                this.board?.updateLabels(ev.threadId, {
+                  actor: watcher.name,
+                  set: {
+                    capy_thread: data.threadId,
+                    session_id: data.threadId,
+                    session_kind: "capy",
+                    session_host: "cloud",
+                  },
+                });
+              }
+            }
+            this.emitChange();
+          })
+          .catch((err) => {
+            this.board?.updateDeliveryReceipt(receiptId, "failed", err instanceof Error ? err.message : String(err));
             this.emitChange();
           });
       } else if (watcher.targetKind === "rex") {
@@ -1693,8 +1752,9 @@ export class BridgeStore {
     if (msg.data?.["autoMirror"] === true || msg.body.startsWith("[auto] ")) return;
 
     const storedLink = this.board.getSessionLinkForThread(thread.id);
+    const labelCapy = thread.labels["capy_thread"]?.trim() || "";
     const labelT3 = thread.labels["t3_thread"]?.trim() || "";
-    const labelSid = thread.labels["session_id"]?.trim() || labelT3;
+    const labelSid = thread.labels["session_id"]?.trim() || labelCapy || labelT3;
     const sessionId = storedLink?.sessionId || labelSid;
     if (!sessionId) return;
 
@@ -1705,16 +1765,28 @@ export class BridgeStore {
     const kind = (
       storedLink?.kind ||
       thread.labels["session_kind"] ||
-      (labelT3 ? "t3" : "")
+      (labelCapy ? "capy" : labelT3 ? "t3" : "")
     )
       .trim()
       .toLowerCase();
-    if (kind !== "t3" && kind !== "herdr" && kind !== "rex") return;
+    if (kind !== "t3" && kind !== "herdr" && kind !== "rex" && kind !== "capy") return;
 
     const targetHostRaw = (storedLink?.host || thread.labels["session_host"] || "").trim();
-    const targetHost = targetHostRaw && targetHostRaw !== this.hostname ? targetHostRaw : undefined;
+    const targetHost =
+      kind === "capy"
+        ? undefined
+        : targetHostRaw && targetHostRaw !== this.hostname
+          ? targetHostRaw
+          : undefined;
 
-    const pluginId = kind === "t3" ? "agents-t3" : kind === "herdr" ? "agents-herdr" : "agents-rex";
+    const pluginId =
+      kind === "capy"
+        ? "agents-capy"
+        : kind === "t3"
+          ? "agents-t3"
+          : kind === "herdr"
+            ? "agents-herdr"
+            : "agents-rex";
     if (!targetHost && !this.pluginStates.has(pluginId)) return;
 
     const liveAgents = this.getAllLiveAgents();
@@ -1755,9 +1827,11 @@ export class BridgeStore {
 
     const text = `[Board #${ev.channel} ${thread.id}] ${ev.actor}: ${msg.body}`;
     const actionArgs: Record<string, unknown> =
-      kind === "t3"
-        ? { sessionId, text }
-        : { target: storedLink?.target || liveMatch?.jump?.target || sessionId, text };
+      kind === "capy"
+        ? { threadId: sessionId, text, delivery: "steer" }
+        : kind === "t3"
+          ? { sessionId, text }
+          : { target: storedLink?.target || liveMatch?.jump?.target || sessionId, text };
 
     this.pushEvent(
       targetHostRaw || this.hostname,

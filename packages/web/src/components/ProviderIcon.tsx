@@ -6,6 +6,7 @@ export type ProviderId =
   | "gemini"
   | "grok"
   | "devin"
+  | "capy"
   | "cursor"
   | "t3"
   | "xor"
@@ -27,6 +28,7 @@ export const PROVIDER_META: Record<ProviderId, ProviderMeta> = {
   gemini: { id: "gemini", label: "Gemini", bg: "rgba(96, 165, 250, 0.18)", fg: "#60a5fa" },
   grok: { id: "grok", label: "Grok", bg: "rgba(229, 231, 235, 0.14)", fg: "#e5e7eb" },
   devin: { id: "devin", label: "Devin", bg: "rgba(45, 212, 191, 0.16)", fg: "#2dd4bf" },
+  capy: { id: "capy", label: "Capy", bg: "rgba(245, 158, 11, 0.18)", fg: "#fbbf24" },
   cursor: { id: "cursor", label: "Cursor", bg: "rgba(165, 180, 252, 0.16)", fg: "#a5b4fc" },
   t3: { id: "t3", label: "T3 Code", bg: "rgba(56, 189, 248, 0.16)", fg: "#38bdf8" },
   xor: { id: "xor", label: "XOR", bg: "rgba(192, 132, 252, 0.16)", fg: "#c084fc" },
@@ -66,6 +68,9 @@ function matchProviderText(raw: string): ProviderId | null {
   }
   if (/(^|[^a-z])(devin|cognition)([^a-z]|$)/.test(s)) {
     return "devin";
+  }
+  if (/(^|[^a-z])capy([^a-z]|$)/.test(s)) {
+    return "capy";
   }
   if (/(^|[^a-z])cursor([^a-z]|$)/.test(s)) {
     return "cursor";
@@ -186,6 +191,21 @@ export function ProviderGlyph({
             strokeWidth="1.85"
             strokeLinejoin="round"
           />
+        </svg>
+      );
+
+    case "capy":
+      // Capy minimal geometric badge mark (warm rounded ear silhouette + dot eye)
+      return (
+        <svg width={size} height={size} viewBox="0 0 24 24" fill="none" className={className} aria-hidden="true">
+          <path
+            d="M5.5 14.5C5.5 9.8 8.3 7 13 7c3.9 0 6.5 2.3 6.5 6.2 0 3.2-2.2 5.3-6.2 5.3H9.5c-2.5 0-4-1.5-4-4Z"
+            stroke="currentColor"
+            strokeWidth="1.9"
+            strokeLinejoin="round"
+          />
+          <path d="M8.5 7.4 7.6 5.2M13.5 7l.7-2" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" />
+          <circle cx="14.7" cy="11.6" r="1.25" fill="currentColor" />
         </svg>
       );
 

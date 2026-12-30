@@ -615,9 +615,9 @@ export function BoardView({
 
   const linkedAgent = useMemo(() => {
     if (!detailThread) return null;
-    const t3Id = detailThread.labels["t3_thread"] || detailThread.labels["session_id"];
-    if (!t3Id) return null;
-    return agents.find((a) => a.jump?.sessionId === t3Id || a.id.endsWith(`:${t3Id}`)) ?? null;
+    const sid = detailThread.labels["capy_thread"] || detailThread.labels["t3_thread"] || detailThread.labels["session_id"];
+    if (!sid) return null;
+    return agents.find((a) => a.jump?.sessionId === sid || a.id.endsWith(`:${sid}`)) ?? null;
   }, [detailThread, agents]);
 
   const planHistory = useMemo(() => {

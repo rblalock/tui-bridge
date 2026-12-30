@@ -2076,6 +2076,7 @@ export class BoardEngine {
     if (kind) desired["session_kind"] = kind;
     if (host) desired["session_host"] = host;
     if (kind === "t3") desired["t3_thread"] = cleanSession;
+    if (kind === "capy") desired["capy_thread"] = cleanSession;
 
     const changed: Record<string, string> = {};
     for (const [k, v] of Object.entries(desired)) {
@@ -4597,11 +4598,14 @@ export class BoardEngine {
             sessionId: link.sessionId,
             actor: link.actor,
           };
-        } else if (threadObj.labels["t3_thread"] || threadObj.labels["session_id"]) {
+        } else if (threadObj.labels["t3_thread"] || threadObj.labels["capy_thread"] || threadObj.labels["session_id"]) {
           linkedSession = {
-            kind: threadObj.labels["session_kind"] || (threadObj.labels["t3_thread"] ? "t3" : "session"),
-            host: threadObj.labels["session_host"] || "",
-            sessionId: threadObj.labels["t3_thread"] || threadObj.labels["session_id"] || "",
+            kind:
+              threadObj.labels["session_kind"] ||
+              (threadObj.labels["capy_thread"] ? "capy" : threadObj.labels["t3_thread"] ? "t3" : "session"),
+            host: threadObj.labels["session_host"] || (threadObj.labels["capy_thread"] ? "cloud" : ""),
+            sessionId:
+              threadObj.labels["capy_thread"] || threadObj.labels["t3_thread"] || threadObj.labels["session_id"] || "",
           };
         }
       }
@@ -4745,6 +4749,7 @@ export class BoardEngine {
         w.targetKind === "spawn" ||
         w.targetKind === "rex" ||
         w.targetKind === "herdr" ||
+        w.targetKind === "capy" ||
         w.targetKind === "xor_agent";
       const breakerEnabled = isAgentWakingKind || w.maxHops !== undefined;
       const isHumanEvent = event.actor.toLowerCase() === this.config.humanActor.toLowerCase();

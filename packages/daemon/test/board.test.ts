@@ -3741,4 +3741,120 @@ describe("@tui-bridge/daemon Coordination Board", () => {
       store.stop();
     }
   });
+
+  it("Capy coordination: extracts capy_thread refs, redacts capy_ tokens, and delivers Board replies to linked Capy threads", async () => {
+    const refs = extractSessionRefs({
+      externalRef: "https://capy.ai/threads/jam_01CAPYREF",
+      labels: { capy_thread: "jam_01CAPYLABEL" },
+      body: "See capy://captains/cap_01CAPTAIN for follow-up",
+    });
+    assert.ok(refs.includes("jam_01CAPYREF"));
+    assert.ok(refs.includes("jam_01CAPYLABEL"));
+    assert.ok(refs.includes("cap_01CAPTAIN"));
+    assert.equal(redactSecrets("token=capy_secret_abcdef123456"), "token=[REDACTED]");
+
+    const delivered: Array<{ actionId: string; args: Record<string, unknown> }> = [];
+    const mockCapyPlugin = {
+      id: "agents-capy",
+      name: "Capy Mock",
+      version: "0.1.0",
+      kind: "agent-source" as const,
+      scope: "account" as const,
+      actions: {
+        send: {
+          id: "send",
+          description: "mock send",
+          mutating: true,
+          async run(_ctx: unknown, args: Record<string, unknown>) {
+            delivered.push({ actionId: "send", args });
+            return { ok: true, message: "delivered" };
+          },
+        },
+        start: {
+          id: "start",
+          description: "mock start",
+          mutating: true,
+          async run(_ctx: unknown, args: Record<string, unknown>) {
+            delivered.push({ actionId: "start", args });
+            return { ok: true, message: "started", data: { threadId: "jam_01SPAWNED" } };
+          },
+        },
+      },
+    };
+
+    const cfg: BridgeConfig = {
+      machineName: "hub-box",
+      role: "hub",
+      port: 0,
+      bindHost: "127.0.0.1",
+      socketPath: "/tmp/tui-bridge-test-capy-board.sock",
+      hubUrl: "",
+      authToken: "",
+      mcp: { enabled: true, allowActions: ["*"] },
+      plugins: { disabled: [], userDirs: [], config: {} },
+      ui: { tabs: [], placement: {}, themes: {} },
+      board: {
+        enabled: true,
+        backend: "sqlite",
+        dbPath: ":memory:",
+        xorProject: "board",
+        xorDb: "default",
+        syncIntervalMs: 60_000,
+        defaultLeaseSec: 900,
+        humanActor: "alice",
+        watchers: [
+          {
+            name: "capy-billing",
+            events: ["task.created"],
+            channels: ["tasks"],
+            assignee: "capy-billing",
+            targetKind: "capy",
+            target: "spawn:billing-api",
+          },
+        ],
+      },
+    };
+    const store = new BridgeStore(cfg, [
+      { manifest: mockCapyPlugin, source: "builtin", enabled: true } as any,
+    ]);
+    await store.start();
+    try {
+      // 1. Watcher spawns Capy thread and stamps capy_thread label on Board task
+      const postRes = await store.runAction("board", "post", {
+        channel: "tasks",
+        kind: "task",
+        title: "Investigate billing webhook timeout",
+        body: "Please inspect retries and open a PR",
+        actor: "alice",
+        assignee: "capy-billing",
+      });
+      assert.equal(postRes.ok, true);
+      const boardThreadId = (postRes.data as { thread: { id: string } }).thread.id;
+      for (let i = 0; i < 20; i++) {
+        if (delivered.some((d) => d.actionId === "start")) break;
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      assert.equal(delivered[0]?.actionId, "start");
+      assert.equal(delivered[0]?.args["project"], "billing-api");
+      assert.equal(store.board!.getThread(boardThreadId)?.thread.labels["capy_thread"], "jam_01SPAWNED");
+
+      // 2. Human reply on Board auto-delivers to the linked Capy thread via steer
+      const repRes = await store.runAction("board", "reply", {
+        threadId: boardThreadId,
+        actor: "alice",
+        body: "Also add an integration test for 429 backoff.",
+      });
+      assert.equal(repRes.ok, true);
+      for (let i = 0; i < 20; i++) {
+        if (delivered.some((d) => d.actionId === "send")) break;
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      const sendCall = delivered.find((d) => d.actionId === "send");
+      assert.ok(sendCall, "Board reply should auto-deliver to linked Capy thread");
+      assert.equal(sendCall.args["threadId"], "jam_01SPAWNED");
+      assert.equal(sendCall.args["delivery"], "steer");
+    } finally {
+      store.stop();
+    }
+  });
 });

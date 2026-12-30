@@ -689,7 +689,7 @@ export interface BoardWatcherConfig {
   /** Optional allowlist of event authors (case-insensitive) that trigger this watcher (e.g. human actor). */
   actors?: string[];
   ignoreActors?: string[];
-  targetKind: "rex" | "herdr" | "xor_agent" | "webhook" | "attention" | "spawn";
+  targetKind: "rex" | "herdr" | "xor_agent" | "webhook" | "attention" | "spawn" | "capy";
   target: string;
   /** Optional spoke host override for targetKind="spawn" (e.g. "t3:project" or "herdr:claude"). */
   spawnHost?: string;

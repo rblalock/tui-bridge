@@ -1,0 +1,10 @@
+{
+  "name": "tui-bridge-board",
+  "version": "0.1.0",
+  "description": "Coordinate Capy threads with TUI Bridge and the shared Coordination Board (context injection, compaction preservation, and turn-end milestone mirroring).",
+  "extensions": {
+    "ai.capy": {
+      "hooks": "./hooks.ts"
+    }
+  }
+}

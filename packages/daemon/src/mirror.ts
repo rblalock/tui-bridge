@@ -30,7 +30,7 @@ const SECRET_PATTERNS: Array<{ re: RegExp; replacement: string }> = [
   },
   // Known prefixed provider tokens / webhook secrets / API keys
   {
-    re: /\b(?:github_pat_[A-Za-z0-9_]{20,}|gh[pousr]_[A-Za-z0-9_]{16,}|sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{16,}|sk_(?:live|test)_[A-Za-z0-9]{16,}|xox[baprs]-[A-Za-z0-9-]{12,}|whsec_[A-Za-z0-9+/=_-]{12,}|crsr_[A-Za-z0-9_-]{12,}|xai-[A-Za-z0-9_-]{16,}|xor_[A-Za-z0-9_-]{12,}|AKIA[0-9A-Z]{16})\b/g,
+    re: /\b(?:github_pat_[A-Za-z0-9_]{20,}|gh[pousr]_[A-Za-z0-9_]{16,}|sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{16,}|sk_(?:live|test)_[A-Za-z0-9]{16,}|xox[baprs]-[A-Za-z0-9-]{12,}|whsec_[A-Za-z0-9+/=_-]{12,}|crsr_[A-Za-z0-9_-]{12,}|xai-[A-Za-z0-9_-]{16,}|xor_[A-Za-z0-9_-]{12,}|capy_[A-Za-z0-9_-]{12,}|AKIA[0-9A-Z]{16})\b/g,
     replacement: "[REDACTED]",
   },
   // Inline key=value / key: value assignments for sensitive field names
@@ -141,7 +141,7 @@ export function extractSessionRefs(input: {
   };
 
   const labels = input.labels ?? {};
-  for (const key of ["t3_thread", "t3Thread", "session_id", "sessionId", "thread_ref"]) {
+  for (const key of ["t3_thread", "t3Thread", "capy_thread", "capyThread", "session_id", "sessionId", "thread_ref"]) {
     if (typeof labels[key] === "string") add(labels[key]);
   }
 
@@ -153,10 +153,16 @@ export function extractSessionRefs(input: {
     if (m[1]) add(m[1]);
   }
 
-  // Match bare t3:<host>:<threadId> refs if supplied in externalRef
+  // Match capy://threads/<id>, capy://captains/<id>, or https://capy.ai/(threads|captains)/<id>
+  const capyUrlRe = /(?:capy:\/\/(?:threads|captains)\/|https?:\/\/capy\.ai\/(?:threads|captains)\/)([A-Za-z0-9:._-]+)/gi;
+  while ((m = capyUrlRe.exec(scanText)) !== null) {
+    if (m[1]) add(m[1]);
+  }
+
+  // Match bare t3:<host>:<threadId> or capy:<kind>:<threadId> refs if supplied in externalRef
   const ref = (input.externalRef ?? "").trim();
-  const bareT3 = ref.match(/^t3:[^:]+:(.+)$/);
-  if (bareT3?.[1]) add(bareT3[1]);
+  const bareRef = ref.match(/^(?:t3|capy):[^:]+:(.+)$/);
+  if (bareRef?.[1]) add(bareRef[1]);
 
   return [...found];
 }
