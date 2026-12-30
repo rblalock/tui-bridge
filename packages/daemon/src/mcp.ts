@@ -884,6 +884,9 @@ export class BridgeMcpServer {
         } else if (found.id.startsWith("t3:") || found.jump?.kind === "t3code") {
           pluginId = "agents-t3";
           actionArgs = { sessionId: found.jump?.sessionId || found.id.split(":").slice(2).join(":"), lines };
+        } else if (found.kind === "capy" || found.id.startsWith("capy:")) {
+          pluginId = "agents-capy";
+          actionArgs = { threadId: found.jump?.sessionId || found.id.split(":").slice(2).join(":"), lines };
         } else if (
           found.id.startsWith("codex:") ||
           found.id.startsWith("claude:") ||

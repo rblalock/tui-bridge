@@ -43,6 +43,7 @@ function sendPluginForAgent(agent: AgentItem): { pluginId: string; actionId: str
   if (agent.kind === "herdr") return { pluginId: "agents-herdr", actionId: "send", readAction: "read_terminal" };
   if (agent.kind === "rex") return { pluginId: "agents-rex", actionId: "send", readAction: "capture" };
   if (agent.kind === "devin") return { pluginId: "agents-devin", actionId: "send" };
+  if (agent.kind === "capy") return { pluginId: "agents-capy", actionId: "send", readAction: "read_output" };
   return null;
 }
 
@@ -59,6 +60,7 @@ function openLabelForAgent(agent: AgentItem, short = false): string {
     herdr: "Herdr",
     rex: "Rex",
     devin: "Devin",
+    capy: "Capy",
     "cursor-cloud": "Cursor",
   };
   const target = byKind[agent.kind] || agent.kindLabel.split(" · ")[0] || "app";

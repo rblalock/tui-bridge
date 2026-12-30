@@ -30,6 +30,9 @@ interface CapyThreadRecord {
   title?: string | null;
   status?: string;
   archived?: boolean;
+  needsYou?: boolean;
+  ask?: unknown;
+  hasUnreads?: boolean;
   lastModelId?: string | null;
   usage?: CapyUsageTotals | null;
   createdAt?: string;
@@ -323,7 +326,12 @@ export function mapCapyThreadToAgent(opts: {
   let activity = "";
   let isLive = false;
 
-  if (statusRaw === "working") {
+  if (thread.needsYou || thread.ask) {
+    status = thread.ask ? "blocked" : "review";
+    statusLabel = thread.ask ? "APPROVAL" : "NEEDS YOU";
+    activity = thread.ask ? "Waiting for approval" : "Needs your reply";
+    isLive = !archived;
+  } else if (statusRaw === "working") {
     status = "working";
     statusLabel = "WORKING";
     activity = isCaptain ? "Captain directing crew…" : "Capy is working…";
@@ -606,6 +614,54 @@ export const capyPlugin = definePlugin({
       },
       async run(_ctx, args) {
         return openExternalUrl(String(args["url"] || DEFAULT_WEB_BASE));
+      },
+    },
+    read_output: {
+      id: "read_output",
+      description: "Read recent formatted transcript messages from a Capy thread or Captain",
+      mutating: false,
+      inputSchema: {
+        type: "object",
+        properties: {
+          sessionId: { type: "string" },
+          threadId: { type: "string" },
+          lines: { type: "number" },
+        },
+      },
+      async run(ctx, args) {
+        const threadId = String(args["threadId"] || args["sessionId"] || args["target"] || "").trim();
+        if (!threadId) return { ok: false, message: "Missing Capy threadId" };
+        const maxMsgs = Math.min(40, Math.max(5, Number(args["lines"] || 20)));
+        const allItems: CapyMessageRecord[] = [];
+        let cursor: string | null = null;
+        for (let page = 0; page < 4; page++) {
+          const qs = new URLSearchParams({ limit: "50" });
+          if (cursor) qs.set("after", cursor);
+          const res = await capyFetch<{ items?: CapyMessageRecord[]; cursor?: string | null }>(
+            ctx.config,
+            `/api/v1/threads/${encodeURIComponent(threadId)}/messages?${qs.toString()}`,
+            { timeoutMs: 6000 },
+          );
+          if (!res.ok) return { ok: false, message: res.error || "Failed to load Capy transcript" };
+          const items = Array.isArray(res.data?.items) ? res.data!.items : [];
+          allItems.push(...items);
+          const nextCursor = typeof res.data?.cursor === "string" && res.data.cursor ? res.data.cursor : null;
+          if (!nextCursor || nextCursor === cursor) break;
+          cursor = nextCursor;
+        }
+        const tail = allItems.slice(-maxMsgs);
+        const formatted = tail
+          .map((m) => {
+            const role = m.source === "assistant" ? "Capy" : m.source === "tool" ? `Tool(${m.tool || "call"})` : m.authorName || "User";
+            const text = String(m.text || "").trim();
+            return text ? `[${role}] ${text}` : `[${role}]`;
+          })
+          .join("\n\n");
+        return {
+          ok: true,
+          message: `Loaded ${tail.length} Capy messages`,
+          data: { threadId, count: tail.length, output: formatted || "(No transcript messages yet)" },
+        };
       },
     },
     send: {
