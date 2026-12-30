@@ -4345,7 +4345,11 @@ export function createBridgeView(
     return false;
   }
 
-  return { view, keys, actions, setToast, setLiveOmarchyPalette };
+  return { view, keys, actions, setToast, setLiveOmarchyPalette, getActivePalette: activePalette };
+}
+
+function formatOscHex(color: number): string {
+  return `#${(color & 0xffffff).toString(16).padStart(6, "0")}`;
 }
 
 export function launchBridgeTui(options: {
@@ -4357,7 +4361,27 @@ export function launchBridgeTui(options: {
   allowActions?: string[];
 }) {
   let stopOmarchyWatch: (() => void) | null = null;
-  const { view, keys, setLiveOmarchyPalette } = createBridgeView(
+  let lastSyncedBg: number | null = null;
+  const syncTerminalBg = (bg: number) => {
+    if (!process.stdout.isTTY || lastSyncedBg === bg) return;
+    lastSyncedBg = bg;
+    try {
+      process.stdout.write(`\x1b]11;${formatOscHex(bg)}\x07`);
+    } catch {
+      // ignore closed stdout
+    }
+  };
+  const resetTerminalBg = () => {
+    if (!process.stdout.isTTY || lastSyncedBg === null) return;
+    lastSyncedBg = null;
+    try {
+      process.stdout.write("\x1b]111\x07");
+    } catch {
+      // ignore closed stdout
+    }
+  };
+
+  const { view: baseView, keys, setLiveOmarchyPalette, getActivePalette } = createBridgeView(
     options.getSnapshot,
     options.state,
     {
@@ -4368,6 +4392,7 @@ export function launchBridgeTui(options: {
       },
       onQuit: () => {
         stopOmarchyWatch?.();
+        resetTerminalBg();
         options.callbacks.onQuit?.();
         app.stop();
         process.exit(0);
@@ -4375,6 +4400,14 @@ export function launchBridgeTui(options: {
     },
     options.uiConfig,
   );
+
+  const view = (frame: Frame) => {
+    syncTerminalBg(getActivePalette().bg);
+    baseView(frame);
+  };
+
+  syncTerminalBg(getActivePalette().bg);
+  process.once("exit", resetTerminalBg);
 
   const READ_ONLY_UI_ACTIONS = new Set([
     "setTab",
