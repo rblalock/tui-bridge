@@ -236,6 +236,116 @@ describe("@tui-bridge/daemon", () => {
     }
   });
 
+  it("merges multiple local usage-emitting plugins on the hub without inflating host count", async () => {
+    const makeWindow = (providerId: string, label: string, tokens: number, est: number, rep: number) => ({
+      key: "7d" as const,
+      totalTokens: tokens,
+      sessions: providerId === "capy" ? 0 : 4,
+      estimatedCostUsd: est,
+      reportedCostUsd: rep,
+      dailyTokens: [tokens * 0.3, tokens * 0.7],
+      dailyLabels: ["2026-12-28", "2026-12-29"],
+      providers: [
+        {
+          id: providerId,
+          label,
+          tokens,
+          sessions: providerId === "capy" ? 0 : 4,
+          estimatedCostUsd: est,
+          reportedCostUsd: rep || null,
+          quotaUsedPct: providerId === "capy" ? 91 : 40,
+          quotaLabel: providerId === "capy" ? "VM min" : "Weekly",
+          resetLabel: "resets 2d",
+        },
+      ],
+    });
+    const makeSnap = (
+      scopeLabel: string,
+      providerId: string,
+      label: string,
+      tokens: number,
+      est: number,
+      rep: number,
+    ) => ({
+      generatedAt: Date.now(),
+      scopeLabel,
+      windows: {
+        "24h": { ...makeWindow(providerId, label, tokens, est, rep), key: "24h" as const },
+        "7d": makeWindow(providerId, label, tokens, est, rep),
+        "30d": { ...makeWindow(providerId, label, tokens, est, rep), key: "30d" as const },
+        "90d": { ...makeWindow(providerId, label, tokens, est, rep), key: "90d" as const },
+      },
+      sources: [{ id: providerId, label, status: "ok" as const }],
+    });
+
+    const localAgg = definePlugin({
+      id: "usage-aggregator",
+      name: "Usage Agg",
+      version: "0.1.0",
+      description: "Local usage",
+      kind: "usage-source",
+      scope: "machine",
+      pollIntervalMs: 30_000,
+      collect: () => ({ usage: makeSnap("hub-test", "claude", "Claude", 1_000_000, 10, 0) }),
+    });
+    const capyUsage = definePlugin({
+      id: "agents-capy",
+      name: "Capy",
+      version: "0.1.0",
+      description: "Capy account usage",
+      kind: "agent-source",
+      scope: "account",
+      pollIntervalMs: 30_000,
+      collect: () => ({ usage: makeSnap("Capy", "capy", "Capy", 2_000_000, 25, 0.4) }),
+    });
+
+    const store = new BridgeStore(makeTestConfig(), [
+      { manifest: localAgg, source: "builtin" },
+      { manifest: capyUsage, source: "builtin" },
+    ]);
+    await store.start();
+    try {
+      store.upsertRemoteNode({
+        machine: {
+          id: "spoke-1",
+          hostname: "laptop-dev",
+          os: "darwin",
+          arch: "arm64",
+          role: "spoke",
+          online: true,
+          lastSeenMs: Date.now(),
+          agentCount: 0,
+          attentionCount: 0,
+        },
+        generatedAt: Date.now(),
+        agents: [],
+        recentAgents: [],
+        bots: [],
+        workLanes: [],
+        usage: makeSnap("laptop-dev", "claude", "Claude", 500_000, 5, 0),
+        hostSections: [],
+        customWidgets: [],
+        attention: [],
+        plugins: [],
+      });
+
+      const merged = store.getBridgeSnapshot();
+      assert.ok(merged.usage);
+      // 1 hub (merging localAgg + capyUsage) + 1 spoke = "2 hosts", not "3 hosts"
+      assert.equal(merged.usage.scopeLabel, "2 hosts");
+      const w7 = merged.usage.windows["7d"];
+      assert.equal(w7.totalTokens, 3_500_000);
+      assert.equal(w7.estimatedCostUsd, 40);
+      assert.equal(w7.reportedCostUsd, 0.4);
+      assert.equal(w7.providers.length, 2);
+      assert.equal(w7.providers[0]!.id, "capy");
+      assert.equal(w7.providers[1]!.id, "claude");
+      assert.equal(w7.providers[1]!.tokens, 1_500_000);
+    } finally {
+      store.stop();
+    }
+  });
+
   describe("HTTP Streamable MCP & Push-Spoke WS federation", () => {
     const port = 17742 + Math.floor(Math.random() * 1000);
     let daemon: BridgeDaemon;

@@ -582,7 +582,7 @@ export class BridgeStore {
     const hostSections: HostSection[] = [];
     const customWidgets: CustomWidget[] = [];
     const explicitAttention: AttentionItem[] = [];
-    let usage: UsageSnapshot | null = null;
+    const localUsages: UsageSnapshot[] = [];
 
     for (const st of this.pluginStates.values()) {
       const r = st.result;
@@ -595,9 +595,19 @@ export class BridgeStore {
       if (r.customWidgets) customWidgets.push(...r.customWidgets);
       if (r.attention) explicitAttention.push(...r.attention);
       if (r.usage && r.usage.windows) {
-        usage = r.usage as UsageSnapshot;
+        localUsages.push(r.usage as UsageSnapshot);
       }
     }
+
+    const usage =
+      localUsages.length === 0
+        ? null
+        : localUsages.length === 1
+          ? localUsages[0]!
+          : mergeUsageSnapshots(localUsages[0]!, localUsages.slice(1), {
+              scopeLabel: this.hostname,
+              keepSourceLabels: true,
+            });
 
     const attention = synthesizeAttention(
       agents,
@@ -1953,7 +1963,7 @@ function synthesizeAttention(
           title: `${p.label} quota at ${p.quotaUsedPct}%`,
           subtitle: [p.quotaLabel, p.resetLabel].filter(Boolean).join(" · "),
           host,
-          pluginId: "usage-aggregator",
+          pluginId: p.id === "capy" ? "agents-capy" : "usage-aggregator",
         });
       }
     }
@@ -1965,6 +1975,7 @@ function synthesizeAttention(
 function mergeUsageSnapshots(
   local: UsageSnapshot | null,
   remotes: UsageSnapshot[],
+  opts?: { scopeLabel?: string; keepSourceLabels?: boolean },
 ): UsageSnapshot | null {
   if (!local && remotes.length === 0) return null;
   if (remotes.length === 0) return local;
@@ -2060,15 +2071,15 @@ function mergeUsageSnapshots(
 
   return {
     generatedAt: Math.max(...all.map((u) => u.generatedAt)),
-    scopeLabel: `${all.length} hosts`,
+    scopeLabel: opts?.scopeLabel ?? `${all.length} hosts`,
     windows,
     sources: all.flatMap((u) =>
       u.sources.map((s) => ({
         ...s,
         label:
-          u.scopeLabel && !s.label.includes(`(${u.scopeLabel})`)
-            ? `${s.label} (${u.scopeLabel})`
-            : s.label,
+          opts?.keepSourceLabels || !u.scopeLabel || s.label.includes(`(${u.scopeLabel})`)
+            ? s.label
+            : `${s.label} (${u.scopeLabel})`,
       })),
     ),
   };

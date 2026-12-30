@@ -9,6 +9,10 @@ import {
   type AgentStatus,
   type GraphNode,
   type PluginActionRef,
+  type ProviderUsageRow,
+  type UsageSnapshot,
+  type UsageWindowKey,
+  type UsageWindowSummary,
 } from "@tui-bridge/sdk";
 
 const DEFAULT_API_BASE = "https://api.capy.ai";
@@ -16,6 +20,61 @@ const DEFAULT_WEB_BASE = "https://capy.ai";
 const RECENT_MS = 7 * 24 * 60 * 60 * 1000;
 const LIVE_GRACE_MS = 60 * 60 * 1000;
 const CACHE_TTL_MS = 25_000;
+const USAGE_CACHE_TTL_MS = 5 * 60 * 1000;
+
+const CAPY_USAGE_WINDOW_DAYS: Record<UsageWindowKey, number> = {
+  "24h": 1,
+  "7d": 7,
+  "30d": 30,
+  "90d": 90,
+};
+
+interface CapyUsageSeriesTokens {
+  inputTokens?: number;
+  outputTokens?: number;
+  cacheReadTokens?: number;
+  cacheWriteTokens?: number;
+}
+
+export interface CapyUsageSeriesItem {
+  start?: string;
+  end?: string;
+  llmDollars?: number;
+  imageDollars?: number;
+  vmDollars?: number;
+  standaloneTokenFeeDollars?: number;
+  billedDollars?: number;
+  referenceDollars?: {
+    connectedSubscription?: number;
+    byok?: number;
+  };
+  tokens?: CapyUsageSeriesTokens;
+}
+
+export interface CapyUsageModelItem {
+  model?: string;
+  label?: string;
+  dollars?: number;
+  unbilled?: boolean;
+  tokens?: CapyUsageSeriesTokens;
+}
+
+export interface CapyUsageBalanceResponse {
+  currency?: string;
+  grantedDollars?: number;
+  usedDollars?: number;
+  remainingDollars?: number;
+  unlimited?: boolean;
+  resetsAt?: string;
+  included?: Array<{
+    feature?: string;
+    unit?: string;
+    granted?: number;
+    used?: number;
+    remaining?: number;
+    resetsAt?: string;
+  }>;
+}
 
 interface CapyUsageTotals {
   llmCredits?: number | string;
@@ -78,11 +137,13 @@ interface CachedThreadTail {
 }
 
 let pollCache: { at: number; live: AgentItem[]; recent: AgentItem[] } | null = null;
+let usageCache: { at: number; snapshot: UsageSnapshot | null } | null = null;
 let projectCache: { at: number; byId: Map<string, string>; list: CapyProjectRecord[] } | null = null;
 const threadTailCache = new Map<string, CachedThreadTail>();
 
 export function resetCapyCache(): void {
   pollCache = null;
+  usageCache = null;
   projectCache = null;
   threadTailCache.clear();
 }
@@ -464,6 +525,337 @@ export function mapCapyThreadToAgent(opts: {
   return { item, isLive };
 }
 
+function formatCapyLocalDay(ms: number, timeZone?: string): string {
+  try {
+    return new Intl.DateTimeFormat("en-CA", {
+      timeZone: timeZone || undefined,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+    }).format(new Date(ms));
+  } catch {
+    const d = new Date(ms);
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+  }
+}
+
+function formatCapyResetCountdown(resetMs: number | undefined, nowMs: number): string | undefined {
+  if (!resetMs || resetMs <= 0) return undefined;
+  const diffSec = Math.floor((resetMs - nowMs) / 1000);
+  if (diffSec <= 0) return "reset passed";
+  const d = Math.floor(diffSec / 86400);
+  const h = Math.floor((diffSec % 86400) / 3600);
+  const m = Math.floor((diffSec % 3600) / 60);
+  if (d > 0) return `resets ${d}d ${h}h`;
+  if (h > 0) return `resets ${h}h ${m}m`;
+  return `resets ${Math.max(1, m)}m`;
+}
+
+function normalizeCapyTokens(t?: CapyUsageSeriesTokens): {
+  total: number;
+  uncachedInput: number;
+  output: number;
+  cacheRead: number;
+  cacheWrite: number;
+} {
+  const rawInput = Math.max(0, Number(t?.inputTokens ?? 0) || 0);
+  const output = Math.max(0, Number(t?.outputTokens ?? 0) || 0);
+  const cacheRead = Math.max(0, Number(t?.cacheReadTokens ?? 0) || 0);
+  const cacheWrite = Math.max(0, Number(t?.cacheWriteTokens ?? 0) || 0);
+  // Capy's inputTokens includes cacheReadTokens + cacheWriteTokens; avoid double-counting cache tokens.
+  const uncachedInput = Math.max(0, rawInput - cacheRead - cacheWrite);
+  const total = Math.max(rawInput, cacheRead + cacheWrite) + output;
+  return { total, uncachedInput, output, cacheRead, cacheWrite };
+}
+
+function capyFeatureLabel(feature: string): string {
+  const key = feature.trim().toLowerCase();
+  if (key === "machine_minutes") return "VM min";
+  if (key === "review_credits") return "Reviews";
+  return key
+    .split("_")
+    .filter(Boolean)
+    .map((w) => w.charAt(0).toUpperCase() + w.slice(1))
+    .join(" ") || "Quota";
+}
+
+function selectCapyPlanQuota(
+  balance: CapyUsageBalanceResponse | null,
+  nowMs: number,
+): {
+  quotaUsedPct: number | null;
+  quotaLabel?: string;
+  resetLabel?: string;
+  note?: string;
+} {
+  if (!balance) return { quotaUsedPct: null };
+  interface Meter {
+    label: string;
+    pct: number;
+    resetMs: number;
+    priority: number;
+    summary: string;
+  }
+  const meters: Meter[] = [];
+
+  if (Array.isArray(balance.included)) {
+    for (const item of balance.included) {
+      const granted = Number(item.granted ?? 0);
+      const used = Number(item.used ?? 0);
+      if (!Number.isFinite(granted) || granted <= 0) continue;
+      const pct = Math.max(0, Math.min(100, Math.round((used / granted) * 100)));
+      const label = capyFeatureLabel(String(item.feature || ""));
+      const resetMs = parseStampMs(item.resetsAt || balance.resetsAt);
+      const priority = item.feature === "machine_minutes" ? 2 : item.feature === "review_credits" ? 1 : 0;
+      meters.push({ label, pct, resetMs, priority, summary: `${label} ${pct}%` });
+    }
+  }
+
+  const grantedDollars = Number(balance.grantedDollars ?? 0);
+  const usedDollars = Number(balance.usedDollars ?? 0);
+  if (!balance.unlimited && Number.isFinite(grantedDollars) && grantedDollars > 0) {
+    const pct = Math.max(0, Math.min(100, Math.round((usedDollars / grantedDollars) * 100)));
+    const resetMs = parseStampMs(balance.resetsAt);
+    meters.push({
+      label: "Credits",
+      pct,
+      resetMs,
+      priority: 0,
+      summary: `Credits $${usedDollars.toFixed(2)}/$${grantedDollars.toFixed(0)}`,
+    });
+  }
+
+  if (meters.length === 0) return { quotaUsedPct: null };
+  const sorted = [...meters].sort((a, b) => b.pct - a.pct || b.priority - a.priority);
+  const top = sorted[0]!;
+  return {
+    quotaUsedPct: top.pct,
+    quotaLabel: top.label,
+    resetLabel: formatCapyResetCountdown(top.resetMs, nowMs),
+    note: meters.map((m) => m.summary).join(" · "),
+  };
+}
+
+export function buildCapyUsageSnapshot(input: {
+  seriesItems: CapyUsageSeriesItem[];
+  balance: CapyUsageBalanceResponse | null;
+  models7d?: CapyUsageModelItem[];
+  nowMs: number;
+  scopeLabel?: string;
+  timeZone?: string;
+}): UsageSnapshot | null {
+  const { seriesItems, balance, models7d = [], nowMs, scopeLabel = "Capy", timeZone } = input;
+  const quota = selectCapyPlanQuota(balance, nowMs);
+  if (seriesItems.length === 0 && quota.quotaUsedPct === null) return null;
+
+  interface DayAcc {
+    tokens: number;
+    uncachedInput: number;
+    output: number;
+    cacheRead: number;
+    cacheWrite: number;
+    estCost: number;
+    repCost: number;
+  }
+
+  const byDay = new Map<string, DayAcc>();
+  for (const item of seriesItems) {
+    const startMs = parseStampMs(item.start);
+    if (!startMs) continue;
+    const endMs = parseStampMs(item.end);
+    // Map each UTC bucket by its midpoint so partial/full UTC days align cleanly with local day keys.
+    const anchorMs = endMs > startMs ? Math.floor((startMs + endMs) / 2) : startMs;
+    const day = formatCapyLocalDay(anchorMs, timeZone);
+
+    const tok = normalizeCapyTokens(item.tokens);
+    const repCost = Math.max(
+      0,
+      Number(
+        item.billedDollars ??
+          (Number(item.llmDollars ?? 0) +
+            Number(item.imageDollars ?? 0) +
+            Number(item.vmDollars ?? 0) +
+            Number(item.standaloneTokenFeeDollars ?? 0)),
+      ) || 0,
+    );
+    const estCost = Math.max(
+      0,
+      (Number(item.referenceDollars?.connectedSubscription ?? 0) || 0) +
+        (Number(item.referenceDollars?.byok ?? 0) || 0),
+    );
+
+    let acc = byDay.get(day);
+    if (!acc) {
+      acc = { tokens: 0, uncachedInput: 0, output: 0, cacheRead: 0, cacheWrite: 0, estCost: 0, repCost: 0 };
+      byDay.set(day, acc);
+    }
+    acc.tokens += tok.total;
+    acc.uncachedInput += tok.uncachedInput;
+    acc.output += tok.output;
+    acc.cacheRead += tok.cacheRead;
+    acc.cacheWrite += tok.cacheWrite;
+    acc.estCost += estCost;
+    acc.repCost += repCost;
+  }
+
+  const normalizedModels7d = models7d
+    .map((m) => {
+      const tok = normalizeCapyTokens(m.tokens);
+      const cost = Number(m.dollars ?? 0);
+      return {
+        model: String(m.model || m.label || "unknown"),
+        tokens: tok.total,
+        costUsd: Number.isFinite(cost) && cost > 0 ? cost : null,
+      };
+    })
+    .filter((m) => m.tokens > 0)
+    .sort((a, b) => b.tokens - a.tokens)
+    .slice(0, 4);
+
+  const windows = {} as Record<UsageWindowKey, UsageWindowSummary>;
+  for (const key of ["24h", "7d", "30d", "90d"] as const) {
+    const days = CAPY_USAGE_WINDOW_DAYS[key];
+    const dayKeys: string[] = [];
+    const seen = new Set<string>();
+    for (let i = days - 1; i >= 0; i--) {
+      const dk = formatCapyLocalDay(nowMs - i * 86400_000, timeZone);
+      if (!seen.has(dk)) {
+        seen.add(dk);
+        dayKeys.push(dk);
+      }
+    }
+
+    let tokens = 0;
+    let uncachedInput = 0;
+    let output = 0;
+    let cacheRead = 0;
+    let cacheWrite = 0;
+    let estCost = 0;
+    let repCost = 0;
+    const dailyTokens: number[] = [];
+
+    for (const dk of dayKeys) {
+      const acc = byDay.get(dk);
+      if (acc) {
+        tokens += acc.tokens;
+        uncachedInput += acc.uncachedInput;
+        output += acc.output;
+        cacheRead += acc.cacheRead;
+        cacheWrite += acc.cacheWrite;
+        estCost += acc.estCost;
+        repCost += acc.repCost;
+        dailyTokens.push(acc.tokens);
+      } else {
+        dailyTokens.push(0);
+      }
+    }
+
+    const providers: ProviderUsageRow[] = [];
+    if (tokens > 0 || repCost > 0 || estCost > 0 || quota.quotaUsedPct !== null) {
+      providers.push({
+        id: "capy",
+        label: "Capy",
+        tokens,
+        inputTokens: uncachedInput,
+        outputTokens: output,
+        cacheReadTokens: cacheRead,
+        cacheWriteTokens: cacheWrite,
+        sessions: 0,
+        estimatedCostUsd: estCost > 0 ? estCost : null,
+        reportedCostUsd: repCost > 0 ? repCost : null,
+        quotaUsedPct: quota.quotaUsedPct,
+        quotaLabel: quota.quotaLabel,
+        resetLabel: quota.resetLabel,
+        note: quota.note,
+        sourceScope: "account",
+        models: key === "7d" && normalizedModels7d.length > 0 ? normalizedModels7d : undefined,
+      });
+    }
+
+    windows[key] = {
+      key,
+      totalTokens: tokens,
+      sessions: 0,
+      estimatedCostUsd: estCost,
+      reportedCostUsd: repCost,
+      dailyTokens,
+      dailyLabels: dayKeys,
+      providers,
+    };
+  }
+
+  return {
+    generatedAt: nowMs,
+    scopeLabel,
+    windows,
+    sources: [
+      {
+        id: "capy-usage",
+        label: "Capy API",
+        status: "ok",
+        detail: quota.note || "Cloud token & plan usage",
+        updatedAt: nowMs,
+      },
+    ],
+  };
+}
+
+async function fetchCapyUsageSnapshot(
+  config: Record<string, unknown>,
+  nowMs: number,
+): Promise<UsageSnapshot | null> {
+  if (usageCache && nowMs - usageCache.at < USAGE_CACHE_TTL_MS) {
+    return usageCache.snapshot;
+  }
+
+  const toIso = new Date(nowMs).toISOString();
+  const from90d = new Date(nowMs - 91 * 86400_000).toISOString();
+  const from7d = new Date(nowMs - 7 * 86400_000).toISOString();
+
+  const [balanceRes, summary7dRes] = await Promise.all([
+    capyFetch<CapyUsageBalanceResponse>(config, "/api/v1/usage/balance", { timeoutMs: 8000 }),
+    capyFetch<{ models?: CapyUsageModelItem[] }>(
+      config,
+      `/api/v1/usage?${new URLSearchParams({ from: from7d, to: toIso }).toString()}`,
+      { timeoutMs: 8000 },
+    ),
+  ]);
+
+  const seriesItems: CapyUsageSeriesItem[] = [];
+  let cursor: string | null = null;
+  let seriesOk = false;
+  for (let page = 0; page < 4; page++) {
+    const qs = new URLSearchParams({ from: from90d, to: toIso, granularity: "day" });
+    if (cursor) qs.set("cursor", cursor);
+    const res = await capyFetch<{ items?: CapyUsageSeriesItem[]; cursor?: string | null }>(
+      config,
+      `/api/v1/usage/series?${qs.toString()}`,
+      { timeoutMs: 8000 },
+    );
+    if (!res.ok) break;
+    seriesOk = true;
+    const items = Array.isArray(res.data?.items) ? res.data!.items : [];
+    seriesItems.push(...items);
+    const nextCursor = typeof res.data?.cursor === "string" && res.data.cursor ? res.data.cursor : null;
+    if (!nextCursor || nextCursor === cursor) break;
+    cursor = nextCursor;
+  }
+
+  if (!seriesOk && !balanceRes.ok) {
+    // Keep any previous snapshot if the API briefly blipped
+    return usageCache?.snapshot ?? null;
+  }
+
+  const snapshot = buildCapyUsageSnapshot({
+    seriesItems,
+    balance: balanceRes.ok ? (balanceRes.data ?? null) : null,
+    models7d: summary7dRes.ok && Array.isArray(summary7dRes.data?.models) ? summary7dRes.data!.models : [],
+    nowMs,
+  });
+  usageCache = { at: nowMs, snapshot };
+  return snapshot;
+}
+
 export const capyPlugin = definePlugin({
   id: "agents-capy",
   name: "Capy",
@@ -481,14 +873,19 @@ export const capyPlugin = definePlugin({
   async collect(ctx) {
     const now = ctx.nowMs();
     if (pollCache && now - pollCache.at < CACHE_TTL_MS) {
-      return { agents: pollCache.live, recentAgents: pollCache.recent };
+      return {
+        agents: pollCache.live,
+        recentAgents: pollCache.recent,
+        ...(usageCache?.snapshot ? { usage: usageCache.snapshot } : {}),
+      };
     }
     if (!resolveCapyApiKey(ctx.config)) return {};
 
-    const [projectsById, threadsRes, captainsRes] = await Promise.all([
+    const [projectsById, threadsRes, captainsRes, usageSnap] = await Promise.all([
       fetchProjects(ctx.config, now),
       capyFetch<{ items?: CapyThreadRecord[] }>(ctx.config, "/api/v1/threads?limit=35"),
       capyFetch<{ items?: CapyThreadRecord[] }>(ctx.config, "/api/v1/captains?limit=15"),
+      fetchCapyUsageSnapshot(ctx.config, now),
     ]);
 
     const threads = threadsRes.ok && Array.isArray(threadsRes.data?.items) ? threadsRes.data!.items : [];
@@ -586,7 +983,11 @@ export const capyPlugin = definePlugin({
     live.sort((a, b) => b.sinceMs - a.sinceMs);
     recent.sort((a, b) => b.sinceMs - a.sinceMs);
     pollCache = { at: now, live: live.slice(0, 25), recent: recent.slice(0, 25) };
-    return { agents: pollCache.live, recentAgents: pollCache.recent };
+    return {
+      agents: pollCache.live,
+      recentAgents: pollCache.recent,
+      ...(usageSnap ? { usage: usageSnap } : {}),
+    };
   },
 
   actions: {
