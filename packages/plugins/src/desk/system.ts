@@ -256,7 +256,7 @@ async function sampleDisks(): Promise<DiskInfo[]> {
     if (!device.startsWith("/dev/")) continue;
     if (totalKb < 4 * 1024 * 1024) continue; // skip tiny <4GB boot/EFI/recovery partitions
 
-    // Normalize macOS APFS Data volume to root "/"
+    // Normalize macOS APFS Data volume to root "/" and prefer it over the sealed read-only "/" snapshot
     const isMacData = process.platform === "darwin" && mount === "/System/Volumes/Data";
     const normMount = isMacData ? "/" : mount;
 
@@ -265,6 +265,7 @@ async function sampleDisks(): Promise<DiskInfo[]> {
       (normMount.startsWith("/boot") ||
         normMount.startsWith("/System/") ||
         normMount.startsWith("/private/") ||
+        normMount.startsWith("/Library/Developer/") ||
         normMount.startsWith("/var/") ||
         normMount.startsWith("/snap/") ||
         normMount.startsWith("/nix/") ||
@@ -274,7 +275,21 @@ async function sampleDisks(): Promise<DiskInfo[]> {
     }
 
     if (seenDevices.has(device)) continue;
-    if (disks.some((d) => d.mount === normMount)) continue;
+    const existingIdx = disks.findIndex((d) => d.mount === normMount);
+    if (existingIdx >= 0) {
+      if (isMacData) {
+        // Replace sealed read-only macOS "/" snapshot with the real writable APFS Data volume
+        disks[existingIdx] = {
+          label: "DISK /",
+          mount: "/",
+          usedBytes: usedKb * 1024,
+          totalBytes: totalKb * 1024,
+          pct: Math.max(0, Math.min(100, pct)),
+        };
+        seenDevices.add(device);
+      }
+      continue;
+    }
     seenDevices.add(device);
 
     let label = "DISK /";
